@@ -7,6 +7,7 @@ Before writing or modifying code, consult the frozen specification baseline in `
 - `docs/DSP_MATH.md`: Closed-form equations, filter coefficients, and macro mappings. Never invent arbitrary DSP constants.
 
 ## 2. Hard Architectural & Hygiene Rules
+- **License Standard (`MPL-2.0`):** Set `license = "MPL-2.0"` in `[workspace.package]` in the root `Cargo.toml` and inherit `license.workspace = true` across all workspace crates (`roughcut-core`, `roughcut-cli`, `roughcut-ui`). Keep `mp3lame-encoder` behind a default-on `mp3` Cargo feature in `roughcut-core` for clean LGPL-2.0+ compliance.
 - **Crate Isolation:** `roughcut-core` MUST NEVER depend on `egui`, `eframe`, `wgpu`, `cpal`, `rfd`, or any windowing/OS audio crate.
 - **Trademark Hygiene:** Zero third-party commercial brand names (Nagra, Neve, API, SSL, etc.) in code identifiers, UI labels, CLI flags, preset IDs, or metadata tags. Use `swiss-71`, `tube-60`, `brit-70`, `us-2520`, `vca-bus`.
 - **Precision Policy:** Audio sample buffers are `f32`; all IIR/SVF filter state registers (`s1`, `s2`), DC blockers, and envelope accumulators MUST use `f64` with subnormal flushing (`|s| < 1e-30 -> 0.0`).

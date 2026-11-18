@@ -1,0 +1,103 @@
+# Rough/Cut (`roughcut`)
+
+**Pure-Rust multitrack finalizer & analog bus processor.**  
+Turn raw field recordings, hardware jam stems, and portable multitrack archives into loudness-calibrated, share-ready masters—via a native GPU-accelerated desktop app or a fast headless CLI.
+
+---
+
+## Key Features
+
+* **Zero-Temp-File Multitrack Ingest:**
+  * Stem directories (`*.wav`, `*.flac`)
+  * Single interleaved multitrack `.wav` / RF64 (preserving `bext`, `acid` BPM, and `cue ` markers)
+  * `.tp7/` lossless multitrack bundles (`manifest.json` v1, `.flac` & `.wav.xz` streams)
+  * Multitrack WavPack (`.wv`) archives demultiplexed directly in memory
+* **Two-Pass Intelligent Gain Staging & Pre-Conditioning:**
+  * **Pass 1 Analysis:** Computes per-stem integrated LUFS, gated RMS, Crest Factor, and detects the top 3 energy peaks for instant timeline navigation.
+  * **Auto-Gain (`TRIM`) & Subsonic HPF:** Normalizes stems to $-18.0\text{ dBFS}$ RMS with a $35\text{ Hz}$ 64-bit Cytomic SVF subsonic filter.
+  * **Auto-Peak Tamer (`TAME`):** Engages automatically on spiky stems ($\text{Crest Factor} > 16\text{ dB}$) with a soft-knee $2:1$ adaptive peak tamer.
+  * **Auto-Calibrate:** Scales the summed bus into each processor's sweet spot for $2.0\text{--}4.0\text{ dB}$ of natural gain reduction.
+* **5 Trademark-Clean Mastering Flavors:**
+  * **`SWISS 71`** — 1970s portable 15-ips field tape (2-track bus hysteresis, $82\text{ Hz}$ head bump, $15.5\text{ kHz}$ gap-loss roll-off, HF slew limiting).
+  * **`TUBE 60`** — 1960s vacuum tube console & feedback *vari-mu* compressor with progressive level-dependent ratio.
+  * **`BRIT 70`** — 1970s UK frequency-dependent iron-nickel transformer saturation ($250\text{ Hz}$ pre/de-emphasis) & wide-knee diode-bridge compression.
+  * **`US 2520`** — 1970s discrete op-amp saturation, $1.8\text{ kHz}$ midrange punch, and fast feedforward bus compression with a pink-tilt (`Thrust`-style) sidechain.
+  * **`VCA BUS`** — Modern precision VCA bus compression with dual-RC auto-release, harmonic drive, and console shelving EQ.
+* **Tactile Master Macros:**
+  * **`DRIVE`**, **`GLUE`**, **`TONE`** (symmetric Baxandall tilt EQ), and **`WIDTH`** (Mid/Side matrix with phase-coherent $130\text{ Hz}$ 4th-order Linkwitz-Riley bass-monoing).
+* **Simultaneous Multi-Format Export:**
+  * Renders `wav` (24-bit PCM + RIFF chunks), `flac` (24-bit lossless), `mp3-hq` (320 kbps VBR), `mp3-chat` (~192 kbps VBR), `mp3-light` (~128 kbps VBR), and `aac` (256 kbps `.m4a`) in a single pass.
+  * Normalized to **$-14.0\text{ LUFS}$ integrated** with format-aware ITU-R BS.1770-4 True-Peak ceilings (**$-1.0\text{ dBTP}$** lossless, **$-1.5\text{ dBTP}$** lossy), `--trim-silence`, `--max-size <MB>`, metadata tags, and procedural $500\times 500\text{ px}$ waveform cover art.
+* **Native Desktop GUI & Headless CLI:**
+  * Zero web runtimes—100% pure Rust (`eframe`/`wgpu` + lock-free `cpal` real-time preview with level-matched `A/B BYPASS` and $300\text{ ms}$ ballistic GR VU metering).
+
+---
+
+## Workspace Architecture
+
+```text
+roughcut/
+├── Cargo.toml                  # Workspace root (MPL-2.0)
+├── LICENSE                     # Mozilla Public License 2.0
+├── AGENTS.md                   # Implementation contract & real-time safety guardrails
+├── assets/
+│   └── icon/                   # Master 1024x1024 icon & OS bundle assets
+├── docs/
+│   ├── SPECS.md                # Frozen architectural & behavioral contract (v0.3.0)
+│   ├── FEASIBILITY.md          # Crate audit, codec pipeline & real-time CPU budget
+│   ├── DSP_MATH.md             # Closed-form DSP equations & calibration formulas
+│   └── DISCOVERY_FLAVORS.md    # Topology research notes
+└── crates/
+    ├── roughcut-core/          # Pure-Rust library: ingest, 2-pass analysis, DSP, export, config
+    ├── roughcut-cli/           # Headless CLI binary (`roughcut`)
+    └── roughcut-ui/            # Native GPU-accelerated desktop app (`roughcut-ui`)
+```
+
+---
+
+## Quick Start
+
+### Build & Test
+
+```bash
+# Check and run the full test suite
+cargo test --workspace
+
+# Build release binaries
+cargo build --release --workspace
+```
+
+### CLI Usage (`roughcut`)
+
+```bash
+# Inspect session metadata, detected/acid BPM, active tracks, and Crest Factor
+roughcut path/to/session.tp7 --inspect
+
+# Render multiple share-ready formats simultaneously with the SWISS 71 tape flavor
+roughcut path/to/session.tp7 \
+  --flavor swiss-71 \
+  --drive 0.55 --glue 0.50 --tone 0.0 --width 1.0 \
+  --out wav,mp3-chat \
+  --trim-silence
+
+# Enforce a strict messenger upload cap (e.g., < 95 MB)
+roughcut path/to/marathon_jam.wv --flavor vca-bus --out mp3-chat --max-size 95
+```
+
+### Desktop GUI (`roughcut-ui`)
+
+Launch `roughcut-ui` (or `RoughCut.app` on macOS) and drag-and-drop any `.tp7/` bundle, `.wv` archive, multitrack `.wav`, or stem directory directly onto the window or Dock icon.
+
+---
+
+## Documentation
+
+* [`docs/SPECS.md`](docs/SPECS.md) — Complete system, DSP, export, UI, and native packaging specification.
+* [`docs/DSP_MATH.md`](docs/DSP_MATH.md) — Closed-form mathematical definitions, filter coefficients, and calibration formulas.
+* [`docs/FEASIBILITY.md`](docs/FEASIBILITY.md) — Cross-platform dependency verification and real-time latency/CPU budgets.
+
+---
+
+## License
+
+Licensed under the [Mozilla Public License 2.0](LICENSE) (`MPL-2.0`).
