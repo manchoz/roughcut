@@ -500,3 +500,7 @@ To enforce the format-aware ceilings (`-1.0 dBTP` lossless vs `-1.5 dBTP` lossy)
 For the bottom-bar `roughcut-ui` Gain Reduction VU meter (`docs/SPECS.md` §6), the instantaneous active Flavor gain reduction $\text{GR}_{\text{flavor,dB}}[n] \ge 0$ is smoothed via a 1st-order ANSI C16.5 $300.0\text{ ms}$ integration filter:
 
 $$\text{GR}_{\text{VU,dB}}[n] = \text{GR}_{\text{VU,dB}}[n-1] + \alpha(300.0\text{ ms}) \cdot \left(\text{GR}_{\text{flavor,dB}}[n] - \text{GR}_{\text{VU,dB}}[n-1]\right)$$
+
+### 5.3 Implementation & Real-Time Safety Constraints
+* **Feedback Unit Delay (`tube-60` §3.2):** The feedback sidechain detector MUST read the 1-sample delayed stereo output $y[n-1]$ ($z^{-1}$ unit delay) rather than solving an implicit algebraic loop, and MUST clamp $\text{GR}_{\text{tube,dB}}[n] \in [0.0, 18.0]\text{ dB}$.
+* **$O(1)$ Fixed-Capacity Monotonic Deque (`Limiter` §5.1):** The lookahead sliding-minimum filter over $N_{\text{LA}}$ samples MUST be backed by pre-allocated fixed-size ring arrays of length $N_{\text{LA}} + 1$ (zero dynamic resizing on the real-time `cpal` thread), guaranteeing strictly $O(1)$ amortized updates per frame.
