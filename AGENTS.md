@@ -1,12 +1,15 @@
 # AGENTS.md — Rough/Cut (`roughcut` / `RC`) Implementation Contract
 
 ## 1. Source-of-Truth Documentation
+
 Before writing or modifying code, consult the frozen specification baseline in `docs/`:
+
 - `docs/SPECS.md` (v0.3.0): Architecture, workspace layout, I/O, export profiles, UI layout, and OS packaging.
 - `docs/FEASIBILITY.md`: Approved Rust crates, edge-case resolutions (`.tp7/` 32-bit FLAC, `.wav.xz`, RIFF offset shifts), and real-time budget.
 - `docs/DSP_MATH.md`: Closed-form equations, filter coefficients, and macro mappings. Never invent arbitrary DSP constants.
 
 ## 2. Hard Architectural & Hygiene Rules
+
 - **License Standard (`MPL-2.0`):** Set `license = "MPL-2.0"` in `[workspace.package]` in the root `Cargo.toml` and inherit `license.workspace = true` across all workspace crates (`roughcut-core`, `roughcut-cli`, `roughcut-ui`). Keep `mp3lame-encoder` behind a default-on `mp3` Cargo feature in `roughcut-core` for clean LGPL-2.0+ compliance.
 - **Crate Isolation:** `roughcut-core` MUST NEVER depend on `egui`, `eframe`, `wgpu`, `cpal`, `rfd`, or any windowing/OS audio crate.
 - **Trademark Hygiene:** Zero third-party commercial brand names (Nagra, Neve, API, SSL, etc.) in code identifiers, UI labels, CLI flags, preset IDs, or metadata tags. Use `swiss-71`, `tube-60`, `brit-70`, `us-2520`, `vca-bus`.
@@ -14,6 +17,7 @@ Before writing or modifying code, consult the frozen specification baseline in `
 - **Zero Temp Files:** Ingest (`.tp7/`, `.wv`, `.wav`) and export pipelines MUST stream/demux in memory without writing temporary `.wav` files to disk.
 
 ## 3. Critical Implementation Guardrails
+
 1. **WavPack Build Resilience (`roughcut-core/build.rs`):**
    - Compile vendored BSD-3-Clause `libwavpack` C sources (`crates/roughcut-core/vendor/wavpack/`) via `cc` only when the directory exists or feature `bundled-wavpack` is enabled; gracefully fall back to the `wvunpack -q -raw -o -` streaming pipe so `cargo check` never fails if vendor C files are absent.
 2. **`tube-60` Vari-Mu Feedback Loop (`DSP_MATH.md` §3.2):**
@@ -25,7 +29,10 @@ Before writing or modifying code, consult the frozen specification baseline in `
    - Handle positional CLI args, `egui` `dropped_files`, and macOS `NSAppleEventManager` `'aevt'`/`'odoc'` events via a single `mpsc::Receiver<PathBuf>`.
 
 ## 4. Verification Loop (Mandatory Per Milestone)
+
 Every milestone must pass before moving on:
+
 1. `cargo check --workspace`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace`
+

@@ -14,22 +14,22 @@ Turn raw field recordings, hardware jam stems, and portable multitrack archives 
   * Multitrack WavPack (`.wv`) archives demultiplexed directly in memory
 * **Two-Pass Intelligent Gain Staging & Pre-Conditioning:**
   * **Pass 1 Analysis:** Computes per-stem integrated LUFS, gated RMS, Crest Factor, and detects the top 3 energy peaks for instant timeline navigation.
-  * **Auto-Gain (`TRIM`) & Subsonic HPF:** Normalizes stems to $-18.0\text{ dBFS}$ RMS with a $35\text{ Hz}$ 64-bit Cytomic SVF subsonic filter.
-  * **Auto-Peak Tamer (`TAME`):** Engages automatically on spiky stems ($\text{Crest Factor} > 16\text{ dB}$) with a soft-knee $2:1$ adaptive peak tamer.
-  * **Auto-Calibrate:** Scales the summed bus into each processor's sweet spot for $2.0\text{--}4.0\text{ dB}$ of natural gain reduction.
+  * **Auto-Gain (`TRIM`) & Subsonic HPF:** Normalizes stems to -18.0 dBFS RMS with a 35 Hz 64-bit Cytomic SVF subsonic filter.
+  * **Auto-Peak Tamer (`TAME`):** Engages automatically on spiky stems (Crest Factor > 16 dB) with a soft-knee 2:1 adaptive peak tamer.
+  * **Auto-Calibrate:** Scales the summed bus into each processor's sweet spot for 2.0–4.0 dB of natural gain reduction.
 * **5 Trademark-Clean Mastering Flavors:**
-  * **`SWISS 71`** — 1970s portable 15-ips field tape (2-track bus hysteresis, $82\text{ Hz}$ head bump, $15.5\text{ kHz}$ gap-loss roll-off, HF slew limiting).
+  * **`SWISS 71`** — 1970s portable 15-ips field tape (2-track bus hysteresis, 82 Hz head bump, 15.5 kHz gap-loss roll-off, HF slew limiting).
   * **`TUBE 60`** — 1960s vacuum tube console & feedback *vari-mu* compressor with progressive level-dependent ratio.
-  * **`BRIT 70`** — 1970s UK frequency-dependent iron-nickel transformer saturation ($250\text{ Hz}$ pre/de-emphasis) & wide-knee diode-bridge compression.
-  * **`US 2520`** — 1970s discrete op-amp saturation, $1.8\text{ kHz}$ midrange punch, and fast feedforward bus compression with a pink-tilt (`Thrust`-style) sidechain.
+  * **`BRIT 70`** — 1970s UK frequency-dependent iron-nickel transformer saturation (250 Hz pre/de-emphasis) & wide-knee diode-bridge compression.
+  * **`US 2520`** — 1970s discrete op-amp saturation, 1.8 kHz midrange punch, and fast feedforward bus compression with a pink-tilt (`Thrust`-style) sidechain.
   * **`VCA BUS`** — Modern precision VCA bus compression with dual-RC auto-release, harmonic drive, and console shelving EQ.
 * **Tactile Master Macros:**
-  * **`DRIVE`**, **`GLUE`**, **`TONE`** (symmetric Baxandall tilt EQ), and **`WIDTH`** (Mid/Side matrix with phase-coherent $130\text{ Hz}$ 4th-order Linkwitz-Riley bass-monoing).
+  * **`DRIVE`**, **`GLUE`**, **`TONE`** (symmetric Baxandall tilt EQ), and **`WIDTH`** (Mid/Side matrix with phase-coherent 130 Hz 4th-order Linkwitz-Riley bass-monoing).
 * **Simultaneous Multi-Format Export:**
   * Renders `wav` (24-bit PCM + RIFF chunks), `flac` (24-bit lossless), `mp3-hq` (320 kbps VBR), `mp3-chat` (~192 kbps VBR), `mp3-light` (~128 kbps VBR), and `aac` (256 kbps `.m4a`) in a single pass.
-  * Normalized to **$-14.0\text{ LUFS}$ integrated** with format-aware ITU-R BS.1770-4 True-Peak ceilings (**$-1.0\text{ dBTP}$** lossless, **$-1.5\text{ dBTP}$** lossy), `--trim-silence`, `--max-size <MB>`, metadata tags, and procedural $500\times 500\text{ px}$ waveform cover art.
+  * Normalized to **-14.0 LUFS integrated** with format-aware ITU-R BS.1770-4 True-Peak ceilings (**-1.0 dBTP** lossless, **-1.5 dBTP** lossy), `--trim-silence`, `--max-size <MB>`, metadata tags, and procedural 500×500 px waveform cover art.
 * **Native Desktop GUI & Headless CLI:**
-  * Zero web runtimes—100% pure Rust (`eframe`/`wgpu` + lock-free `cpal` real-time preview with level-matched `A/B BYPASS` and $300\text{ ms}$ ballistic GR VU metering).
+  * Zero web runtimes—100% pure Rust (`eframe`/`wgpu` + lock-free `cpal` real-time preview with level-matched `A/B BYPASS` and 300 ms ballistic GR VU metering).
 
 ---
 
