@@ -1,0 +1,15 @@
+[package]
+name = "roughcut-cli"
+description = "Headless CLI frontend for Rough/Cut"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "roughcut"
+path = "src/main.rs"
+
+[dependencies]
+roughcut-core.workspace = true
+clap.workspace = true

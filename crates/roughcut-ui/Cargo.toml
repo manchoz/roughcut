@@ -1,0 +1,38 @@
+[package]
+name = "roughcut-ui"
+description = "Native GPU-accelerated desktop UI for Rough/Cut"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "roughcut-ui"
+path = "src/main.rs"
+
+[dependencies]
+roughcut-core.workspace = true
+cpal.workspace = true
+rtrb.workspace = true
+portable-atomic.workspace = true
+eframe.workspace = true
+egui.workspace = true
+wgpu.workspace = true
+rfd.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winres.workspace = true
+
+[package.metadata.bundle]
+name = "RoughCut"
+identifier = "io.roughcut.app"
+version = "0.1.0"
+copyright = "Copyright (c) Rough/Cut Contributors"
+category = "Music"
+short_description = "Pure-Rust multitrack finalizer & analog bus processor"
+
+[package.metadata.packager]
+product-name = "RoughCut"
+identifier = "io.roughcut.app"
+category = "Music"
+short-description = "Pure-Rust multitrack finalizer & analog bus processor"

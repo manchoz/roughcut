@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/roughcut-core",
+    "crates/roughcut-cli",
+    "crates/roughcut-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+repository = "https://github.com/manchoz/RoughCut"
+
+[workspace.dependencies]
+# Internal crates
+roughcut-core = { path = "crates/roughcut-core" }
+
+# Core DSP, ingest, export & config crates (docs/FEASIBILITY.md §1)
+rayon = "1.10"
+symphonia = { version = "0.5.4", default-features = false, features = ["flac", "pcm", "wav"] }
+hound = "3.5"
+lzma-rs = "0.3"
+xz2 = { version = "0.1", features = ["static"] }
+ebur128 = "0.1.10"
+flacenc = "0.4"
+mp3lame-encoder = "0.2"
+id3 = "1.14"
+mp4ameta = "0.11"
+tiny-skia = "0.11"
+png = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+serde_json = "1.0"
+base64 = "0.22"
+directories = "5.0"
+cc = "1"
+
+# CLI crate
+clap = { version = "4.5", features = ["derive"] }
+
+# Native UI & real-time audio crates (never imported by roughcut-core)
+cpal = "0.15"
+rtrb = "0.3"
+portable-atomic = { version = "1.9", features = ["float"] }
+eframe = { version = "0.29", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "wayland", "x11"] }
+egui = "0.29"
+wgpu = "22.0"
+rfd = "0.15"
+winres = "0.1"
