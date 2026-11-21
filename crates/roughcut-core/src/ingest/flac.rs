@@ -209,6 +209,10 @@ fn decode_via_symphonia(
         append_symphonia_planar(&decoded, &mut channels);
     }
 
+    for ch in &mut channels {
+        ch.shrink_to_fit();
+    }
+
     Ok((info, channels))
 }
 

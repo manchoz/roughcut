@@ -18,8 +18,8 @@ pub const OFFLINE_LOOKAHEAD_MS: f32 = 5.0;
 pub const PREVIEW_LOOKAHEAD_MS: f32 = 1.5;
 
 const RELEASE_MS: f64 = 65.0;
-// Tiny -0.02 dB safety pad aligns our 12-tap Annex 2 Table 3 FIR strictly below `ebur128`'s 48-tap resampler.
-const CEILING_GUARD_DB: f64 = 0.02;
+// -0.05 dB safety pad aligns our 12-tap Annex 2 Table 3 FIR strictly below `ebur128`'s resampler.
+const CEILING_GUARD_DB: f64 = 0.05;
 
 /// Standardized ITU-R BS.1770-4 Annex 2 Table 3 4x polyphase 12-tap FIR coefficients (`DSP_MATH.md` §5.1).
 pub const ITU_BS1770_COEFFS: [[f64; 12]; 4] = [
@@ -412,6 +412,27 @@ pub struct FinalizerReport {
     pub max_limiter_gr_db: f32,
 }
 
+fn measure_lufs_and_tp_lin(
+    left: &[f32],
+    right: &[f32],
+    sample_rate: u32,
+) -> Result<(f32, f64), DspError> {
+    let mut meter = EbuR128::new(2, sample_rate, Mode::I | Mode::TRUE_PEAK)
+        .map_err(|e| DspError::LoudnessMeter(e.to_string()))?;
+    let planes: [&[f32]; 2] = [left, right];
+    meter
+        .add_frames_planar_f32(&planes)
+        .map_err(|e| DspError::LoudnessMeter(e.to_string()))?;
+    let lufs = meter
+        .loudness_global()
+        .map_or(f32::NEG_INFINITY, |v| v as f32);
+    let tp_lin = meter
+        .true_peak(0)
+        .unwrap_or(0.0)
+        .max(meter.true_peak(1).unwrap_or(0.0));
+    Ok((lufs, tp_lin))
+}
+
 /// Normalizes a stereo master buffer to `target_lufs` (clamped `[-12, +18] dB`) and enforces `ceiling_dbtp` (`FEASIBILITY.md` §3.1).
 pub fn normalize_and_limit_stereo(
     left: &mut [f32],
@@ -450,18 +471,34 @@ pub fn normalize_and_limit_stereo(
     let mut limiter = TruePeakLimiter::new(sample_rate, ceiling_dbtp, lookahead_ms);
     limiter.process_stereo_in_place(left, right);
 
-    let mut post_meter = EbuR128::new(2, sample_rate, Mode::I | Mode::TRUE_PEAK)
-        .map_err(|e| DspError::LoudnessMeter(e.to_string()))?;
-    let post_planes: [&[f32]; 2] = [left, right];
-    post_meter
-        .add_frames_planar_f32(&post_planes)
-        .map_err(|e| DspError::LoudnessMeter(e.to_string()))?;
-    let final_lufs = post_meter
-        .loudness_global()
-        .map_or(f32::NEG_INFINITY, |v| v as f32);
-    let tp_l = post_meter.true_peak(0).unwrap_or(0.0);
-    let tp_r = post_meter.true_peak(1).unwrap_or(0.0);
-    let tp_max = tp_l.max(tp_r);
+    let (mut final_lufs, mut tp_max) = measure_lufs_and_tp_lin(left, right, sample_rate)?;
+    let mut max_limiter_gr_db = limiter.max_gr_db();
+    let ceiling_target_lin = db_to_lin(f64::from(ceiling_dbtp));
+
+    if tp_max > ceiling_target_lin {
+        let overshoot_db = 20.0 * (tp_max / ceiling_target_lin).log10();
+        limiter.set_ceiling_dbtp(ceiling_dbtp - overshoot_db as f32 - 0.05);
+        limiter.process_stereo_in_place(left, right);
+        max_limiter_gr_db += limiter.max_gr_db();
+
+        (final_lufs, tp_max) = measure_lufs_and_tp_lin(left, right, sample_rate)?;
+
+        // Hard linear safety floor if any residual near-Nyquist or un-triggered peak still sits over ceiling.
+        if tp_max > ceiling_target_lin {
+            let trim = db_to_lin(f64::from(ceiling_dbtp) - 0.005) / tp_max;
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                *l = (f64::from(*l) * trim) as f32;
+                *r = (f64::from(*r) * trim) as f32;
+            }
+            let trim_db = 20.0 * trim.max(EPS_FLOOR).log10();
+            if final_lufs.is_finite() {
+                final_lufs += trim_db as f32;
+            }
+            tp_max *= trim;
+            max_limiter_gr_db += (-trim_db).max(0.0) as f32;
+        }
+    }
+
     let final_true_peak_dbtp = if tp_max <= 0.0 {
         f32::NEG_INFINITY
     } else {
@@ -473,6 +510,6 @@ pub fn normalize_and_limit_stereo(
         norm_gain_db,
         final_lufs,
         final_true_peak_dbtp,
-        max_limiter_gr_db: limiter.max_gr_db(),
+        max_limiter_gr_db,
     })
 }

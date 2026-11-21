@@ -697,3 +697,241 @@ fn ab_bypass_holds_match_gain_through_silence_gap() {
         "A/B bypass match gain drifted during silence gap: active={settled_gain}, held={held_gain}"
     );
 }
+
+fn windowed_cosine_buffer(
+    freq_hz: f64,
+    level_dbtp: f32,
+    phase_offset: f64,
+    sample_rate: u32,
+    frames: usize,
+    fade_samples: usize,
+) -> Vec<f32> {
+    let amp = f64::from(db_to_lin_f32(level_dbtp));
+    (0..frames)
+        .map(|i| {
+            let win = if i < fade_samples {
+                0.5 * (1.0 - (std::f64::consts::PI * i as f64 / fade_samples as f64).cos())
+            } else if i >= frames - fade_samples {
+                let tail = frames - 1 - i;
+                0.5 * (1.0 - (std::f64::consts::PI * tail as f64 / fade_samples as f64).cos())
+            } else {
+                1.0
+            };
+            let phase =
+                2.0 * std::f64::consts::PI * freq_hz * i as f64 / f64::from(sample_rate)
+                    + phase_offset;
+            (win * amp * phase.cos()) as f32
+        })
+        .collect()
+}
+
+#[test]
+fn true_peak_limiter_no_phantom_gr_on_sub_ceiling_hf_tones() {
+    let sr = 48_000_u32;
+    let frames = 4_800_usize;
+
+    for (freq_hz, level_dbtp) in [(5_000.0_f64, -1.40_f32), (10_000.0, -1.20), (12_000.0, -1.40)] {
+        let sig = windowed_cosine_buffer(
+            freq_hz,
+            level_dbtp,
+            std::f64::consts::FRAC_PI_4,
+            sr,
+            frames,
+            128,
+        );
+        let mut l = sig.clone();
+        let mut r = sig;
+        let mut limiter = TruePeakLimiter::new(sr, LOSSLESS_CEILING_DBTP, OFFLINE_LOOKAHEAD_MS);
+        limiter.process_stereo_in_place(&mut l, &mut r);
+        assert_eq!(
+            limiter.max_gr_db(),
+            0.0,
+            "{freq_hz} Hz @ {level_dbtp} dBTP triggered phantom limiting: {} dB",
+            limiter.max_gr_db()
+        );
+    }
+}
+
+#[test]
+fn normalize_and_limit_stereo_safety_trim_fallback_updates_metrics() {
+    let sr = 48_000_u32;
+    let frames = sr as usize;
+
+    let sig = windowed_cosine_buffer(8_000.0, -0.85, std::f64::consts::PI / 6.0, sr, frames, 256);
+
+    // Verify pass-1 limiter leaves ebur128 above -1.0 dBTP (0 dB GR) so the fallback branch runs.
+    let mut lim_l = sig.clone();
+    let mut lim_r = sig.clone();
+    let mut limiter = TruePeakLimiter::new(sr, LOSSLESS_CEILING_DBTP, OFFLINE_LOOKAHEAD_MS);
+    limiter.process_stereo_in_place(&mut lim_l, &mut lim_r);
+    assert_eq!(limiter.max_gr_db(), 0.0);
+    let (_, pre_trim_tp) = measure_lufs_and_true_peak_db(&lim_l, &lim_r, sr);
+    assert!(
+        pre_trim_tp > LOSSLESS_CEILING_DBTP,
+        "expected 8 kHz cosine post-limiter TP > {LOSSLESS_CEILING_DBTP}, got {pre_trim_tp}"
+    );
+
+    let mut l = sig.clone();
+    let mut r = sig;
+    let pre_lufs = crate::dsp::analysis::measure_stereo_lufs(&l, &r, sr).unwrap();
+    let report = normalize_and_limit_stereo(
+        &mut l,
+        &mut r,
+        sr,
+        pre_lufs,
+        LOSSLESS_CEILING_DBTP,
+        OFFLINE_LOOKAHEAD_MS,
+    )
+    .unwrap();
+
+    assert!(
+        report.final_true_peak_dbtp <= LOSSLESS_CEILING_DBTP,
+        "safety trim failed to enforce ceiling: {}",
+        report.final_true_peak_dbtp
+    );
+    assert!(
+        report.max_limiter_gr_db > 0.1,
+        "expected safety trim attenuation to be included in max_limiter_gr_db, got {}",
+        report.max_limiter_gr_db
+    );
+
+    let (indep_lufs, indep_tp) = measure_lufs_and_true_peak_db(&l, &r, sr);
+    assert!(
+        indep_tp <= LOSSLESS_CEILING_DBTP,
+        "independent ebur128 TP exceeded ceiling: {indep_tp}"
+    );
+    assert!(
+        (indep_lufs - report.final_lufs).abs() < 0.01,
+        "reported final_lufs ({}) diverged from independent ebur128 ({indep_lufs})",
+        report.final_lufs
+    );
+    assert!(
+        (indep_tp - report.final_true_peak_dbtp).abs() < 0.01,
+        "reported final_true_peak_dbtp ({}) diverged from independent ebur128 ({indep_tp})",
+        report.final_true_peak_dbtp
+    );
+}
+
+#[test]
+fn prepared_session_owned_matches_process_session_and_short_streaming_analysis() {
+    let sr = 48_000_u32;
+    let frames = sr as usize * 3;
+    let session = make_session(
+        sr,
+        vec![
+            StemTrack {
+                track_index: 1,
+                source_channels: (1, 1),
+                name: "Bass".to_owned(),
+                audio: StemChannels::Mono(sine_buffer(95.0, 0.25, sr, frames)),
+                is_silent: false,
+            },
+            StemTrack {
+                track_index: 2,
+                source_channels: (2, 3),
+                name: "Synth".to_owned(),
+                audio: StemChannels::Stereo([
+                    sine_buffer(330.0, 0.30, sr, frames),
+                    sine_buffer(520.0, 0.25, sr, frames),
+                ]),
+                is_silent: false,
+            },
+        ],
+    );
+
+    let default_opts = PipelineOptions::default();
+    let bypass_opts = PipelineOptions {
+        bypass: true,
+        ..PipelineOptions::default()
+    };
+    let prepared = prepare_session_owned(session.clone(), &default_opts).expect("prepare owned");
+
+    let mut swiss_ref = crate::flavors::Swiss71Flavor::new();
+    let mut swiss_prep = crate::flavors::Swiss71Flavor::new();
+    let mut brit_ref = crate::flavors::Brit70Flavor::new();
+    let mut brit_prep = crate::flavors::Brit70Flavor::new();
+    let mut bypass_ref = crate::flavors::Brit70Flavor::new();
+    let mut bypass_prep = crate::flavors::Brit70Flavor::new();
+
+    let cases: [(&str, &mut dyn MasteringFlavor, &mut dyn MasteringFlavor, &PipelineOptions); 3] = [
+        ("swiss-71", &mut swiss_ref, &mut swiss_prep, &default_opts),
+        ("brit-70", &mut brit_ref, &mut brit_prep, &default_opts),
+        ("brit-70-bypass", &mut bypass_ref, &mut bypass_prep, &bypass_opts),
+    ];
+
+    for (label, fl_ref, fl_prep, opts) in cases {
+        let ref_out = process_session(&session, fl_ref, opts).expect("process_session");
+        let prep_out = process_prepared_session(&prepared, fl_prep, opts)
+            .expect("process_prepared_session");
+
+        assert_eq!(ref_out.analysis, prep_out.analysis, "{label}: analysis mismatch");
+        assert_eq!(
+            ref_out.sum_metrics, prep_out.sum_metrics,
+            "{label}: sum_metrics mismatch"
+        );
+        assert_eq!(
+            ref_out.auto_calibrate_gain_db.to_bits(),
+            prep_out.auto_calibrate_gain_db.to_bits(),
+            "{label}: auto_calibrate_gain_db mismatch"
+        );
+        assert_eq!(ref_out.finalizer, prep_out.finalizer, "{label}: finalizer mismatch");
+        assert_eq!(
+            ref_out.max_flavor_gr_db.to_bits(),
+            prep_out.max_flavor_gr_db.to_bits(),
+            "{label}: max_flavor_gr_db mismatch"
+        );
+        assert_eq!(
+            ref_out.avg_flavor_gr_db.to_bits(),
+            prep_out.avg_flavor_gr_db.to_bits(),
+            "{label}: avg_flavor_gr_db mismatch"
+        );
+        assert_eq!(ref_out.left.len(), prep_out.left.len());
+        assert_eq!(ref_out.right.len(), prep_out.right.len());
+        for (i, (&a, &b)) in ref_out.left.iter().zip(prep_out.left.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{label}: left mismatch at {i}");
+        }
+        for (i, (&a, &b)) in ref_out.right.iter().zip(prep_out.right.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{label}: right mismatch at {i}");
+        }
+    }
+
+    // Streaming `analyze_session` handles < 50 ms and < 400 ms sessions with valid peak markers.
+    for short_frames in [512_usize, 4_800_usize] {
+        let short_sess = make_session(
+            sr,
+            vec![
+                StemTrack {
+                    track_index: 1,
+                    source_channels: (1, 1),
+                    name: "ShortMono".to_owned(),
+                    audio: StemChannels::Mono(sine_buffer(220.0, 0.2, sr, short_frames)),
+                    is_silent: false,
+                },
+                StemTrack {
+                    track_index: 2,
+                    source_channels: (2, 3),
+                    name: "ShortStereo".to_owned(),
+                    audio: StemChannels::Stereo([
+                        sine_buffer(440.0, 0.3, sr, short_frames),
+                        sine_buffer(660.0, 0.25, sr, short_frames),
+                    ]),
+                    is_silent: false,
+                },
+            ],
+        );
+        let short_analysis = analyze_session(&short_sess, -18.0, 16.0);
+        assert!(
+            short_analysis.raw_sum_rms_dbfs.is_finite(),
+            "short_frames={short_frames}: non-finite raw_sum_rms_dbfs"
+        );
+        assert!(
+            short_analysis.raw_sum_peak_dbfs.is_finite(),
+            "short_frames={short_frames}: non-finite raw_sum_peak_dbfs"
+        );
+        assert_eq!(
+            short_analysis.top_energy_timestamps_sec.len(),
+            1,
+            "short_frames={short_frames}: expected 1 fallback peak marker"
+        );
+    }
+}

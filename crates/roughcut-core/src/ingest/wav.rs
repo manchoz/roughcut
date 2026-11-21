@@ -159,6 +159,9 @@ fn decode_via_hound<R: Read>(
             )));
         }
     }
+    for ch in &mut channels {
+        ch.shrink_to_fit();
+    }
     Ok(channels)
 }
 
@@ -251,6 +254,10 @@ pub(crate) fn decode_pcm_stream<R: Read>(
         if leftover > 0 {
             buf.copy_within(complete_bytes..total, 0);
         }
+    }
+
+    for ch in &mut channels {
+        ch.shrink_to_fit();
     }
 
     Ok(channels)

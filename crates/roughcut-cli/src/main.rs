@@ -1,6 +1,7 @@
 use clap::Parser;
 use roughcut_core::config::{ConfigStore, MacroOverrides, RuntimeOverrides};
-use roughcut_core::dsp::{process_session, PassthroughFlavor, PipelineOptions, PipelineOutput};
+use roughcut_core::dsp::{process_session, PipelineOptions, PipelineOutput};
+use roughcut_core::flavors::create_flavor;
 use roughcut_core::export::write_preview_wav_24bit;
 use roughcut_core::ingest::{
     load_session, ChannelGrouping, IngestOptions, MultitrackSession, StemChannels,
@@ -38,6 +39,14 @@ struct Cli {
     /// Hardware setup profile name from setups/<name>.toml
     #[arg(long, value_name = "NAME")]
     setup: Option<String>,
+
+    /// Harmonic/tape/tube/transformer drive (0.0 .. 1.0)
+    #[arg(long, value_name = "VAL")]
+    drive: Option<f32>,
+
+    /// Bus compressor threshold & parallel mix (0.0 .. 1.0)
+    #[arg(long, value_name = "VAL")]
+    glue: Option<f32>,
 
     /// Symmetric Baxandall tilt EQ (-1.0 warm .. +1.0 air)
     #[arg(long, value_name = "VAL", allow_hyphen_values = true)]
@@ -124,9 +133,10 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         setup: cli.setup.clone(),
         flavor: cli.flavor.clone(),
         macros: MacroOverrides {
+            drive: cli.drive,
+            glue: cli.glue,
             tone: cli.tone,
             width: cli.width,
-            ..Default::default()
         },
         include_silent_tracks: cli.include_silent.then_some(true),
         ..Default::default()
@@ -148,16 +158,17 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
 
     let session = load_session(input_path, &ingest_opts).map_err(|e| e.to_string())?;
 
-    let mut flavor = PassthroughFlavor::for_engine(resolved.flavor_engine);
+    let mut flavor = create_flavor(resolved.flavor_engine);
     let mut pipeline_opts =
         PipelineOptions::from_resolved_config(&resolved, resolved.export.lossless_true_peak_dbtp);
     pipeline_opts.bypass = cli.bypass;
 
-    let output = process_session(&session, &mut flavor, &pipeline_opts).map_err(|e| e.to_string())?;
+    let output =
+        process_session(&session, flavor.as_mut(), &pipeline_opts).map_err(|e| e.to_string())?;
 
     let should_print_inspect = cli.inspect || cli.preview_wav.is_none();
     if should_print_inspect {
-        print_inspection(&session, &resolved.flavor_name, &output, cli.bypass);
+        print_inspection(&session, flavor.id(), &resolved.flavor_name, &output, cli.bypass);
     }
 
     if let Some(out_wav) = cli.preview_wav.as_deref() {
@@ -181,6 +192,7 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
 
 fn print_inspection(
     session: &MultitrackSession,
+    flavor_id: &str,
     flavor_name: &str,
     out: &PipelineOutput,
     bypass: bool,
@@ -296,9 +308,16 @@ fn print_inspection(
             .collect();
         println!("Markers : Top energy peaks at {}", markers.join(", "));
     }
+    let flavor_label = if flavor_name == flavor_id {
+        flavor_id.to_owned()
+    } else {
+        format!("{flavor_name} [{flavor_id}]")
+    };
     println!(
-        "Pass 2  : Flavor={} (passthrough) | Pre-Cal Sum={} (Crest {:.1} dB) | Auto-Cal={:+.2} dB{}",
-        flavor_name,
+        "Pass 2  : Flavor={} | GR max={:.2} dB, avg={:.2} dB | Pre-Cal Sum={} (Crest {:.1} dB) | Auto-Cal={:+.2} dB{}",
+        flavor_label,
+        out.max_flavor_gr_db,
+        out.avg_flavor_gr_db,
         format_db(out.sum_metrics.integrated_lufs),
         out.sum_metrics.crest_factor_db,
         out.auto_calibrate_gain_db,
@@ -453,5 +472,90 @@ mod tests {
 
         let reloaded = load_session(&out_wav, &IngestOptions::default()).expect("reload bypass wav");
         assert_eq!(reloaded.metadata.num_frames, frames);
+    }
+
+    #[test]
+    fn cli_drive_and_glue_flags_override_macros_and_validate_bounds() {
+        let dir = TempDirGuard::new("drive_glue");
+        let cfg_dir = dir.path().join("cfg");
+        let in_wav = dir.path().join("input.wav");
+        let out_wav = dir.path().join("out_macros.wav");
+        let sr = 48_000u32;
+        let frames = sr as usize;
+
+        write_test_stereo_wav(&in_wav, sr, frames);
+
+        let cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--inspect",
+            "--flavor",
+            "vca-bus",
+            "--drive",
+            "0.85",
+            "--glue",
+            "0.25",
+            "--preview-wav",
+            out_wav.to_str().unwrap(),
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse drive and glue cli args");
+
+        assert_eq!(cli.drive, Some(0.85));
+        assert_eq!(cli.glue, Some(0.25));
+
+        let store = ConfigStore::resolve(cli.config_dir.as_deref()).expect("resolve config store");
+        let runtime = RuntimeOverrides {
+            flavor: cli.flavor.clone(),
+            macros: MacroOverrides {
+                drive: cli.drive,
+                glue: cli.glue,
+                tone: cli.tone,
+                width: cli.width,
+            },
+            ..Default::default()
+        };
+        let resolved = store
+            .resolve_effective(None, &runtime)
+            .expect("resolve config with drive/glue");
+        assert_eq!(resolved.macros.drive, 0.85);
+        assert_eq!(resolved.macros.glue, 0.25);
+
+        run_session(&store, &in_wav, &cli).expect("run_session with --drive and --glue");
+        let reloaded =
+            load_session(&out_wav, &IngestOptions::default()).expect("reload macro preview wav");
+        assert_eq!(reloaded.metadata.num_frames, frames);
+
+        // Out-of-range --drive or --glue values are rejected cleanly during validation.
+        let bad_drive = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--drive",
+            "1.5",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse out-of-range drive");
+        let err = run_session(&store, &in_wav, &bad_drive).unwrap_err();
+        assert!(
+            err.contains("macros.drive"),
+            "expected drive range validation error, got: {err}"
+        );
+
+        let bad_glue = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--glue",
+            "1.2",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse out-of-range glue");
+        let err = run_session(&store, &in_wav, &bad_glue).unwrap_err();
+        assert!(
+            err.contains("macros.glue"),
+            "expected glue range validation error, got: {err}"
+        );
     }
 }

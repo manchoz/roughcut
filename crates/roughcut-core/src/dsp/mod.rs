@@ -29,10 +29,13 @@ pub use limiter::{
 pub use master_macros::{
     glue_makeup_gain_db, glue_threshold_shift_db, glue_wet_mix, ToneTiltEq, WidthBassMono,
 };
-pub use pipeline::{process_session, MasterBusProcessor, PipelineOptions, PipelineOutput};
+pub use pipeline::{
+    prepare_session, prepare_session_owned, process_prepared_session, process_session,
+    MasterBusProcessor, PipelineOptions, PipelineOutput, PreparedSession,
+};
 pub use precondition::{
-    balance_gains_stereo, pan_gains_mono, precondition_stems_parallel, AutoPeakTamer,
-    ChannelPreconditioner, PreconditionedStem,
+    balance_gains_stereo, pan_gains_mono, precondition_stems_in_place, precondition_stems_parallel,
+    AutoPeakTamer, ChannelPreconditioner, PreconditionedStem,
 };
 pub use primitives::{
     db_to_lin, db_to_lin_f32, flush_subnormal, lin_to_db, one_pole_coeff,

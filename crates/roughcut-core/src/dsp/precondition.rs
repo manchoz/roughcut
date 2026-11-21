@@ -224,6 +224,51 @@ pub struct PreconditionedStem {
     pub max_tame_gr_db: f32,
 }
 
+fn has_any_solo(tracks: &[StemTrack], track_configs: &BTreeMap<usize, ResolvedTrackConfig>) -> bool {
+    tracks
+        .iter()
+        .any(|t| track_configs.get(&t.track_index).is_some_and(|c| c.solo))
+}
+
+fn build_track_preconditioner(
+    track: &StemTrack,
+    analysis: &StemAnalysis,
+    track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+    sample_rate: u32,
+    subsonic_hpf_hz: f32,
+    any_solo: bool,
+) -> Option<(ChannelPreconditioner, f32, f32, bool)> {
+    let cfg = track_configs.get(&track.track_index);
+    let muted = cfg.is_some_and(|c| c.mute);
+    let soloed = cfg.is_some_and(|c| c.solo);
+    if muted || (any_solo && !soloed) {
+        return None;
+    }
+
+    let user_trim_db = cfg.map_or(0.0, |c| c.trim_db);
+    let pan = cfg.map_or(0.0, |c| c.pan);
+    let tame_active = if analysis.is_silent {
+        false
+    } else {
+        cfg.and_then(|c| c.tame)
+            .unwrap_or(analysis.auto_tame_recommended)
+    };
+    let applied_trim_db = if analysis.is_silent {
+        user_trim_db
+    } else {
+        analysis.auto_trim_db + user_trim_db
+    };
+
+    let cond = ChannelPreconditioner::new(
+        sample_rate,
+        subsonic_hpf_hz,
+        applied_trim_db,
+        tame_active,
+        pan,
+    );
+    Some((cond, pan, applied_trim_db, tame_active))
+}
+
 /// Runs Pass 1 `TRIM`, `35 Hz` Subsonic HPF, and adaptive `TAME` concurrently across active stems (`rayon`).
 #[must_use]
 pub fn precondition_stems_parallel(
@@ -233,42 +278,20 @@ pub fn precondition_stems_parallel(
     sample_rate: u32,
     subsonic_hpf_hz: f32,
 ) -> Vec<PreconditionedStem> {
-    let any_solo = tracks
-        .iter()
-        .any(|t| track_configs.get(&t.track_index).is_some_and(|c| c.solo));
+    let any_solo = has_any_solo(tracks, track_configs);
 
     tracks
         .par_iter()
         .zip(analyses.par_iter())
         .filter_map(|(track, analysis)| {
-            let cfg = track_configs.get(&track.track_index);
-            let muted = cfg.is_some_and(|c| c.mute);
-            let soloed = cfg.is_some_and(|c| c.solo);
-            if muted || (any_solo && !soloed) {
-                return None;
-            }
-
-            let user_trim_db = cfg.map_or(0.0, |c| c.trim_db);
-            let pan = cfg.map_or(0.0, |c| c.pan);
-            let tame_active = if analysis.is_silent {
-                false
-            } else {
-                cfg.and_then(|c| c.tame)
-                    .unwrap_or(analysis.auto_tame_recommended)
-            };
-            let applied_trim_db = if analysis.is_silent {
-                user_trim_db
-            } else {
-                analysis.auto_trim_db + user_trim_db
-            };
-
-            let mut cond = ChannelPreconditioner::new(
+            let (mut cond, pan, applied_trim_db, tame_active) = build_track_preconditioner(
+                track,
+                analysis,
+                track_configs,
                 sample_rate,
                 subsonic_hpf_hz,
-                applied_trim_db,
-                tame_active,
-                pan,
-            );
+                any_solo,
+            )?;
 
             let mut max_gr = 0.0_f32;
             let audio = match &track.audio {
@@ -301,6 +324,67 @@ pub fn precondition_stems_parallel(
             Some(PreconditionedStem {
                 track_index: track.track_index,
                 audio,
+                pan,
+                applied_trim_db,
+                tame_active,
+                max_tame_gr_db: max_gr,
+            })
+        })
+        .collect()
+}
+
+/// Runs Pass 1 `TRIM`, `35 Hz` Subsonic HPF, and adaptive `TAME` in-place across owned stems (`rayon`).
+#[must_use]
+pub fn precondition_stems_in_place(
+    tracks: Vec<StemTrack>,
+    analyses: &[StemAnalysis],
+    track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+    sample_rate: u32,
+    subsonic_hpf_hz: f32,
+) -> Vec<PreconditionedStem> {
+    let any_solo = has_any_solo(&tracks, track_configs);
+
+    tracks
+        .into_par_iter()
+        .zip(analyses.par_iter())
+        .filter_map(|(mut track, analysis)| {
+            let (mut cond, pan, applied_trim_db, tame_active) = build_track_preconditioner(
+                &track,
+                analysis,
+                track_configs,
+                sample_rate,
+                subsonic_hpf_hz,
+                any_solo,
+            )?;
+
+            let mut max_gr = 0.0_f32;
+            match &mut track.audio {
+                StemChannels::Mono(ch) => {
+                    for s in ch.iter_mut() {
+                        *s = cond.process_mono_sample(*s);
+                        if tame_active {
+                            max_gr = max_gr.max(cond.tamer.current_gr_db());
+                        }
+                    }
+                }
+                StemChannels::Stereo([l, r]) => {
+                    let n = l.len().min(r.len());
+                    l.truncate(n);
+                    r.truncate(n);
+                    for (sl, sr_s) in l.iter_mut().zip(r.iter_mut()) {
+                        let (yl, yr) = cond.process_stereo_sample(*sl, *sr_s);
+                        *sl = yl;
+                        *sr_s = yr;
+                        if tame_active {
+                            max_gr = max_gr.max(cond.tamer.current_gr_db());
+                        }
+                    }
+                }
+            }
+
+            Some(PreconditionedStem {
+                track_index: track.track_index,
+                audio: track.audio,
                 pan,
                 applied_trim_db,
                 tame_active,

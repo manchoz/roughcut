@@ -13,7 +13,8 @@ use crate::dsp::limiter::{
 };
 use crate::dsp::master_macros::{ToneTiltEq, WidthBassMono};
 use crate::dsp::precondition::{
-    balance_gains_stereo, pan_gains_mono, precondition_stems_parallel, PreconditionedStem,
+    balance_gains_stereo, pan_gains_mono, precondition_stems_in_place, precondition_stems_parallel,
+    PreconditionedStem,
 };
 use crate::dsp::primitives::{db_to_lin_f32, VuBallistics};
 use crate::dsp::DspError;
@@ -81,12 +82,16 @@ pub struct PipelineOutput {
     pub avg_flavor_gr_db: f32,
 }
 
-/// Executes Pass 1 (analysis + pre-conditioning) and Pass 2 (summing + auto-calibrate + flavor + macros + limiter).
-pub fn process_session(
-    session: &MultitrackSession,
-    flavor: &mut dyn MasteringFlavor,
-    options: &PipelineOptions,
-) -> Result<PipelineOutput, DspError> {
+/// Reusable Pass 1 analysis and pre-conditioned stems for multi-flavor Pass 2 rendering.
+#[derive(Debug, Clone)]
+pub struct PreparedSession {
+    pub sample_rate: u32,
+    pub num_frames: usize,
+    pub analysis: SessionAnalysis,
+    pub stems: Vec<PreconditionedStem>,
+}
+
+fn validate_session_for_prepare(session: &MultitrackSession) -> Result<(u32, usize), DspError> {
     let sr = session.metadata.sample_rate;
     if sr == 0 {
         return Err(DspError::InvalidSampleRate(sr));
@@ -100,28 +105,88 @@ pub fn process_session(
     if session.tracks.is_empty() || n_frames == 0 {
         return Err(DspError::EmptyInput);
     }
+    Ok((sr, n_frames))
+}
 
-    // Pass 1a: Offline session scan (LUFS, RMS, Crest Factor, Top-3 jump markers).
+/// Runs Pass 1 analysis and parallel stem pre-conditioning into a reusable [`PreparedSession`].
+pub fn prepare_session(
+    session: &MultitrackSession,
+    options: &PipelineOptions,
+) -> Result<PreparedSession, DspError> {
+    let (sr, n_frames) = validate_session_for_prepare(session)?;
     let analysis = analyze_session(
         session,
         options.auto_gain_target_dbfs,
         options.tame_crest_threshold_db,
     );
-
-    // Pass 1b: Parallel per-stem TRIM, 35 Hz HPF, and adaptive TAME.
-    let preconditioned = precondition_stems_parallel(
+    let stems = precondition_stems_parallel(
         &session.tracks,
         &analysis.stems,
         &options.tracks,
         sr,
         options.subsonic_hpf_hz,
     );
+    Ok(PreparedSession {
+        sample_rate: sr,
+        num_frames: n_frames,
+        analysis,
+        stems,
+    })
+}
+
+/// Consumes `session` and executes Pass 1 pre-conditioning in-place to avoid duplicating stem buffers.
+pub fn prepare_session_owned(
+    session: MultitrackSession,
+    options: &PipelineOptions,
+) -> Result<PreparedSession, DspError> {
+    let (sr, n_frames) = validate_session_for_prepare(&session)?;
+    let analysis = analyze_session(
+        &session,
+        options.auto_gain_target_dbfs,
+        options.tame_crest_threshold_db,
+    );
+    let stems = precondition_stems_in_place(
+        session.tracks,
+        &analysis.stems,
+        &options.tracks,
+        sr,
+        options.subsonic_hpf_hz,
+    );
+    Ok(PreparedSession {
+        sample_rate: sr,
+        num_frames: n_frames,
+        analysis,
+        stems,
+    })
+}
+
+/// Executes Pass 1 (analysis + pre-conditioning) and Pass 2 (summing + auto-calibrate + flavor + macros + limiter).
+pub fn process_session(
+    session: &MultitrackSession,
+    flavor: &mut dyn MasteringFlavor,
+    options: &PipelineOptions,
+) -> Result<PipelineOutput, DspError> {
+    let prepared = prepare_session(session, options)?;
+    process_prepared_session(&prepared, flavor, options)
+}
+
+/// Executes Pass 2 (summing + auto-calibrate + flavor + macros + limiter) on a [`PreparedSession`].
+pub fn process_prepared_session(
+    prepared: &PreparedSession,
+    flavor: &mut dyn MasteringFlavor,
+    options: &PipelineOptions,
+) -> Result<PipelineOutput, DspError> {
+    let sr = prepared.sample_rate;
+    if sr == 0 {
+        return Err(DspError::InvalidSampleRate(sr));
+    }
+    let n_frames = prepared.num_frames;
+    if n_frames == 0 {
+        return Err(DspError::EmptyInput);
+    }
 
     // Optional per-channel flavor stage prior to summing; avoid redundant dry buffers when not bypassing.
-    let channel_slots: usize = preconditioned
-        .iter()
-        .map(|s| s.audio.num_channels())
-        .sum();
+    let channel_slots: usize = prepared.stems.iter().map(|s| s.audio.num_channels()).sum();
     flavor.prepare(sr, channel_slots);
     flavor.reset();
 
@@ -133,12 +198,12 @@ pub fn process_session(
     let (mut bus_l, mut bus_r, mut dry_buf) = if flavor.has_per_channel_stage() {
         let dry = options
             .bypass
-            .then(|| sum_preconditioned_stems(&preconditioned, n_frames));
+            .then(|| sum_preconditioned_stems(&prepared.stems, n_frames));
         let (bl, br) =
-            sum_with_per_channel_flavor(&preconditioned, n_frames, flavor, flavor_params);
+            sum_with_per_channel_flavor(&prepared.stems, n_frames, flavor, flavor_params);
         (bl, br, dry)
     } else {
-        let sum = sum_preconditioned_stems(&preconditioned, n_frames);
+        let sum = sum_preconditioned_stems(&prepared.stems, n_frames);
         if options.bypass {
             let dry = sum.clone();
             (sum.0, sum.1, Some(dry))
@@ -199,7 +264,7 @@ pub fn process_session(
     Ok(PipelineOutput {
         left: bus_l,
         right: bus_r,
-        analysis,
+        analysis: prepared.analysis.clone(),
         sum_metrics,
         auto_calibrate_gain_db: auto_cal_db,
         finalizer,

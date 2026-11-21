@@ -359,10 +359,10 @@ Inside `Oversampler2x` (operating at $f_{s,2} = 2 f_s$, step $T_2 = 1/f_{s,2}$):
 
 **1. Asymmetric Tape Bias & RK2 Jiles-Atherton / Langevin State Evolution (clean-room derivation from `HysteresisProcessing` & `HysteresisOps`):**
 
-* Magnetic field input with subtle 2nd-harmonic bias asymmetry ($\beta_{\text{bias}} = 0.035$):
+* Magnetic field input with subtle 2nd-harmonic bias asymmetry ($\beta_{\text{bias}} = 0.035$); the $C^\infty$-smooth $\tanh(4.0(u[k] + 0.25))$ transition eliminates the step discontinuity and differentiator impulse at $u[k] = -0.25$ while preserving exact unity small-signal slope $\left.\frac{dH}{du}\right| _ {u=0} = g_d$:
 
 $$
-H[k] = g_d \cdot u[k] + \beta_{\text{bias}} \cdot \left(g_d u[k]\right)^2 \cdot \mathrm{sgn}(u[k] + 0.25)
+H[k] = g_d \cdot u[k] + \beta_{\text{bias}} \cdot \left(g_d u[k]\right)^2 \cdot \tanh\left(4.0 \cdot (u[k] + 0.25)\right)
 $$
 
 * Alpha-transform time derivative ($\alpha_d = 0.75$):
@@ -423,7 +423,7 @@ M[k-1] + k_2 & \text{if } |M[k-1] + k_2| \le 20.0 \text{ and finite} \\
 \end{aligned}
 $$
 
-* Inverse Initial Susceptibility Normalization ($\mu_{\text{norm}} = \frac{3.0 a}{c M_s}$, ensuring exact $0.00\text{ dB}$ unity small-signal gain) & `DcBlocker1(10.0 Hz)`:
+* Inverse Initial Susceptibility Normalization ($\mu_{\text{norm}} = \frac{3.0 a}{c M_s} - \alpha_{\text{JA}}$, the exact reciprocal of $\left.\frac{f_2}{f_3}\right| _ {Q=0} = \frac{c M_s / (3a)}{1 - c \alpha_{\text{JA}} M_s / (3a)}$, ensuring exact $1.000000$ / $0.00\text{ dB}$ unity small-signal gain) & `DcBlocker1(10.0 Hz)`:
 
 $$
 w[k] = \mathrm{DcBlocker1} _ {10\text{ Hz}}\left(\frac{\mu_{\text{norm}} \cdot M[k]}{g_d}\right)
@@ -447,7 +447,7 @@ $$
 
 Feedback-style stereo-linked (90% link) magnetic compression stage:
 
-* **Parameters:** Ratio $R = 2.2 : 1$, Soft-Knee $W = 9.0\text{ dB}$, Attack $\tau_{\text{att}} = 8.0\text{ ms}$, Release $\tau_{\text{rel}} = 120.0\text{ ms}$.
+* **Parameters:** Nominal Gain-Computer Ratio $R = 2.2 : 1$ ($S = 1 - 1/R \approx 0.545$), Soft-Knee $W = 9.0\text{ dB}$, Attack $\tau_{\text{att}} = 8.0\text{ ms}$, Release $\tau_{\text{rel}} = 120.0\text{ ms}$. Because the feedback detector senses the $z^{-1}$-delayed wet output $y_{\text{wet}}[n-1]$, the effective steady-state feedback compression ratio above the knee is $R_{\text{eff}} = 1 + S = 2 - 1/R \approx 1.55 : 1$.
 * **Threshold & Parallel Mix Mapping:** Defined by the universal `GLUE` law in §4.2 with base threshold $T_0(\text{swiss-71}) = -14.5\text{ dBFS}$.
 
 ---
@@ -550,7 +550,7 @@ On the summed stereo bus:
 
 #### Stage 3: Diode-Bridge Soft-Knee Bus Compressor (`GLUE`)
 
-* **Gain Computer:** Feedforward/feedback hybrid law with a wide **$W = 12.0\text{ dB}$ soft knee** and ratio $R = 3.0 : 1$ ($S = 2/3$).
+* **Gain Computer:** 50/50 linear feedforward + $z^{-1}$ feedback hybrid detector ($0.5 |x[n]| + 0.5 |y_{\text{wet}}[n-1]|$) with a wide **$W = 12.0\text{ dB}$ soft knee** and nominal gain-computer ratio $R = 3.0 : 1$ ($S = 2/3$), yielding a progressive effective compression ratio starting at $2.0 : 1$ near threshold and reaching $\approx 2.1 : 1$ at nominal $3\text{ dB}$ GR (rising smoothly toward $3.0 : 1$ under heavy compression as the feedforward term dominates).
 * **Ballistics:** Medium-fast punchy attack $\tau_{\text{att}} = 12.0\text{ ms}$; dual-stage auto-release $\tau_{\text{rel,fast}} = 100.0\text{ ms}$, $\tau_{\text{rel,slow}} = 450.0\text{ ms}$; stereo linkage 85% ($e_{\text{link}} = 0.85 \max(e_L, e_R) + 0.15 e_{L/R}$).
 * **Post-Compressor Line-Amp Saturation (`Oversampler2x`):** Subtle cosine bridge rectifier $y \leftarrow y - \mathrm{sgn}(y)(1 - \cos(\min(|y| \cdot 0.45, 1.0))) \cdot 0.15$.
 * Base threshold at `GLUE = 0.5`: $T_0(\text{brit-70}) = -15.0\text{ dBFS}$.
@@ -585,13 +585,14 @@ To preserve sub-bass and kick-drum impact while locking the midrange and high fr
    * **Filter 3 (High-Mid Tilt Boost):** `CytomicSvf64::HS` at $f_3 = 2400.0\text{ Hz}$, $Q = 0.55$, gain $G_3 = +4.5\text{ dB}$.
    * *Resulting Sidechain Response:* Approximately $+3.0\text{ dB/octave}$ slope from $90\text{ Hz}$ to $8\text{ kHz}$ ($-9\text{ dB}$ at $90\text{ Hz}$, $0\text{ dB}$ at $700\text{ Hz}$, $+4.5\text{ dB}$ above $4\text{ kHz}$), equalizing pink-noise energy per octave across the detector.
 2. **Feedforward Gain Computer & Ballistics:**
+   * Linear Pre-Detector (`det_env`): `SwitchingEnvelope` ($\tau_{\text{att,det}} = 0.1\text{ ms}$, $\tau_{\text{rel,det}} = 12.0\text{ ms}$) applied to $|x_{\text{SC,tilt}}[n]|$ before `lin_to_db` and the soft-knee gain computer.
    * Ratio: $R = 3.5 : 1$ ($S = 0.7143$)
    * Tight Knee: $W = 4.0\text{ dB}$
    * Attack: $\tau_{\text{att}} = 15.0\text{ ms}$
    * Fast Punchy Release: $\tau_{\text{rel}} = 85.0\text{ ms}$
    * Stereo Link: 100%
    * Base threshold at `GLUE = 0.5`: $T_0(\text{us-2520}) = -15.5\text{ dBFS}$.
-3. **Output Transformer Stage (`Oversampler2x`):** Symmetric odd-harmonic transformer soft-clipper $y \leftarrow \tanh(g_{\text{out}} y) / \tanh(g_{\text{out}})$ with $g_{\text{out}}(d) = 0.5 + 0.7 \cdot d$.
+3. **Output Transformer Stage (`Oversampler2x`):** Symmetric odd-harmonic transformer soft-clipper $y \leftarrow \tanh(g_{\text{out}} y) / g_{\text{out}}$ with $g_{\text{out}}(d) = 0.5 + 0.7 \cdot d$, preserving exact $1.000000$ small-signal origin slope.
 
 ---
 
@@ -606,8 +607,9 @@ Each stem channel $i, c$ undergoes deterministic micro-tolerance gain and high-f
 
 #### Stage 2: Feedforward Quad-VCA Bus Compressor with Parallel RC Auto-Release (`GLUE`)
 
-**1. Ratio & Attack Scaling with `GLUE`:**
+**1. Pre-Detector, Ratio & Attack Scaling with `GLUE`:**
 
+* Stereo-RMS Pre-Detector (`det_env`): Raw stereo RMS level $u_{\text{raw}}[n] = \sqrt{0.5(x_L^2[n] + x_R^2[n])}$ is smoothed by a linear `SwitchingEnvelope` ($\tau_{\text{att,det}} = 0.1\text{ ms}$, $\tau_{\text{rel,det}} = 12.0\text{ ms}$) before `lin_to_db` and the soft-knee gain computer producing $r[n]$.
 * Ratio: $R(g_{\text{glue}}) = 2.0 + 2.0 \cdot \max(0.0, 2.0 g_{\text{glue}} - 1.0)$ ($2.0:1$ for $g_{\text{glue}} \le 0.5$, smoothly increasing to $4.0:1$ at $g_{\text{glue}} = 1.0$).
 * Knee Width: $W = 3.0\text{ dB}$
 * Slow Transient-Pass Attack: $\tau_{\text{att}}(g_{\text{glue}}) = 25.0\text{ ms} - 10.0\text{ ms} \cdot g_{\text{glue}}$ ($20.0\text{ ms}$ at nominal $g_{\text{glue}} = 0.5$).

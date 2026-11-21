@@ -453,6 +453,10 @@ fn decode_wavpack_samples(
         }
     }
 
+    for ch in &mut channels {
+        ch.shrink_to_fit();
+    }
+
     Ok(channels)
 }
 

@@ -114,45 +114,14 @@ pub fn analyze_session(
         .max()
         .unwrap_or(session.metadata.num_frames);
 
-    let mut raw_l = vec![0.0_f32; n_frames];
-    let mut raw_r = vec![0.0_f32; n_frames];
-    for track in &session.tracks {
-        match &track.audio {
-            StemChannels::Mono(ch) => {
-                for (i, &s) in ch.iter().enumerate() {
-                    let v = s * FRAC_1_SQRT_2;
-                    raw_l[i] += v;
-                    raw_r[i] += v;
-                }
-            }
-            StemChannels::Stereo([l, r]) => {
-                for (i, (&sl, &sr_s)) in l.iter().zip(r.iter()).enumerate() {
-                    raw_l[i] += sl;
-                    raw_r[i] += sr_s;
-                }
-            }
-        }
-    }
+    let (raw_sum_lufs, raw_sum_rms_dbfs, raw_sum_peak_dbfs, top_energy_timestamps_sec) =
+        scan_raw_sum_streaming(&session.tracks, n_frames, sr);
 
-    let sum_audio = StemChannels::Stereo([raw_l, raw_r]);
-    let raw_sum_peak_lin = sum_audio.peak_linear();
-    let raw_sum_peak_dbfs = if raw_sum_peak_lin <= 0.0 {
-        f32::NEG_INFINITY
-    } else {
-        20.0 * (f64::from(raw_sum_peak_lin).max(EPS_FLOOR)).log10() as f32
-    };
-    let raw_sum_rms_dbfs = compute_gated_rms_dbfs(&sum_audio, sr);
     let raw_sum_crest_factor_db = if raw_sum_rms_dbfs.is_finite() && raw_sum_peak_dbfs.is_finite() {
         (raw_sum_peak_dbfs - raw_sum_rms_dbfs).max(0.0)
     } else {
         0.0
     };
-
-    let StemChannels::Stereo([sum_l, sum_r]) = &sum_audio else {
-        unreachable!();
-    };
-    let (raw_sum_lufs, top_energy_timestamps_sec) =
-        measure_stereo_lufs_and_top_markers(sum_l, sum_r, sr);
 
     SessionAnalysis {
         stems,
@@ -162,6 +131,152 @@ pub fn analyze_session(
         raw_sum_crest_factor_db,
         top_energy_timestamps_sec,
     }
+}
+
+fn scan_raw_sum_streaming(
+    tracks: &[StemTrack],
+    n_frames: usize,
+    sample_rate: u32,
+) -> (f32, f32, f32, Vec<f64>) {
+    if n_frames == 0 || sample_rate == 0 {
+        return (
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            Vec::new(),
+        );
+    }
+
+    let sr_f = f64::from(sample_rate);
+    let hop_frames = (sample_rate as usize / 10).max(1);
+    let min_window_frames = ((sample_rate as usize * 4) / 10).max(1);
+    let block_frames = ((0.050 * sr_f).floor() as usize).max(1);
+    let chunk_cap = hop_frames.min(n_frames);
+    let mut chunk_l = vec![0.0_f32; chunk_cap];
+    let mut chunk_r = vec![0.0_f32; chunk_cap];
+
+    let mut meter = EbuR128::new(2, sample_rate, Mode::I | Mode::M).ok();
+    let mut trajectory: Vec<(f64, f64)> = Vec::new();
+
+    let mut raw_sum_peak_lin = 0.0_f32;
+    let mut rms_block_sq = 0.0_f64;
+    let mut rms_block_count = 0usize;
+    let mut rms_active_sum = 0.0_f64;
+    let mut rms_active_count = 0usize;
+    let mut fallback_max_i = 0usize;
+    let mut fallback_max_e = 0.0_f64;
+    let silence_thresh = f64::from(SILENCE_THRESHOLD_DBFS);
+
+    let mut pos = 0usize;
+    while pos < n_frames {
+        let end = (pos + hop_frames).min(n_frames);
+        let len = end - pos;
+        chunk_l[..len].fill(0.0);
+        chunk_r[..len].fill(0.0);
+
+        for track in tracks {
+            match &track.audio {
+                StemChannels::Mono(ch) => {
+                    let avail_end = end.min(ch.len());
+                    if pos < avail_end {
+                        let count = avail_end - pos;
+                        for (i, &s) in ch[pos..avail_end].iter().enumerate().take(count) {
+                            let v = s * FRAC_1_SQRT_2;
+                            chunk_l[i] += v;
+                            chunk_r[i] += v;
+                        }
+                    }
+                }
+                StemChannels::Stereo([l, r]) => {
+                    let avail_end = end.min(l.len().min(r.len()));
+                    if pos < avail_end {
+                        for (i, (&sl, &sr_s)) in l[pos..avail_end]
+                            .iter()
+                            .zip(&r[pos..avail_end])
+                            .enumerate()
+                        {
+                            chunk_l[i] += sl;
+                            chunk_r[i] += sr_s;
+                        }
+                    }
+                }
+            }
+        }
+
+        for i in 0..len {
+            let sl = chunk_l[i];
+            let sr_s = chunk_r[i];
+            raw_sum_peak_lin = raw_sum_peak_lin.max(sl.abs()).max(sr_s.abs());
+
+            let vl = f64::from(sl);
+            let vr = f64::from(sr_s);
+            let e_sum = vl * vl + vr * vr;
+            if e_sum > fallback_max_e {
+                fallback_max_e = e_sum;
+                fallback_max_i = pos + i;
+            }
+
+            rms_block_sq += 0.5 * e_sum;
+            rms_block_count += 1;
+            if rms_block_count == block_frames {
+                let mean_sq = rms_block_sq / block_frames as f64;
+                if mean_sq > 0.0 && 10.0 * mean_sq.log10() > silence_thresh {
+                    rms_active_sum += mean_sq;
+                    rms_active_count += 1;
+                }
+                rms_block_sq = 0.0;
+                rms_block_count = 0;
+            }
+        }
+
+        if let Some(m) = meter.as_mut() {
+            let planes: [&[f32]; 2] = [&chunk_l[..len], &chunk_r[..len]];
+            if m.add_frames_planar_f32(&planes).is_err() {
+                meter = None;
+            } else if end >= min_window_frames {
+                if let Ok(momentary) = m.loudness_momentary() {
+                    if momentary.is_finite() {
+                        let center_t = (end as f64 / sr_f - 0.200).max(0.0);
+                        trajectory.push((center_t, momentary));
+                    }
+                }
+            }
+        }
+
+        pos = end;
+    }
+
+    if n_frames < block_frames && rms_block_count > 0 {
+        let mean_sq = rms_block_sq / rms_block_count as f64;
+        if mean_sq > 0.0 && 10.0 * mean_sq.log10() > silence_thresh {
+            rms_active_sum += mean_sq;
+            rms_active_count += 1;
+        }
+    }
+
+    let raw_sum_peak_dbfs = if raw_sum_peak_lin <= 0.0 {
+        f32::NEG_INFINITY
+    } else {
+        20.0 * (f64::from(raw_sum_peak_lin).max(EPS_FLOOR)).log10() as f32
+    };
+    let raw_sum_rms_dbfs = if rms_active_count == 0 {
+        f32::NEG_INFINITY
+    } else {
+        (10.0 * (rms_active_sum / rms_active_count as f64).log10()) as f32
+    };
+    let raw_sum_lufs = meter
+        .as_ref()
+        .and_then(|m| m.loudness_global().ok())
+        .map_or(f32::NEG_INFINITY, |v| v as f32);
+
+    let markers = select_top_energy_markers(
+        trajectory,
+        n_frames,
+        sample_rate,
+        fallback_max_e,
+        fallback_max_i,
+    );
+    (raw_sum_lufs, raw_sum_rms_dbfs, raw_sum_peak_dbfs, markers)
 }
 
 /// Computes 50 ms gated RMS (`> -70.0 dBFS` block gate) per `docs/DSP_MATH.md` §1.1.
@@ -280,64 +395,20 @@ fn measure_stem_lufs(audio: &StemChannels, sample_rate: u32) -> f32 {
     }
 }
 
-/// Measures stereo integrated LUFS and detects up to 3 well-separated high-energy markers.
-pub(crate) fn measure_stereo_lufs_and_top_markers(
-    left: &[f32],
-    right: &[f32],
+fn select_top_energy_markers(
+    trajectory: Vec<(f64, f64)>,
+    n_frames: usize,
     sample_rate: u32,
-) -> (f32, Vec<f64>) {
-    let n = left.len().min(right.len());
-    if n == 0 || sample_rate == 0 {
-        return (f32::NEG_INFINITY, Vec::new());
-    }
-
-    let Ok(mut meter) = EbuR128::new(2, sample_rate, Mode::I | Mode::M) else {
-        return (f32::NEG_INFINITY, Vec::new());
-    };
-
-    let sr_f = f64::from(sample_rate);
-    let hop_frames = (sample_rate as usize / 10).max(1);
-    let min_window_frames = ((sample_rate as usize * 4) / 10).max(1);
-    let mut trajectory: Vec<(f64, f64)> = Vec::new();
-    let mut pos = 0usize;
-
-    while pos < n {
-        let end = (pos + hop_frames).min(n);
-        let planes: [&[f32]; 2] = [&left[pos..end], &right[pos..end]];
-        if meter.add_frames_planar_f32(&planes).is_err() {
-            break;
-        }
-        pos = end;
-        if pos >= min_window_frames {
-            if let Ok(momentary) = meter.loudness_momentary() {
-                if momentary.is_finite() {
-                    let center_t = (pos as f64 / sr_f - 0.200).max(0.0);
-                    trajectory.push((center_t, momentary));
-                }
-            }
-        }
-    }
-
-    let integrated = meter
-        .loudness_global()
-        .map_or(f32::NEG_INFINITY, |v| v as f32);
-
-    if trajectory.is_empty() && n > 0 {
-        let mut max_i = 0usize;
-        let mut max_e = 0.0_f64;
-        for (i, (&l, &r)) in left[..n].iter().zip(right[..n].iter()).enumerate() {
-            let e = f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r);
-            if e > max_e {
-                max_e = e;
-                max_i = i;
-            }
-        }
-        let markers = if max_e > 0.0 {
-            vec![max_i as f64 / sr_f]
+    fallback_max_e: f64,
+    fallback_max_i: usize,
+) -> Vec<f64> {
+    let sr_f = f64::from(sample_rate.max(1));
+    if trajectory.is_empty() && n_frames > 0 {
+        return if fallback_max_e > 0.0 {
+            vec![fallback_max_i as f64 / sr_f]
         } else {
             Vec::new()
         };
-        return (integrated, markers);
     }
 
     let mut candidates: Vec<(f64, f64)> = Vec::new();
@@ -360,7 +431,7 @@ pub(crate) fn measure_stereo_lufs_and_top_markers(
             .then_with(|| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
     });
 
-    let duration_sec = n as f64 / sr_f;
+    let duration_sec = n_frames as f64 / sr_f;
     let min_sep = (0.15 * duration_sec).min(15.0);
     let mut selected: Vec<f64> = Vec::with_capacity(3);
     for (t, _e) in candidates {
@@ -372,5 +443,5 @@ pub(crate) fn measure_stereo_lufs_and_top_markers(
         }
     }
 
-    (integrated, selected)
+    selected
 }
