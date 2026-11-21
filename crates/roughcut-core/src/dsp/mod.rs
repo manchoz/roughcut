@@ -1,0 +1,68 @@
+//! Two-pass core DSP pipeline (`docs/SPECS.md` §3, `docs/DSP_MATH.md`).
+
+pub mod ab_bypass;
+pub mod analysis;
+pub mod calibrate;
+pub mod flavor;
+pub mod limiter;
+pub mod master_macros;
+pub mod pipeline;
+pub mod precondition;
+pub mod primitives;
+
+#[cfg(test)]
+mod tests;
+
+pub use ab_bypass::{match_dry_buffer_to_wet_lufs, LoudnessMatchedBypass};
+pub use analysis::{analyze_session, analyze_stem, SessionAnalysis, StemAnalysis};
+pub use calibrate::{
+    calc_auto_calibrate_gain, calc_auto_calibrate_gain_db,
+    calc_auto_calibrate_gain_db_with_params, flavor_calibration_constants,
+    measure_stereo_sum_metrics, StereoSumMetrics,
+};
+pub use flavor::{FlavorParams, MasteringFlavor, PassthroughFlavor};
+pub use limiter::{
+    normalize_and_limit_stereo, FinalizerReport, FixedMonotonicMinDeque, TruePeakDetector4x,
+    TruePeakLimiter, DEFAULT_TARGET_LUFS, LOSSLESS_CEILING_DBTP, LOSSY_CEILING_DBTP,
+    OFFLINE_LOOKAHEAD_MS, PREVIEW_LOOKAHEAD_MS,
+};
+pub use master_macros::{
+    glue_makeup_gain_db, glue_threshold_shift_db, glue_wet_mix, ToneTiltEq, WidthBassMono,
+};
+pub use pipeline::{process_session, MasterBusProcessor, PipelineOptions, PipelineOutput};
+pub use precondition::{
+    balance_gains_stereo, pan_gains_mono, precondition_stems_parallel, AutoPeakTamer,
+    ChannelPreconditioner, PreconditionedStem,
+};
+pub use primitives::{
+    db_to_lin, db_to_lin_f32, flush_subnormal, lin_to_db, one_pole_coeff,
+    soft_knee_gain_reduction_db, CytomicSvf64, DcBlocker1, OnePoleSmoother, OversampleProfile,
+    Oversampler2x, SvfMode, SwitchingEnvelope, VuBallistics, EPS_FLOOR, SUBNORMAL_THRESHOLD,
+};
+
+use std::error::Error;
+use std::fmt;
+
+/// Errors returned by DSP analysis or processing stages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DspError {
+    EmptyInput,
+    InvalidSampleRate(u32),
+    ChannelLengthMismatch,
+    LoudnessMeter(String),
+}
+
+impl fmt::Display for DspError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyInput => f.write_str("DSP input contains zero audio frames or active tracks"),
+            Self::InvalidSampleRate(sr) => write!(f, "invalid audio sample rate: {sr} Hz"),
+            Self::ChannelLengthMismatch => {
+                f.write_str("left and right stereo channel buffers have mismatched lengths")
+            }
+            Self::LoudnessMeter(msg) => write!(f, "ITU-R BS.1770 / EBU R128 error: {msg}"),
+        }
+    }
+}
+
+impl Error for DspError {}

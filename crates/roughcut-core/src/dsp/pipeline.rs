@@ -1,0 +1,369 @@
+//! Two-pass offline session processor and real-time stereo master bus processor (`docs/SPECS.md` §3).
+
+use crate::config::{MacroSettings, ResolvedConfig, ResolvedTrackConfig};
+use crate::dsp::ab_bypass::{match_dry_buffer_to_wet_lufs, LoudnessMatchedBypass};
+use crate::dsp::analysis::{analyze_session, SessionAnalysis};
+use crate::dsp::calibrate::{
+    calc_auto_calibrate_gain_db_with_params, measure_stereo_sum_metrics, StereoSumMetrics,
+};
+use crate::dsp::flavor::{FlavorParams, MasteringFlavor};
+use crate::dsp::limiter::{
+    normalize_and_limit_stereo, FinalizerReport, TruePeakLimiter, DEFAULT_TARGET_LUFS,
+    LOSSLESS_CEILING_DBTP, OFFLINE_LOOKAHEAD_MS,
+};
+use crate::dsp::master_macros::{ToneTiltEq, WidthBassMono};
+use crate::dsp::precondition::{
+    balance_gains_stereo, pan_gains_mono, precondition_stems_parallel, PreconditionedStem,
+};
+use crate::dsp::primitives::{db_to_lin_f32, VuBallistics};
+use crate::dsp::DspError;
+use crate::ingest::{MultitrackSession, StemChannels};
+use std::collections::BTreeMap;
+
+/// Configuration parameters for a two-pass [`process_session`] run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineOptions {
+    pub auto_gain_target_dbfs: f32,
+    pub subsonic_hpf_hz: f32,
+    pub tame_crest_threshold_db: f32,
+    pub macros: MacroSettings,
+    pub target_lufs: f32,
+    pub true_peak_ceiling_dbtp: f32,
+    pub limiter_lookahead_ms: f32,
+    pub bypass: bool,
+    pub tracks: BTreeMap<usize, ResolvedTrackConfig>,
+}
+
+impl Default for PipelineOptions {
+    fn default() -> Self {
+        Self {
+            auto_gain_target_dbfs: -18.0,
+            subsonic_hpf_hz: 35.0,
+            tame_crest_threshold_db: 16.0,
+            macros: MacroSettings::default(),
+            target_lufs: DEFAULT_TARGET_LUFS,
+            true_peak_ceiling_dbtp: LOSSLESS_CEILING_DBTP,
+            limiter_lookahead_ms: OFFLINE_LOOKAHEAD_MS,
+            bypass: false,
+            tracks: BTreeMap::new(),
+        }
+    }
+}
+
+impl PipelineOptions {
+    /// Builds [`PipelineOptions`] directly from a resolved configuration and target True-Peak ceiling.
+    #[must_use]
+    pub fn from_resolved_config(cfg: &ResolvedConfig, ceiling_dbtp: f32) -> Self {
+        Self {
+            auto_gain_target_dbfs: cfg.auto_gain_target_dbfs,
+            subsonic_hpf_hz: cfg.subsonic_hpf_hz,
+            tame_crest_threshold_db: cfg.tame_crest_threshold_db,
+            macros: cfg.macros,
+            target_lufs: cfg.export.target_lufs,
+            true_peak_ceiling_dbtp: ceiling_dbtp,
+            limiter_lookahead_ms: OFFLINE_LOOKAHEAD_MS,
+            bypass: false,
+            tracks: cfg.tracks.clone(),
+        }
+    }
+}
+
+/// Complete output of an offline two-pass [`process_session`] run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineOutput {
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    pub analysis: SessionAnalysis,
+    pub sum_metrics: StereoSumMetrics,
+    pub auto_calibrate_gain_db: f32,
+    pub finalizer: FinalizerReport,
+    pub max_flavor_gr_db: f32,
+    pub avg_flavor_gr_db: f32,
+}
+
+/// Executes Pass 1 (analysis + pre-conditioning) and Pass 2 (summing + auto-calibrate + flavor + macros + limiter).
+pub fn process_session(
+    session: &MultitrackSession,
+    flavor: &mut dyn MasteringFlavor,
+    options: &PipelineOptions,
+) -> Result<PipelineOutput, DspError> {
+    let sr = session.metadata.sample_rate;
+    if sr == 0 {
+        return Err(DspError::InvalidSampleRate(sr));
+    }
+    let n_frames = session
+        .tracks
+        .iter()
+        .map(|t| t.audio.len())
+        .max()
+        .unwrap_or(session.metadata.num_frames);
+    if session.tracks.is_empty() || n_frames == 0 {
+        return Err(DspError::EmptyInput);
+    }
+
+    // Pass 1a: Offline session scan (LUFS, RMS, Crest Factor, Top-3 jump markers).
+    let analysis = analyze_session(
+        session,
+        options.auto_gain_target_dbfs,
+        options.tame_crest_threshold_db,
+    );
+
+    // Pass 1b: Parallel per-stem TRIM, 35 Hz HPF, and adaptive TAME.
+    let preconditioned = precondition_stems_parallel(
+        &session.tracks,
+        &analysis.stems,
+        &options.tracks,
+        sr,
+        options.subsonic_hpf_hz,
+    );
+
+    // Optional per-channel flavor stage prior to summing; avoid redundant dry buffers when not bypassing.
+    let channel_slots: usize = preconditioned
+        .iter()
+        .map(|s| s.audio.num_channels())
+        .sum();
+    flavor.prepare(sr, channel_slots);
+    flavor.reset();
+
+    let flavor_params = FlavorParams {
+        drive: options.macros.drive.clamp(0.0, 1.0),
+        glue: options.macros.glue.clamp(0.0, 1.0),
+    };
+
+    let (mut bus_l, mut bus_r, mut dry_buf) = if flavor.has_per_channel_stage() {
+        let dry = options
+            .bypass
+            .then(|| sum_preconditioned_stems(&preconditioned, n_frames));
+        let (bl, br) =
+            sum_with_per_channel_flavor(&preconditioned, n_frames, flavor, flavor_params);
+        (bl, br, dry)
+    } else {
+        let sum = sum_preconditioned_stems(&preconditioned, n_frames);
+        if options.bypass {
+            let dry = sum.clone();
+            (sum.0, sum.1, Some(dry))
+        } else {
+            (sum.0, sum.1, None)
+        }
+    };
+
+    // Pass 2: Crest-aware Auto-Calibrate prior to Master Flavor bus.
+    let sum_metrics = measure_stereo_sum_metrics(&bus_l, &bus_r, sr);
+    let auto_cal_db = calc_auto_calibrate_gain_db_with_params(
+        sum_metrics.integrated_lufs,
+        sum_metrics.crest_factor_db,
+        flavor.calibration_ref_lufs(),
+        flavor.calibration_crest_slope(),
+    );
+    let cal_lin = db_to_lin_f32(auto_cal_db);
+
+    let mut tone_eq = ToneTiltEq::new(sr, options.macros.tone);
+    tone_eq.set_tone_immediate(options.macros.tone);
+    let mut width_ms = WidthBassMono::new(sr, options.macros.width);
+    width_ms.set_width_immediate(options.macros.width);
+
+    let mut max_flavor_gr_db = 0.0_f32;
+    let mut gr_sum = 0.0_f64;
+
+    for i in 0..n_frames {
+        let in_l = bus_l[i] * cal_lin;
+        let in_r = bus_r[i] * cal_lin;
+        let (fl, fr) = flavor.process_bus_sample(in_l, in_r, flavor_params);
+        let gr = flavor.gain_reduction_db().max(0.0);
+        max_flavor_gr_db = max_flavor_gr_db.max(gr);
+        gr_sum += f64::from(gr);
+
+        let (tl, tr) = tone_eq.process_stereo(fl, fr, options.macros.tone);
+        let (wl, wr) = width_ms.process_stereo(tl, tr, options.macros.width);
+        bus_l[i] = wl;
+        bus_r[i] = wr;
+    }
+
+    let avg_flavor_gr_db = (gr_sum / n_frames as f64) as f32;
+
+    if let Some((mut dry_l, mut dry_r)) = dry_buf.take() {
+        match_dry_buffer_to_wet_lufs(&mut dry_l, &mut dry_r, &bus_l, &bus_r, sr)?;
+        bus_l = dry_l;
+        bus_r = dry_r;
+    }
+
+    let finalizer = normalize_and_limit_stereo(
+        &mut bus_l,
+        &mut bus_r,
+        sr,
+        options.target_lufs,
+        options.true_peak_ceiling_dbtp,
+        options.limiter_lookahead_ms,
+    )?;
+
+    Ok(PipelineOutput {
+        left: bus_l,
+        right: bus_r,
+        analysis,
+        sum_metrics,
+        auto_calibrate_gain_db: auto_cal_db,
+        finalizer,
+        max_flavor_gr_db,
+        avg_flavor_gr_db,
+    })
+}
+
+fn sum_preconditioned_stems(stems: &[PreconditionedStem], n_frames: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut sum_l = vec![0.0_f32; n_frames];
+    let mut sum_r = vec![0.0_f32; n_frames];
+    for stem in stems {
+        match &stem.audio {
+            StemChannels::Mono(ch) => {
+                let (gl, gr) = pan_gains_mono(stem.pan);
+                for (i, &s) in ch.iter().enumerate() {
+                    sum_l[i] += s * gl;
+                    sum_r[i] += s * gr;
+                }
+            }
+            StemChannels::Stereo([l, r]) => {
+                let (gl, gr) = balance_gains_stereo(stem.pan);
+                for (i, (&sl, &sr)) in l.iter().zip(r.iter()).enumerate() {
+                    sum_l[i] += sl * gl;
+                    sum_r[i] += sr * gr;
+                }
+            }
+        }
+    }
+    (sum_l, sum_r)
+}
+
+fn sum_with_per_channel_flavor(
+    stems: &[PreconditionedStem],
+    n_frames: usize,
+    flavor: &mut dyn MasteringFlavor,
+    params: FlavorParams,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut sum_l = vec![0.0_f32; n_frames];
+    let mut sum_r = vec![0.0_f32; n_frames];
+    let mut slot = 0usize;
+
+    for stem in stems {
+        match &stem.audio {
+            StemChannels::Mono(ch) => {
+                let (gl, gr) = pan_gains_mono(stem.pan);
+                for (i, &s) in ch.iter().enumerate() {
+                    let y = flavor.process_channel_sample(slot, stem.track_index, 0, s, params);
+                    sum_l[i] += y * gl;
+                    sum_r[i] += y * gr;
+                }
+                slot += 1;
+            }
+            StemChannels::Stereo([l, r]) => {
+                let (gl, gr) = balance_gains_stereo(stem.pan);
+                let slot_l = slot;
+                let slot_r = slot + 1;
+                for (i, (&sl, &sr)) in l.iter().zip(r.iter()).enumerate() {
+                    let yl =
+                        flavor.process_channel_sample(slot_l, stem.track_index, 0, sl, params);
+                    let yr =
+                        flavor.process_channel_sample(slot_r, stem.track_index, 1, sr, params);
+                    sum_l[i] += yl * gl;
+                    sum_r[i] += yr * gr;
+                }
+                slot += 2;
+            }
+        }
+    }
+
+    (sum_l, sum_r)
+}
+
+/// Zero-allocation real-time master bus chain for `cpal` preview (`docs/FEASIBILITY.md` §4.1).
+pub struct MasterBusProcessor {
+    flavor: Box<dyn MasteringFlavor>,
+    auto_cal_lin: f32,
+    tone_eq: ToneTiltEq,
+    width_ms: WidthBassMono,
+    ab_bypass: LoudnessMatchedBypass,
+    limiter: TruePeakLimiter,
+    vu: VuBallistics,
+}
+
+impl MasterBusProcessor {
+    #[must_use]
+    pub fn new(
+        mut flavor: Box<dyn MasteringFlavor>,
+        sample_rate: u32,
+        num_channel_slots: usize,
+        initial_macros: MacroSettings,
+        ceiling_dbtp: f32,
+        lookahead_ms: f32,
+    ) -> Self {
+        flavor.prepare(sample_rate, num_channel_slots);
+        Self {
+            flavor,
+            auto_cal_lin: 1.0,
+            tone_eq: ToneTiltEq::new(sample_rate, initial_macros.tone),
+            width_ms: WidthBassMono::new(sample_rate, initial_macros.width),
+            ab_bypass: LoudnessMatchedBypass::new(sample_rate, false),
+            limiter: TruePeakLimiter::new(sample_rate, ceiling_dbtp, lookahead_ms),
+            vu: VuBallistics::new(sample_rate),
+        }
+    }
+
+    pub fn set_auto_calibrate_gain_db(&mut self, gain_db: f32) {
+        self.auto_cal_lin = db_to_lin_f32(gain_db);
+    }
+
+    pub fn set_ceiling_dbtp(&mut self, ceiling_dbtp: f32) {
+        self.limiter.set_ceiling_dbtp(ceiling_dbtp);
+    }
+
+    pub fn flavor_mut(&mut self) -> &mut dyn MasteringFlavor {
+        self.flavor.as_mut()
+    }
+
+    /// Processes a single stereo frame with zero heap allocations.
+    #[inline]
+    pub fn process_stereo_frame(
+        &mut self,
+        dry_l: f32,
+        dry_r: f32,
+        flavor_in_l: f32,
+        flavor_in_r: f32,
+        macros: MacroSettings,
+        bypass: bool,
+    ) -> (f32, f32) {
+        let params = FlavorParams {
+            drive: macros.drive.clamp(0.0, 1.0),
+            glue: macros.glue.clamp(0.0, 1.0),
+        };
+        let cal_l = flavor_in_l * self.auto_cal_lin;
+        let cal_r = flavor_in_r * self.auto_cal_lin;
+        let (fl, fr) = self.flavor.process_bus_sample(cal_l, cal_r, params);
+        let _ = self.vu.process(f64::from(self.flavor.gain_reduction_db()));
+
+        let (tl, tr) = self.tone_eq.process_stereo(fl, fr, macros.tone);
+        let (wl, wr) = self.width_ms.process_stereo(tl, tr, macros.width);
+        let (bl, br) = self
+            .ab_bypass
+            .process_stereo(dry_l, dry_r, wl, wr, bypass);
+        self.limiter.process_sample(bl, br)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn vu_gr_db(&self) -> f32 {
+        self.vu.value_db() as f32
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn limiter_gr_db(&self) -> f32 {
+        self.limiter.current_gr_db()
+    }
+
+    pub fn reset(&mut self, bypassed: bool) {
+        self.flavor.reset();
+        self.tone_eq.reset();
+        self.width_ms.reset();
+        self.ab_bypass.reset(bypassed);
+        self.limiter.reset();
+        self.vu.reset();
+    }
+}
