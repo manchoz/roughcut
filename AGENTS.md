@@ -19,7 +19,8 @@ Before writing or modifying code, consult the frozen specification baseline in `
 ## 3. Critical Implementation Guardrails
 
 1. **WavPack Build Resilience (`roughcut-core/build.rs`):**
-   - Compile vendored BSD-3-Clause `libwavpack` C sources (`crates/roughcut-core/vendor/wavpack/`) via `cc` only when the directory exists or feature `bundled-wavpack` is enabled; gracefully fall back to the `wvunpack -q -raw -o -` streaming pipe so `cargo check` never fails if vendor C files are absent.
+   - Compile vendored BSD-3-Clause `libwavpack` C sources (`crates/roughcut-core/vendor/wavpack/`) via `cc` only when the directory exists or feature `bundled-wavpack` is enabled; gracefully fall back to the `wvunpack -q -r -o -` streaming pipe (`-raw` fails at runtime) so `cargo check` never fails if vendor C files are absent.
+   - Stream WavPack sub-block headers and `SeekFrom::Current` past large audio sub-blocks (`0x0A`) instead of truncating reads at a fixed cap; do not gate on bit `0x20` (`ID_OPTIONAL_DATA`), since `ID_CHANNEL_INFO` (`0x0D`) omits it.
 2. **`tube-60` Vari-Mu Feedback Loop (`DSP_MATH.md` §3.2):**
    - Implement the feedback sidechain detector with a strict **1-sample unit delay ($z^{-1}$)** (`y_prev`) to avoid algebraic loops, flush subnormals, and clamp maximum gain reduction to `18.0 dB`.
 3. **Zero-Allocation Real-Time Audio Callback (`cpal` + `DSP_MATH.md` §5.1):**
@@ -27,6 +28,14 @@ Before writing or modifying code, consult the frozen specification baseline in `
    - Implement the `N_LA`-sample lookahead limiter sliding-minimum window using a **pre-allocated fixed-capacity monotonic deque** (ring-buffered arrays of capacity `N_LA + 1`) for strictly $O(1)$ per-sample execution.
 4. **macOS Packaging & File-Open Hooks (`roughcut-ui`):**
    - Handle positional CLI args, `egui` `dropped_files`, and macOS `NSAppleEventManager` `'aevt'`/`'odoc'` events via a single `mpsc::Receiver<PathBuf>`.
+5. **Untrusted Header & Probe Hygiene (`ingest/`):**
+   - Cap `Vec::with_capacity` hints and `.tp7/` silent zero-fills against safety limits (`MAX_PREALLOC_FRAMES`, `MAX_ZERO_FILL_FRAMES`), and clamp RF64 `ds64.sample_count` by actual `data` bytes on full-stream reads.
+   - Keep `probe()` header-only (e.g., 42-byte FLAC `STREAMINFO`); never read entire audio files into memory just to inspect metadata.
+6. **Live DSP Continuity, Gating & Mixer Semantics (`dsp/`):**
+   - Never bypass IIR/SVF `.process()` calls at neutral gain (`0.0 dB` / `1.0`), or stale `s1`/`s2` states will click/ring on parameter changes; snap coefficients to exact unity and keep filters running.
+   - Gate live power/loudness-match trackers (e.g., `LoudnessMatchedBypass`) at `-55 dBFS` active power so gain holds steady across silence gaps instead of ramping toward `+24 dB`.
+   - Compute `any_solo` strictly from `c.solo` (never `c.solo && !c.mute`) so muting the only soloed track produces silence rather than unmuting other tracks.
+   - Avoid redundant full-session stereo `Vec` clones in offline analysis/calibration/pipeline paths, and short-circuit idle below-knee dynamics before transcendentals (`log10`, `exp_m1`, `powf`).
 
 ## 4. Verification Loop (Mandatory Per Milestone)
 
@@ -35,4 +44,6 @@ Every milestone must pass before moving on:
 1. `cargo check --workspace`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace`
+4. `cargo check -p roughcut-core --no-default-features && cargo check -p roughcut-core --features native-lzma`
+5. `! rg -i '\b(nagra|neve|ssl|api)\b' crates/`
 
