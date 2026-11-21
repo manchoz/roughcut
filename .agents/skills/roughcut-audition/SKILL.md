@@ -1,37 +1,51 @@
 ---
 name: roughcut-audition
 description: >-
-  Inspect real multitrack audio inputs, render calibrated 24-bit audition WAV
-  previews via roughcut-cli, and run the full Cargo feature/trademark verification
-  suite. Use when auditioning real .wav/.wv/.tp7/stem inputs or checking a milestone.
+  Inspect real multitrack audio inputs, render calibrated 24-bit audition WAVs
+  in release mode via roughcut-cli or parallel multi-flavor audition_flavors, and
+  run the full Cargo feature/trademark verification suite. Use when auditioning
+  real .wav/.wv/.tp7/stem inputs or checking a milestone.
 ---
 
 # Rough/Cut CLI Audition & Verification
+
+Always pass `--release` when auditioning real multi-minute multitrack files; unoptimized debug DSP runs ~30–60× slower.
 
 ## 1. Inspect Session Levels & Calibration (No Audio Written)
 Run Pass 1 stem analysis and Pass 2 Auto-Calibrate reporting on any supported source (`.wav`, `.rf64`, `.wv`, `.tp7/`, or stem directory):
 
 ```bash
-cargo run -p roughcut-cli -- "<INPUT_PATH>" --inspect
+cargo run --release -p roughcut-cli -- "<INPUT_PATH>" --inspect
 ```
 
-## 2. Render a 24-bit Calibrated Preview WAV
+## 2. Render a Single 24-bit Calibrated Preview WAV (`roughcut-cli`)
 Write a normalized (`-14.0 LUFS` / `-1.0 dBTP`) 24-bit stereo WAV to audition processing or loudness-matched A/B bypass:
 
 ```bash
 # Processed preview with optional macro/flavor/grouping overrides
-cargo run -p roughcut-cli -- "<INPUT_PATH>" --inspect \
+cargo run --release -p roughcut-cli -- "<INPUT_PATH>" --inspect \
   --flavor swiss-71 --tone 0.0 --width 1.0 \
   --preview-wav /tmp/roughcut_preview.wav
 
 # Loudness-matched dry A/B bypass reference
-cargo run -p roughcut-cli -- "<INPUT_PATH>" --bypass \
+cargo run --release -p roughcut-cli -- "<INPUT_PATH>" --bypass \
   --preview-wav /tmp/roughcut_bypass.wav
 ```
 
 Optional flags: `--setup <NAME>`, `--mono-channels` (split >2 ch interleaved `.wav`/`.wv` into mono stems), `--include-silent`.
 
-## 3. Verify Workspace, Cargo Feature Matrix & Trademark Hygiene
+## 3. Batch A/B Audition All 5 Flavors + Bypass in Parallel (`audition_flavors`)
+Runs Pass 1 once in-place (`prepare_session_owned`) and renders `bypass.wav`, `swiss71.wav`, `tube60.wav`, `brit70.wav`, `us2520.wav`, and `vcabus.wav` in parallel via `rayon`, printing live stage progress and a final LUFS / True Peak table:
+
+```bash
+# Full session (default output dir: ./audition_out)
+cargo run --release -p roughcut-core --example audition_flavors -- "<INPUT_PATH>" [OUT_DIR]
+
+# Quick slice for fast A/B checks on long jams
+cargo run --release -p roughcut-core --example audition_flavors -- --max-seconds 30 "<INPUT_PATH>" [OUT_DIR]
+```
+
+## 4. Verify Workspace, Cargo Feature Matrix & Trademark Hygiene
 ```bash
 cargo check --workspace \
   && cargo clippy --workspace --all-targets -- -D warnings \
