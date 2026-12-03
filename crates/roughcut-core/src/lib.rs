@@ -5,3 +5,4 @@ pub mod dsp;
 pub mod export;
 pub mod flavors;
 pub mod ingest;
+pub mod progress;

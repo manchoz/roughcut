@@ -19,6 +19,7 @@ use crate::dsp::precondition::{
 use crate::dsp::primitives::{db_to_lin_f32, VuBallistics};
 use crate::dsp::DspError;
 use crate::ingest::{MultitrackSession, StemChannels};
+use crate::progress::{emit_progress, ProgressCallback, ProgressEvent, ProgressStage};
 use std::collections::BTreeMap;
 
 /// Configuration parameters for a two-pass [`process_session`] run.
@@ -113,11 +114,34 @@ pub fn prepare_session(
     session: &MultitrackSession,
     options: &PipelineOptions,
 ) -> Result<PreparedSession, DspError> {
+    prepare_session_with_progress(session, options, None)
+}
+
+/// Runs Pass 1 analysis and parallel stem pre-conditioning while reporting stage progress.
+pub fn prepare_session_with_progress(
+    session: &MultitrackSession,
+    options: &PipelineOptions,
+    progress: Option<&ProgressCallback>,
+) -> Result<PreparedSession, DspError> {
     let (sr, n_frames) = validate_session_for_prepare(session)?;
+    emit_progress(
+        progress,
+        ProgressEvent::indeterminate(
+            ProgressStage::Analysis,
+            format!("{} tracks", session.tracks.len()),
+        ),
+    );
     let analysis = analyze_session(
         session,
         options.auto_gain_target_dbfs,
         options.tame_crest_threshold_db,
+    );
+    emit_progress(
+        progress,
+        ProgressEvent::indeterminate(
+            ProgressStage::Precondition,
+            format!("{} tracks", session.tracks.len()),
+        ),
     );
     let stems = precondition_stems_parallel(
         &session.tracks,
@@ -166,16 +190,71 @@ pub fn process_session(
     flavor: &mut dyn MasteringFlavor,
     options: &PipelineOptions,
 ) -> Result<PipelineOutput, DspError> {
-    let prepared = prepare_session(session, options)?;
-    process_prepared_session(&prepared, flavor, options)
+    process_session_with_progress(session, flavor, options, None)
 }
 
-/// Executes Pass 2 (summing + auto-calibrate + flavor + macros + limiter) on a [`PreparedSession`].
-pub fn process_prepared_session(
+/// Executes Pass 1 and Pass 2 while emitting [`ProgressEvent`] updates.
+pub fn process_session_with_progress(
+    session: &MultitrackSession,
+    flavor: &mut dyn MasteringFlavor,
+    options: &PipelineOptions,
+    progress: Option<&ProgressCallback>,
+) -> Result<PipelineOutput, DspError> {
+    let prepared = prepare_session_with_progress(session, options, progress)?;
+    let mut rendered = render_master_bus_with_progress(&prepared, flavor, options, progress)?;
+    emit_progress(
+        progress,
+        ProgressEvent::indeterminate(ProgressStage::Finalize, "LUFS & True-Peak"),
+    );
+    let finalizer = normalize_and_limit_stereo(
+        &mut rendered.left,
+        &mut rendered.right,
+        prepared.sample_rate,
+        options.target_lufs,
+        options.true_peak_ceiling_dbtp,
+        options.limiter_lookahead_ms,
+    )?;
+
+    Ok(PipelineOutput {
+        left: rendered.left,
+        right: rendered.right,
+        analysis: rendered.analysis,
+        sum_metrics: rendered.sum_metrics,
+        auto_calibrate_gain_db: rendered.auto_calibrate_gain_db,
+        finalizer,
+        max_flavor_gr_db: rendered.max_flavor_gr_db,
+        avg_flavor_gr_db: rendered.avg_flavor_gr_db,
+    })
+}
+
+/// Unnormalized, un-limited output of Pass 2 master bus processing (summing + flavor + macros).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MasterBusRender {
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    pub analysis: SessionAnalysis,
+    pub sum_metrics: StereoSumMetrics,
+    pub auto_calibrate_gain_db: f32,
+    pub max_flavor_gr_db: f32,
+    pub avg_flavor_gr_db: f32,
+}
+
+/// Executes Pass 2 master bus processing (summing + auto-calibrate + flavor + macros) without final normalization/limiting.
+pub fn render_master_bus(
     prepared: &PreparedSession,
     flavor: &mut dyn MasteringFlavor,
     options: &PipelineOptions,
-) -> Result<PipelineOutput, DspError> {
+) -> Result<MasterBusRender, DspError> {
+    render_master_bus_with_progress(prepared, flavor, options, None)
+}
+
+/// Executes Pass 2 master bus processing while reporting determinate frame progress.
+pub fn render_master_bus_with_progress(
+    prepared: &PreparedSession,
+    flavor: &mut dyn MasteringFlavor,
+    options: &PipelineOptions,
+    progress: Option<&ProgressCallback>,
+) -> Result<MasterBusRender, DspError> {
     let sr = prepared.sample_rate;
     if sr == 0 {
         return Err(DspError::InvalidSampleRate(sr));
@@ -184,6 +263,11 @@ pub fn process_prepared_session(
     if n_frames == 0 {
         return Err(DspError::EmptyInput);
     }
+
+    emit_progress(
+        progress,
+        ProgressEvent::determinate(ProgressStage::MasterBus, 0.0, flavor.display_name()),
+    );
 
     // Optional per-channel flavor stage prior to summing; avoid redundant dry buffers when not bypassing.
     let channel_slots: usize = prepared.stems.iter().map(|s| s.audio.num_channels()).sum();
@@ -229,6 +313,8 @@ pub fn process_prepared_session(
 
     let mut max_flavor_gr_db = 0.0_f32;
     let mut gr_sum = 0.0_f64;
+    let report_stride = (n_frames / 50).max(4096);
+    let flavor_label = flavor.display_name();
 
     for i in 0..n_frames {
         let in_l = bus_l[i] * cal_lin;
@@ -242,7 +328,23 @@ pub fn process_prepared_session(
         let (wl, wr) = width_ms.process_stereo(tl, tr, options.macros.width);
         bus_l[i] = wl;
         bus_r[i] = wr;
+
+        if progress.is_some() && i > 0 && i % report_stride == 0 {
+            emit_progress(
+                progress,
+                ProgressEvent::determinate(
+                    ProgressStage::MasterBus,
+                    i as f32 / n_frames as f32,
+                    flavor_label,
+                ),
+            );
+        }
     }
+
+    emit_progress(
+        progress,
+        ProgressEvent::determinate(ProgressStage::MasterBus, 1.0, flavor_label),
+    );
 
     let avg_flavor_gr_db = (gr_sum / n_frames as f64) as f32;
 
@@ -252,24 +354,43 @@ pub fn process_prepared_session(
         bus_r = dry_r;
     }
 
+    Ok(MasterBusRender {
+        left: bus_l,
+        right: bus_r,
+        analysis: prepared.analysis.clone(),
+        sum_metrics,
+        auto_calibrate_gain_db: auto_cal_db,
+        max_flavor_gr_db,
+        avg_flavor_gr_db,
+    })
+}
+
+/// Executes Pass 2 (summing + auto-calibrate + flavor + macros + limiter) on a [`PreparedSession`].
+pub fn process_prepared_session(
+    prepared: &PreparedSession,
+    flavor: &mut dyn MasteringFlavor,
+    options: &PipelineOptions,
+) -> Result<PipelineOutput, DspError> {
+    let mut rendered = render_master_bus(prepared, flavor, options)?;
+
     let finalizer = normalize_and_limit_stereo(
-        &mut bus_l,
-        &mut bus_r,
-        sr,
+        &mut rendered.left,
+        &mut rendered.right,
+        prepared.sample_rate,
         options.target_lufs,
         options.true_peak_ceiling_dbtp,
         options.limiter_lookahead_ms,
     )?;
 
     Ok(PipelineOutput {
-        left: bus_l,
-        right: bus_r,
-        analysis: prepared.analysis.clone(),
-        sum_metrics,
-        auto_calibrate_gain_db: auto_cal_db,
+        left: rendered.left,
+        right: rendered.right,
+        analysis: rendered.analysis,
+        sum_metrics: rendered.sum_metrics,
+        auto_calibrate_gain_db: rendered.auto_calibrate_gain_db,
         finalizer,
-        max_flavor_gr_db,
-        avg_flavor_gr_db,
+        max_flavor_gr_db: rendered.max_flavor_gr_db,
+        avg_flavor_gr_db: rendered.avg_flavor_gr_db,
     })
 }
 

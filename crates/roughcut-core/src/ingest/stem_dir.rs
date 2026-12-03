@@ -5,7 +5,7 @@ use crate::ingest::riff::RiffMetadata;
 use crate::ingest::wav::{self, decode_wav_file};
 use crate::ingest::{
     derive_session_name, IngestError, IngestOptions, MultitrackSession, MultitrackSource,
-    SessionMetadata, SourceKind, StemChannels, StemTrack,
+    SessionMetadata, SessionProbe, SourceKind, StemChannels, StemTrack, TrackProbe,
 };
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -23,6 +23,119 @@ impl StemDirectorySource {
         Self {
             dir: dir.as_ref().to_path_buf(),
         }
+    }
+
+    pub(crate) fn probe_session(&self) -> Result<SessionProbe, IngestError> {
+        let files = self.discover_stem_files()?;
+        let mut sample_rate = None;
+        let mut bit_depth = 24u16;
+        let mut max_frames = 0usize;
+        let mut merged_meta = RiffMetadata::default();
+        let mut tracks = Vec::with_capacity(files.len());
+
+        for (idx, path) in files.iter().enumerate() {
+            let track_index = idx + 1;
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("stem")
+                .to_owned();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            match ext.as_deref() {
+                Some("wav" | "rf64") => {
+                    let file = std::fs::File::open(path).map_err(|source| IngestError::Io {
+                        path: path.clone(),
+                        source,
+                    })?;
+                    let mut reader = std::io::BufReader::new(file);
+                    let (hdr, meta) = crate::ingest::riff::parse_wav_stream(&mut reader)?;
+                    if let Some(expected) = sample_rate {
+                        if hdr.sample_rate != expected {
+                            return Err(IngestError::SampleRateMismatch {
+                                expected,
+                                found: hdr.sample_rate,
+                                path: path.clone(),
+                            });
+                        }
+                    } else {
+                        sample_rate = Some(hdr.sample_rate);
+                        bit_depth = hdr.bit_depth;
+                    }
+                    max_frames = max_frames.max(hdr.num_frames);
+                    if merged_meta.bwf.is_none() {
+                        merged_meta.bwf = meta.bwf;
+                    }
+                    if merged_meta.bpm_acid.is_none() {
+                        merged_meta.bpm_acid = meta.bpm_acid;
+                    }
+                    if merged_meta.cue_markers.is_empty() {
+                        merged_meta.cue_markers = meta.cue_markers;
+                    }
+                    if merged_meta.raw_riff_chunks.is_empty() {
+                        merged_meta.raw_riff_chunks = meta.raw_riff_chunks;
+                    }
+                    let is_stereo = hdr.num_channels >= 2;
+                    tracks.push(TrackProbe {
+                        track_index,
+                        source_channels: if is_stereo { (1, 2) } else { (1, 1) },
+                        name,
+                        is_stereo,
+                        is_silent: None,
+                        peak_dbfs: None,
+                        rms_dbfs: None,
+                    });
+                }
+                Some("flac") => {
+                    let info = flac::read_flac_streaminfo_file(path)?;
+                    if let Some(expected) = sample_rate {
+                        if info.sample_rate != expected {
+                            return Err(IngestError::SampleRateMismatch {
+                                expected,
+                                found: info.sample_rate,
+                                path: path.clone(),
+                            });
+                        }
+                    } else {
+                        sample_rate = Some(info.sample_rate);
+                        bit_depth = info.bits_per_sample;
+                    }
+                    if let Some(frames) = info.total_samples {
+                        max_frames = max_frames.max(frames as usize);
+                    }
+                    let is_stereo = info.channels >= 2;
+                    tracks.push(TrackProbe {
+                        track_index,
+                        source_channels: if is_stereo { (1, 2) } else { (1, 1) },
+                        name,
+                        is_stereo,
+                        is_silent: None,
+                        peak_dbfs: None,
+                        rms_dbfs: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        Ok(SessionProbe {
+            source_path: self.dir.clone(),
+            source_kind: SourceKind::StemDirectory,
+            name: derive_session_name(&self.dir),
+            metadata: SessionMetadata {
+                sample_rate: sample_rate.unwrap_or(48_000),
+                bit_depth,
+                num_frames: max_frames,
+                bpm_acid: merged_meta.bpm_acid,
+                bpm_detected: None,
+                bwf: merged_meta.bwf,
+                cue_markers: merged_meta.cue_markers,
+                raw_riff_chunks: merged_meta.raw_riff_chunks,
+            },
+            tracks,
+        })
     }
 
     fn discover_stem_files(&self) -> Result<Vec<PathBuf>, IngestError> {

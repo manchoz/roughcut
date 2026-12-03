@@ -215,6 +215,28 @@ pub struct MultitrackSession {
     pub tracks: Vec<StemTrack>,
 }
 
+/// Header-only summary of one track discovered without decoding audio frames.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackProbe {
+    pub track_index: usize,
+    pub source_channels: (usize, usize),
+    pub name: String,
+    pub is_stereo: bool,
+    pub is_silent: Option<bool>,
+    pub peak_dbfs: Option<f32>,
+    pub rms_dbfs: Option<f32>,
+}
+
+/// Header-only session probe result returned by [`probe_session`] without decoding audio samples.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionProbe {
+    pub source_path: PathBuf,
+    pub source_kind: SourceKind,
+    pub name: String,
+    pub metadata: SessionMetadata,
+    pub tracks: Vec<TrackProbe>,
+}
+
 /// Errors returned while detecting, probing, or decoding multitrack sources.
 #[derive(Debug)]
 pub enum IngestError {
@@ -388,6 +410,98 @@ pub fn load_session(
     options: &IngestOptions,
 ) -> Result<MultitrackSession, IngestError> {
     open_source(path)?.load(options)
+}
+
+/// Header-only probe returning session metadata and track layout without decoding audio frames.
+pub fn probe_session(
+    path: impl AsRef<Path>,
+    options: &IngestOptions,
+) -> Result<SessionProbe, IngestError> {
+    match open_source(path)? {
+        AudioSource::Tp7Bundle(src) => src.probe_session(options),
+        AudioSource::WavFile(src) => src.probe_session(options),
+        AudioSource::WavPackArchive(src) => src.probe_session(options),
+        AudioSource::StemDirectory(src) => src.probe_session(),
+    }
+}
+
+pub(crate) fn probe_tracks_for_channel_count(
+    num_channels: usize,
+    grouping: ChannelGrouping,
+) -> Vec<TrackProbe> {
+    if num_channels == 0 {
+        return Vec::new();
+    }
+    if num_channels == 1 {
+        return vec![TrackProbe {
+            track_index: 1,
+            source_channels: (1, 1),
+            name: "TRK 01 (Ch 1)".to_owned(),
+            is_stereo: false,
+            is_silent: None,
+            peak_dbfs: None,
+            rms_dbfs: None,
+        }];
+    }
+    if num_channels == 2 {
+        return vec![TrackProbe {
+            track_index: 1,
+            source_channels: (1, 2),
+            name: "TRK 01 (Ch 1-2)".to_owned(),
+            is_stereo: true,
+            is_silent: None,
+            peak_dbfs: None,
+            rms_dbfs: None,
+        }];
+    }
+
+    let mut out = Vec::new();
+    match grouping {
+        ChannelGrouping::IndividualMono => {
+            for ch in 1..=num_channels {
+                out.push(TrackProbe {
+                    track_index: ch,
+                    source_channels: (ch, ch),
+                    name: format!("TRK {ch:02} (Ch {ch})"),
+                    is_stereo: false,
+                    is_silent: None,
+                    peak_dbfs: None,
+                    rms_dbfs: None,
+                });
+            }
+        }
+        ChannelGrouping::StereoPairs => {
+            let mut ch = 1usize;
+            let mut trk = 1usize;
+            while ch <= num_channels {
+                if ch < num_channels {
+                    out.push(TrackProbe {
+                        track_index: trk,
+                        source_channels: (ch, ch + 1),
+                        name: format!("TRK {trk:02} (Ch {ch}-{})", ch + 1),
+                        is_stereo: true,
+                        is_silent: None,
+                        peak_dbfs: None,
+                        rms_dbfs: None,
+                    });
+                    ch += 2;
+                } else {
+                    out.push(TrackProbe {
+                        track_index: trk,
+                        source_channels: (ch, ch),
+                        name: format!("TRK {trk:02} (Ch {ch})"),
+                        is_stereo: false,
+                        is_silent: None,
+                        peak_dbfs: None,
+                        rms_dbfs: None,
+                    });
+                    ch += 1;
+                }
+                trk += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Derives a human-friendly session name from a source path.

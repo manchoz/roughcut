@@ -12,8 +12,8 @@ use crate::ingest::find_audio_binary;
 #[cfg(has_bundled_wavpack)]
 use crate::ingest::MAX_PREALLOC_FRAMES;
 use crate::ingest::{
-    derive_session_name, IngestError, IngestOptions, MultitrackSession, MultitrackSource,
-    SessionMetadata, SourceKind,
+    derive_session_name, probe_tracks_for_channel_count, IngestError, IngestOptions,
+    MultitrackSession, MultitrackSource, SessionMetadata, SessionProbe, SourceKind,
 };
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -56,6 +56,31 @@ impl WavPackSource {
         Self {
             path: path.as_ref().to_path_buf(),
         }
+    }
+
+    pub(crate) fn probe_session(
+        &self,
+        options: &IngestOptions,
+    ) -> Result<SessionProbe, IngestError> {
+        let info = parse_wavpack_metadata(&self.path)?;
+        let tracks =
+            probe_tracks_for_channel_count(info.num_channels, options.channel_grouping);
+        Ok(SessionProbe {
+            source_path: self.path.clone(),
+            source_kind: SourceKind::WavPackArchive,
+            name: derive_session_name(&self.path),
+            metadata: SessionMetadata {
+                sample_rate: info.sample_rate,
+                bit_depth: info.bit_depth,
+                num_frames: info.num_frames,
+                bpm_acid: info.riff.bpm_acid,
+                bpm_detected: None,
+                bwf: info.riff.bwf,
+                cue_markers: info.riff.cue_markers,
+                raw_riff_chunks: info.riff.raw_riff_chunks,
+            },
+            tracks,
+        })
     }
 }
 

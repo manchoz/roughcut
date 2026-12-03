@@ -1,0 +1,204 @@
+# Rough/Cut CLI Usage Guide (`roughcut`)
+
+Headless command-line interface for multitrack inspection, two-pass analog bus mastering, and simultaneous multi-format export (`crates/roughcut-cli`).
+
+---
+
+## 1. Building & Running
+
+Always run real audio sessions in **release mode** for full DSP and codec throughput:
+
+```bash
+# Build the release CLI binary
+cargo build --release -p roughcut-cli
+
+# Run directly
+target/release/roughcut --help
+
+# Or run via Cargo
+cargo run --release -p roughcut-cli -- <INPUT_PATH> [OPTIONS]
+```
+
+> **Optional AAC Note:** Exporting `--out aac` (`.m4a`) streams raw PCM via `stdin` to `ffmpeg` (using `aac_at` on macOS or `aac` elsewhere) with zero temporary files. Install `ffmpeg` (`brew install ffmpeg` on macOS, `apt install ffmpeg` on Linux) to enable AAC export.
+
+---
+
+## 2. Supported Inputs
+
+`roughcut` accepts four multitrack source types directly in memory without writing temporary `.wav` files:
+
+* **`.tp7/` bundle** (`path/to/session.tp7` or `path/to/session.tp7/manifest.json`)
+* **Multitrack WavPack archive** (`path/to/session.wv`)
+* **Interleaved multitrack WAV / RF64** (`path/to/session.wav`)
+* **Stem directory** (`path/to/stems/` containing time-aligned `*.wav` / `*.flac` files)
+
+By default, silent tracks are omitted and interleaved `>2`-channel `.wav`/`.wv` files are grouped into stereo pairs (`(1,2), (3,4), ...`). Pass `--include-silent` to zero-fill silent tracks or `--mono-channels` to treat every channel as an independent mono stem.
+
+---
+
+## 3. Practical Examples
+
+### Inspect a Session (Header-Only `--probe` vs Full Pass-1 `--inspect`)
+
+Use `--probe` for an instant (`< 5 ms`) header-only summary without decoding audio samples, or `--inspect` (without `--out`) to decode stems and run Pass 1 analysis (LUFS, RMS, Crest Factor, auto-trim, `TAME`, and top-3 energy peaks) without running Pass 2 rendering:
+
+```bash
+# Instant header-only metadata and track layout (no audio decoding)
+target/release/roughcut path/to/session.tp7 --probe
+
+# Fast Pass 1 stem analysis (skips Pass 2 DSP & export)
+target/release/roughcut path/to/session.tp7 --inspect
+```
+
+### Multi-Format Parallel Export (Lossless `-1.0 dBTP` + Lossy `-1.5 dBTP` + Cover Art)
+
+Runs Pass 2 DSP once, normalizes to `-14.0 LUFS`, applies format-aware True-Peak ceilings, generates a 500×500 px waveform + Flavor badge PNG cover, and encodes all targets in parallel:
+
+```bash
+target/release/roughcut path/to/session.tp7 \
+  --flavor swiss-71 \
+  --out wav,flac,mp3-hq,mp3-chat,aac \
+  --out-dir ./out/all_formats \
+  --inspect
+```
+
+### Messenger File-Size Cap (`--max-size <MB>`)
+
+Dynamically switches lossy encoders to ABR to stay strictly under a decimal megabyte cap (e.g. `12` MB or `95` MB):
+
+```bash
+target/release/roughcut path/to/marathon_jam.wv \
+  --flavor tube-60 \
+  --out mp3-chat,aac \
+  --max-size 95
+```
+
+### Macro Shaping, 32-Bit Float Archival WAV & Forced Silence Trimming
+
+```bash
+target/release/roughcut path/to/session.wav \
+  --flavor brit-70 \
+  --drive 0.65 --glue 0.55 --tone 0.2 --width 1.15 \
+  --out wav,flac \
+  --wav-bit-depth 32-bit-float \
+  --trim-silence \
+  --out-dir ./out/brit70_trimmed
+```
+
+### Exclude or Solo Specific Tracks (Stereo Pairs or Mono Tracks)
+
+Use 1-based `TRK` indices from `--inspect` to mute unwanted tracks (`--exclude` / `--mute`) or process only selected tracks (`--only` / `--solo`):
+
+```bash
+# Exclude stereo track 2 and track 4 from the mix
+target/release/roughcut path/to/session.tp7 \
+  --exclude 2,4 \
+  --flavor swiss-71 --out wav,mp3-chat --inspect
+
+# Process only track 1 (solo) and persist to the session sidecar
+target/release/roughcut path/to/session.tp7 \
+  --only 1 --save-session --out wav
+```
+
+### Save Session Sidecar (`--save-session`) & Re-Run Without Flags
+
+Persists your flavor, macro, and export overrides into `<session>.roughcut.toml` alongside the audio source:
+
+```bash
+# Save overrides into path/to/session.roughcut.toml
+target/release/roughcut path/to/session.tp7 \
+  --flavor us-2520 --drive 0.6 --glue 0.45 --width 1.1 \
+  --save-session --inspect
+
+# Future runs automatically load the sidecar overrides
+target/release/roughcut path/to/session.tp7 --out mp3-hq
+```
+
+### Loudness-Matched A/B Dry Bypass Reference
+
+Renders the pre-conditioned dry sum matched to the exact integrated loudness of the processed bus (useful for blind A/B listening):
+
+```bash
+target/release/roughcut path/to/session.tp7 \
+  --flavor vca-bus --bypass --no-cover \
+  --out wav --out-dir ./out/bypass_ref
+```
+
+### Single-File 24-Bit Audition Preview (`--preview-wav`)
+
+Writes a single calibrated 24-bit WAV (`-14.0 LUFS` / `-1.0 dBTP`) directly to an explicit path:
+
+```bash
+target/release/roughcut path/to/session.tp7 \
+  --flavor swiss-71 \
+  --preview-wav ./preview_swiss71.wav
+```
+
+### Initialize Global Configuration
+
+Creates `~/.config/roughcut/config.toml`, `setups/`, and `flavors/` (or the directory given by `--config-dir` / `ROUGHCUT_CONFIG_DIR`):
+
+```bash
+target/release/roughcut --init-config
+```
+
+---
+
+## 4. Export Formats & Output Naming
+
+| Format | Extension | Encoding | True-Peak Ceiling | Default `--trim-silence` | Metadata & Cover Art |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| `wav` | `.wav` | 24-bit TPDF PCM (or 32-bit float), RIFF/RF64 | `-1.0 dBTP` | Off | Preserves `bext`, `acid` (BPM), `cue `, `LIST/adtl` (shifted on trim) |
+| `flac` | `.flac` | 24-bit lossless (level 5) | `-1.0 dBTP` | Off | `VORBIS_COMMENT` + 500×500 PNG `PICTURE` |
+| `mp3-hq` | `.mp3` | LAME `-V 0` (320 kbps cap) | `-1.5 dBTP` | On | ID3v2.4 (`TIT2`, `TPE1`, `TALB`, `TDRC`, `TBPM`, `COMM`, `APIC`) |
+| `mp3-chat` | `.mp3` | LAME `-V 2` (~192 kbps VBR) | `-1.5 dBTP` | On | ID3v2.4 + 500×500 PNG `APIC` |
+| `mp3-light` | `.mp3` | LAME `-V 5` (~128 kbps VBR) | `-1.5 dBTP` | On | ID3v2.4 + 500×500 PNG `APIC` |
+| `aac` | `.m4a` | LC-AAC 256 kbps (`ffmpeg` pipe) | `-1.5 dBTP` | On | MP4 `ilst` (`©nam`, `©ART`, `©alb`, `©day`, `tmpo`, `©cmt`, `covr`) |
+
+* **Default Output Directory:** `./RoughCut/` subfolder next to the source file/bundle (or inside a stem directory), overridable via `--out-dir <DIR>` or `config.toml`.
+* **Filename Convention:** `<YYYY-MM-DD>_<session>_[<FLAVOR>]_-14LUFS.<ext>` (e.g., `2026-11-18_jam03_[SWISS-71]_-14LUFS.mp3`). When multiple MP3 profiles are exported in the same run (e.g., `--out mp3-hq,mp3-chat`), `_hq`, `_chat`, or `_light` is appended before `.mp3` to prevent collisions.
+
+---
+
+## 5. Complete CLI Flag Reference
+
+| Flag | Values / Default | Description |
+| :--- | :--- | :--- |
+| `<INPUT_PATH>` | Path | Input audio source: `.wav`/RF64, `.wv`, `.tp7/`, or stem directory |
+| `--config-dir <DIR>` | OS config dir | Override configuration directory (also supports `ROUGHCUT_CONFIG_DIR`) |
+| `--init-config` | Flag | Initialize default `config.toml`, `setups/`, and `flavors/` |
+| `--probe` | Flag | Instant header-only metadata and track layout probe without decoding audio |
+| `--inspect` | Flag | Inspect session metadata and Pass 1 levels (runs Pass 1 only when `--out`/`--preview-wav` are omitted) |
+| `--flavor <NAME>` | `swiss-71` | Built-in engine (`swiss-71`, `tube-60`, `brit-70`, `us-2520`, `vca-bus`) or saved preset |
+| `--setup <NAME>` | None | Hardware channel-map profile from `setups/<name>.toml` |
+| `--drive <VAL>` | `0.0 .. 1.0` (`0.5`) | Harmonic/tape/tube/transformer input drive |
+| `--glue <VAL>` | `0.0 .. 1.0` (`0.5`) | Bus compressor threshold and parallel mix intensity |
+| `--tone <VAL>` | `-1.0 .. +1.0` (`0.0`) | Symmetric Baxandall tilt EQ (`-1.0` warm to `+1.0` air) |
+| `--width <VAL>` | `0.0 .. 2.0` (`1.0`) | Stereo width with fixed 130 Hz LR4 bass-monoing |
+| `--include-silent` | Flag | Zero-fill / retain silent tracks instead of omitting them |
+| `--mono-channels` | Flag | Treat interleaved `>2`-channel `.wav`/`.wv` channels as individual mono tracks |
+| `--exclude <TRACKS>` | Comma-separated 1-based indices | Exclude (mute) stereo pair or mono tracks by `TRK` index (alias: `--mute`) |
+| `--only <TRACKS>` | Comma-separated 1-based indices | Include only (solo) specified `TRK` indices (alias: `--solo`) |
+| `--no-progress` | Flag | Disable the interactive terminal throbber / progress bar on `stderr` |
+| `--bypass` | Flag | Render loudness-matched dry A/B bypass signal instead of processed bus |
+| `--preview-wav <OUT_WAV>` | Path | Write a calibrated 24-bit WAV preview (`-14.0 LUFS` / `-1.0 dBTP`) |
+| `--out <FORMATS>` | Comma-separated | Export targets: `wav`, `flac`, `mp3-hq`, `mp3-chat`, `mp3-light`, `aac` |
+| `--out-dir <DIR>` | `./RoughCut/` | Custom output directory for `--out` exports |
+| `--trim-silence` | Flag | Force leading/trailing silence trimming (`-55 dBFS`, `1.0 s` pre-roll, `100 ms` fades) |
+| `--no-trim-silence` | Flag | Disable silence trimming across all export targets |
+| `--max-size <MB>` | Float (decimal MB) | Maximum file size cap for lossy exports (e.g. `95`) |
+| `--wav-bit-depth <DEPTH>` | `24-bit` \| `32-bit-float` | Bit depth for exported WAV files (default `24-bit`) |
+| `--no-cover` | Flag | Disable procedural 500×500 px PNG cover art embedding |
+| `--save-session` | Flag | Persist CLI overrides into `<session>.roughcut.toml` next to the source |
+
+---
+
+## 6. Configuration Precedence
+
+Settings merge from lowest to highest priority:
+
+1. **Built-in defaults**
+2. **Global config** (`~/.config/roughcut/config.toml` on macOS/Linux, `%APPDATA%\roughcut\config\config.toml` on Windows)
+3. **Profiles** (`setups/<name>.toml` and `flavors/<name>.toml`)
+4. **Session sidecar** (`<session>.roughcut.toml` next to the source)
+5. **CLI flags**

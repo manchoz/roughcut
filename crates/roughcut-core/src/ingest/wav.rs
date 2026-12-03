@@ -2,8 +2,9 @@
 
 use crate::ingest::riff::{self, RiffMetadata, WavHeaderInfo};
 use crate::ingest::{
-    derive_session_name, ChannelGrouping, IngestError, IngestOptions, MultitrackSession,
-    MultitrackSource, SessionMetadata, SourceKind, StemChannels, StemTrack, MAX_PREALLOC_FRAMES,
+    derive_session_name, probe_tracks_for_channel_count, ChannelGrouping, IngestError,
+    IngestOptions, MultitrackSession, MultitrackSource, SessionMetadata, SessionProbe, SourceKind,
+    StemChannels, StemTrack, MAX_PREALLOC_FRAMES,
 };
 use hound::{SampleFormat, WavReader};
 use std::fs::File;
@@ -22,6 +23,27 @@ impl WavSource {
         Self {
             path: path.as_ref().to_path_buf(),
         }
+    }
+
+    pub(crate) fn probe_session(
+        &self,
+        options: &IngestOptions,
+    ) -> Result<SessionProbe, IngestError> {
+        let file = File::open(&self.path).map_err(|source| IngestError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        let mut reader = BufReader::new(file);
+        let (hdr, meta) = riff::parse_wav_stream(&mut reader)?;
+        let tracks =
+            probe_tracks_for_channel_count(usize::from(hdr.num_channels), options.channel_grouping);
+        Ok(SessionProbe {
+            source_path: self.path.clone(),
+            source_kind: SourceKind::WavFile,
+            name: derive_session_name(&self.path),
+            metadata: session_metadata_from_wav(&hdr, meta, None),
+            tracks,
+        })
     }
 }
 

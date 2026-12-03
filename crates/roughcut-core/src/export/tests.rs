@@ -1,0 +1,618 @@
+use super::*;
+use crate::config::{FlavorEngine, MacroOverrides, RuntimeOverrides, WavBitDepth};
+use crate::flavors::create_flavor;
+use crate::ingest::riff::parse_wav_stream;
+use crate::ingest::{
+    load_session, BwfMetadata, IngestOptions, MultitrackSession, PreservedRiffChunk,
+    SessionMetadata, SourceKind, StemChannels, StemTrack,
+};
+use std::f32::consts::PI;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static EXPORT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let id = EXPORT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "roughcut_export_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        Self { path: dir }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn synth_stereo_session(sr: u32, duration_sec: f32, source_path: PathBuf) -> MultitrackSession {
+    let frames = (sr as f32 * duration_sec) as usize;
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let t = i as f32 / sr as f32;
+        // Mildly dynamic two-tone signal with realistic crest factor.
+        let env = 0.35 + 0.15 * (2.0 * PI * 1.5 * t).sin();
+        left.push(env * (2.0 * PI * 220.0 * t).sin() + 0.08 * (2.0 * PI * 880.0 * t).sin());
+        right.push(env * (2.0 * PI * 330.0 * t).sin() + 0.08 * (2.0 * PI * 660.0 * t).sin());
+    }
+
+    MultitrackSession {
+        source_path,
+        source_kind: SourceKind::WavFile,
+        name: "jam_03".to_owned(),
+        metadata: SessionMetadata {
+            sample_rate: sr,
+            bit_depth: 24,
+            num_frames: frames,
+            bpm_acid: Some(124.0),
+            bpm_detected: None,
+            bwf: Some(BwfMetadata {
+                description: "Test jam".to_owned(),
+                originator: "TP7".to_owned(),
+                originator_reference: "REF01".to_owned(),
+                origination_date: "2026:11:18".to_owned(),
+                origination_time: "21:15:00".to_owned(),
+                time_reference_samples: 48_000,
+                version: 1,
+                umid: None,
+                coding_history: String::new(),
+            }),
+            cue_markers: Vec::new(),
+            raw_riff_chunks: Vec::new(),
+        },
+        tracks: vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 2),
+            name: "Main Mix".to_owned(),
+            audio: StemChannels::Stereo([left, right]),
+            is_silent: false,
+        }],
+    }
+}
+
+fn make_bext_chunk(time_ref: u64, date: &str) -> PreservedRiffChunk {
+    let mut data = vec![0u8; 602];
+    data[0..8].copy_from_slice(b"TestDesc");
+    data[256..259].copy_from_slice(b"TP7");
+    data[320..330].copy_from_slice(&date.as_bytes()[..10]);
+    data[338..342].copy_from_slice(&(time_ref as u32).to_le_bytes());
+    data[342..346].copy_from_slice(&((time_ref >> 32) as u32).to_le_bytes());
+    data[346..348].copy_from_slice(&1_u16.to_le_bytes());
+    PreservedRiffChunk { id: *b"bext", data }
+}
+
+fn make_acid_chunk(bpm: f32) -> PreservedRiffChunk {
+    let mut data = vec![0u8; 24];
+    data[0x14..0x18].copy_from_slice(&bpm.to_le_bytes());
+    PreservedRiffChunk { id: *b"acid", data }
+}
+
+fn make_cue_and_list_chunks(cues: &[(u32, u32, &str)]) -> (PreservedRiffChunk, PreservedRiffChunk) {
+    let mut cue_data = Vec::new();
+    cue_data.extend_from_slice(&(cues.len() as u32).to_le_bytes());
+    for &(id, offset, _) in cues {
+        cue_data.extend_from_slice(&id.to_le_bytes());
+        cue_data.extend_from_slice(&offset.to_le_bytes());
+        cue_data.extend_from_slice(b"data");
+        cue_data.extend_from_slice(&0_u32.to_le_bytes());
+        cue_data.extend_from_slice(&0_u32.to_le_bytes());
+        cue_data.extend_from_slice(&offset.to_le_bytes());
+    }
+
+    let mut list_data = Vec::new();
+    list_data.extend_from_slice(b"adtl");
+    for &(id, _, label) in cues {
+        let mut lbl = label.as_bytes().to_vec();
+        lbl.push(0);
+        let sub_sz = 4 + lbl.len();
+        list_data.extend_from_slice(b"labl");
+        list_data.extend_from_slice(&(sub_sz as u32).to_le_bytes());
+        list_data.extend_from_slice(&id.to_le_bytes());
+        list_data.extend_from_slice(&lbl);
+        if sub_sz & 1 == 1 {
+            list_data.push(0);
+        }
+    }
+
+    (
+        PreservedRiffChunk {
+            id: *b"cue ",
+            data: cue_data,
+        },
+        PreservedRiffChunk {
+            id: *b"LIST",
+            data: list_data,
+        },
+    )
+}
+
+#[test]
+fn write_preview_wav_24bit_roundtrip_and_sanitization() {
+    let dir = TempDirGuard::new("roundtrip");
+    let out_path = dir.path().join("nested").join("preview.wav");
+    let sr = 48_000u32;
+    let frames = 1024usize;
+
+    let mut left: Vec<f32> = (0..frames)
+        .map(|i| 0.5 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin())
+        .collect();
+    let mut right: Vec<f32> = (0..frames)
+        .map(|i| 0.25 * (2.0 * PI * 880.0 * i as f32 / sr as f32).sin())
+        .collect();
+
+    left[10] = 1.75;
+    right[10] = -1.75;
+    left[11] = f32::NAN;
+    right[11] = f32::INFINITY;
+
+    write_preview_wav_24bit(&out_path, &left, &right, sr).expect("write 24-bit wav");
+
+    let session = load_session(&out_path, &IngestOptions::default()).expect("reload preview wav");
+    assert_eq!(session.metadata.sample_rate, sr);
+    assert_eq!(session.metadata.bit_depth, 24);
+    assert_eq!(session.metadata.num_frames, frames);
+
+    let StemChannels::Stereo([dec_l, dec_r]) = &session.tracks[0].audio else {
+        panic!("expected stereo track");
+    };
+    for i in 20..frames {
+        assert!((dec_l[i] - left[i]).abs() < 1e-5, "L mismatch at {i}");
+        assert!((dec_r[i] - right[i]).abs() < 1e-5, "R mismatch at {i}");
+    }
+    assert!((dec_l[10] - 1.0).abs() < 1e-5);
+    assert!((dec_r[10] - (-1.0)).abs() < 1e-5);
+    assert_eq!(dec_l[11], 0.0);
+    assert_eq!(dec_r[11], 0.0);
+}
+
+#[test]
+fn write_preview_wav_24bit_rejects_invalid_inputs() {
+    let dir = TempDirGuard::new("invalid");
+    let out_path = dir.path().join("bad.wav");
+
+    let mismatch = write_preview_wav_24bit(&out_path, &[0.0, 0.1], &[0.0], 48_000).unwrap_err();
+    assert_eq!(mismatch.kind(), io::ErrorKind::InvalidInput);
+
+    let zero_sr = write_preview_wav_24bit(&out_path, &[0.0], &[0.0], 0).unwrap_err();
+    assert_eq!(zero_sr.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn silence_trim_applies_preroll_and_raised_cosine_fades() {
+    let sr = 1000_u32;
+    let total = 6000_usize;
+    let mut left = vec![0.0_f32; total];
+    let mut right = vec![0.0_f32; total];
+    // Active region in [2500, 3500)
+    for i in 2500..3500 {
+        left[i] = 0.5;
+        right[i] = -0.5;
+    }
+
+    let trimmed = trim_silence_stereo(&left, &right, sr, -55.0, 1.0, 100.0);
+    assert_eq!(trimmed.trimmed_leading_frames, 1500);
+    assert_eq!(trimmed.trimmed_trailing_frames, 1500);
+    assert_eq!(trimmed.left.len(), 3000);
+    assert_eq!(trimmed.left[0], 0.0);
+    assert_eq!(trimmed.left[2999], 0.0);
+
+    // Verify all-silent input returns unmodified buffer without panic.
+    let silent = vec![0.0_f32; 1000];
+    let kept = trim_silence_stereo(&silent, &silent, sr, -55.0, 1.0, 100.0);
+    assert_eq!(kept.left.len(), 1000);
+    assert_eq!(kept.trimmed_leading_frames, 0);
+    assert_eq!(kept.trimmed_trailing_frames, 0);
+}
+
+#[test]
+fn tpdf_quantizer_is_deterministic_and_sanitizes_inputs() {
+    let left = [0.0_f32, 0.5, -0.5, 2.0, f32::NAN];
+    let right = [0.0_f32, -0.25, 0.25, -2.0, f32::INFINITY];
+
+    let q1 = quantize_stereo_24bit_tpdf(&left, &right);
+    let q2 = quantize_stereo_24bit_tpdf(&left, &right);
+    assert_eq!(q1, q2);
+    assert_eq!(q1.len(), 10);
+    assert!(q1.iter().all(|&s| (-8_388_608..=8_388_607).contains(&s)));
+    assert!(q1[6] >= 8_388_606);
+    assert!(q1[7] <= -8_388_607);
+    assert!(q1[8].abs() <= 1);
+    assert!(q1[9].abs() <= 1);
+}
+
+#[test]
+fn cover_art_generates_valid_500x500_rgba_png_for_all_flavors() {
+    let left: Vec<f32> = (0..4096)
+        .map(|i| 0.4 * (2.0 * PI * 220.0 * i as f32 / 48_000.0).sin())
+        .collect();
+    let right: Vec<f32> = (0..4096)
+        .map(|i| 0.3 * (2.0 * PI * 330.0 * i as f32 / 48_000.0).sin())
+        .collect();
+
+    let mut first_pixels = Vec::new();
+    for (idx, engine) in FlavorEngine::all().into_iter().enumerate() {
+        let png_bytes = render_cover_png(&left, &right, engine, "jam03", -14.0)
+            .expect("render procedural cover png");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().expect("decode png header");
+        let info = reader.info();
+        assert_eq!(info.width, 500);
+        assert_eq!(info.height, 500);
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+
+        let mut buf = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut buf).expect("decode png pixels");
+        if idx == 0 {
+            first_pixels = buf;
+        } else {
+            assert_ne!(buf, first_pixels, "flavor {engine} should differ visually");
+        }
+    }
+}
+
+#[test]
+fn wav_export_preserves_and_shifts_riff_chunks_under_trim_silence() {
+    let dir = TempDirGuard::new("wav_riff");
+    let out_wav = dir.path().join("preserved.wav");
+    let sr = 48_000_u32;
+    let frames = 48_000_usize;
+    let left: Vec<f32> = (0..frames)
+        .map(|i| 0.25 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin())
+        .collect();
+    let right = left.clone();
+
+    let bext = make_bext_chunk(10_000, "2026-11-18");
+    let acid = make_acid_chunk(122.5);
+    // Cue #1 at 2000 (dropped after 5000-frame trim), Cue #2 at 12_000 (shifted to 7_000)
+    let (cue, list) = make_cue_and_list_chunks(&[(1, 2000, "Intro"), (2, 12_000, "Drop")]);
+    let raw_chunks = vec![bext, acid, cue, list];
+
+    wav::write_wav(
+        &out_wav,
+        &left,
+        &right,
+        sr,
+        WavBitDepth::Pcm24,
+        true,
+        &raw_chunks,
+        5_000,
+    )
+    .expect("write wav with riff chunks");
+
+    let mut file = File::open(&out_wav).expect("open exported wav");
+    let (hdr, riff) = parse_wav_stream(&mut file).expect("parse exported wav riff");
+    assert_eq!(hdr.sample_rate, sr);
+    assert_eq!(hdr.bit_depth, 24);
+    assert_eq!(hdr.num_frames, frames);
+    assert_eq!(riff.bpm_acid, Some(122.5));
+    let bwf = riff.bwf.expect("bext chunk preserved");
+    assert_eq!(bwf.time_reference_samples, 15_000);
+    assert_eq!(riff.cue_markers.len(), 1);
+    assert_eq!(riff.cue_markers[0].cue_id, 2);
+    assert_eq!(riff.cue_markers[0].sample_offset, 7_000);
+    assert_eq!(riff.cue_markers[0].label, "Drop");
+
+    // Also test 32-bit float WAV roundtrip.
+    let out_f32 = dir.path().join("float32.wav");
+    wav::write_wav(
+        &out_f32,
+        &left,
+        &right,
+        sr,
+        WavBitDepth::Float32,
+        false,
+        &[],
+        0,
+    )
+    .expect("write 32-bit float wav");
+    let reloaded = load_session(&out_f32, &IngestOptions::default()).expect("reload float32 wav");
+    assert_eq!(reloaded.metadata.bit_depth, 32);
+    assert_eq!(reloaded.metadata.num_frames, frames);
+}
+
+#[test]
+fn flac_export_writes_24bit_audio_vorbis_comments_and_picture() {
+    let dir = TempDirGuard::new("flac_export");
+    let out_flac = dir.path().join("master.flac");
+    let sr = 48_000_u32;
+    let frames = 24_000_usize;
+    let left: Vec<f32> = (0..frames)
+        .map(|i| 0.35 * (2.0 * PI * 330.0 * i as f32 / sr as f32).sin())
+        .collect();
+    let right: Vec<f32> = (0..frames)
+        .map(|i| 0.30 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin())
+        .collect();
+
+    let session = synth_stereo_session(sr, 0.5, dir.path().join("src.wav"));
+    let cfg = ResolvedConfig {
+        flavor_name: "swiss-71".to_owned(),
+        flavor_engine: FlavorEngine::Swiss71,
+        setup_name: None,
+        macros: Default::default(),
+        auto_gain_target_dbfs: -18.0,
+        subsonic_hpf_hz: 35.0,
+        tame_crest_threshold_db: 16.0,
+        include_silent_tracks: false,
+        tracks: Default::default(),
+        export: Default::default(),
+        metadata: crate::config::ResolvedMetadataConfig {
+            title: Some("FLAC Test".to_owned()),
+            artist: Some("Rough/Cut".to_owned()),
+            album: Some("Sessions".to_owned()),
+            bpm: Some(124.0),
+            comment_prefix: None,
+            preserve_riff_chunks: true,
+        },
+        ui: Default::default(),
+    };
+    let meta = build_export_metadata("jam_03", &session.metadata, &cfg, Some("2026-11-18"));
+    let cover = render_cover_png(&left, &right, FlavorEngine::Swiss71, "FLAC Test", -14.0)
+        .expect("render cover");
+
+    flac::write_flac(&out_flac, &left, &right, sr, &meta, Some(&cover)).expect("write flac");
+
+    let bytes = fs::read(&out_flac).expect("read flac bytes");
+    assert!(bytes.starts_with(b"fLaC"));
+    assert_eq!(bytes[4] & 0x80, 0, "STREAMINFO must not have is_last set");
+    // Block 1 is VORBIS_COMMENT (type 4), Block 2 is PICTURE (type 6, is_last=1)
+    assert_eq!(bytes[42] & 0x7F, 4);
+    assert!(bytes.windows(b"TITLE=FLAC Test".len()).any(|w| w == b"TITLE=FLAC Test"));
+    assert!(bytes.windows(b"image/png".len()).any(|w| w == b"image/png"));
+
+    let (info, channels) =
+        crate::ingest::flac::decode_flac_file(&out_flac).expect("decode exported flac");
+    assert_eq!(info.sample_rate, sr);
+    assert_eq!(info.bits_per_sample, 24);
+    assert!(channels[0].len() >= frames);
+}
+
+#[cfg(feature = "mp3")]
+#[test]
+fn mp3_export_tags_and_max_size_enforcement() {
+    let dir = TempDirGuard::new("mp3_export");
+    let sr = 48_000_u32;
+    let duration_sec = 10.0_f32;
+    let frames = (sr as f32 * duration_sec) as usize;
+    let left: Vec<f32> = (0..frames)
+        .map(|i| 0.35 * (2.0 * PI * 220.0 * i as f32 / sr as f32).sin())
+        .collect();
+    let right: Vec<f32> = (0..frames)
+        .map(|i| 0.30 * (2.0 * PI * 330.0 * i as f32 / sr as f32).sin())
+        .collect();
+
+    let session = synth_stereo_session(sr, duration_sec, dir.path().join("src.wav"));
+    let mut cfg = ResolvedConfig {
+        flavor_name: "tube-60".to_owned(),
+        flavor_engine: FlavorEngine::Tube60,
+        setup_name: None,
+        macros: Default::default(),
+        auto_gain_target_dbfs: -18.0,
+        subsonic_hpf_hz: 35.0,
+        tame_crest_threshold_db: 16.0,
+        include_silent_tracks: false,
+        tracks: Default::default(),
+        export: Default::default(),
+        metadata: crate::config::ResolvedMetadataConfig {
+            title: Some("MP3 Test".to_owned()),
+            artist: Some("Tester".to_owned()),
+            album: Some("Tape".to_owned()),
+            bpm: Some(128.0),
+            comment_prefix: Some("Session 01".to_owned()),
+            preserve_riff_chunks: true,
+        },
+        ui: Default::default(),
+    };
+    cfg.export.target_lufs = -14.0;
+    let meta = build_export_metadata("jam_03", &session.metadata, &cfg, Some("2026-11-18"));
+    let cover = render_cover_png(&left, &right, FlavorEngine::Tube60, "MP3 Test", -14.0)
+        .expect("render cover");
+
+    let out_mp3 = dir.path().join("chat.mp3");
+    let (bytes_len, abr) = mp3::write_mp3(
+        &out_mp3,
+        &left,
+        &right,
+        sr,
+        ExportFormat::Mp3Chat,
+        &meta,
+        Some(&cover),
+        Some(0.20), // 200 KB cap -> forces ABR below nominal 200 kbps
+    )
+    .expect("write size-capped mp3");
+
+    assert!(abr.is_some());
+    assert!(bytes_len <= 200_000, "mp3 exceeded 0.20 MB cap: {bytes_len}");
+
+    let tag = id3::Tag::read_from_path(&out_mp3).expect("read ID3v2.4 tag");
+    use id3::TagLike;
+    assert_eq!(tag.title(), Some("MP3 Test"));
+    assert_eq!(tag.artist(), Some("Tester"));
+    assert_eq!(tag.album(), Some("Tape"));
+    assert!(tag.pictures().next().is_some());
+
+    // Infeasible max-size returns MaxSizeTooSmall.
+    let too_small = mp3::write_mp3(
+        &dir.path().join("tiny.mp3"),
+        &left,
+        &right,
+        sr,
+        ExportFormat::Mp3Light,
+        &meta,
+        Some(&cover),
+        Some(0.01),
+    )
+    .unwrap_err();
+    assert!(matches!(too_small, ExportError::MaxSizeTooSmall { .. }));
+}
+
+#[test]
+fn aac_export_writes_m4a_and_mp4_tags_when_ffmpeg_available() {
+    if aac::find_ffmpeg_executable().is_none() {
+        return;
+    }
+
+    let dir = TempDirGuard::new("aac_export");
+    let sr = 48_000_u32;
+    let frames = sr as usize * 2;
+    let left: Vec<f32> = (0..frames)
+        .map(|i| 0.3 * (2.0 * PI * 220.0 * i as f32 / sr as f32).sin())
+        .collect();
+    let right: Vec<f32> = (0..frames)
+        .map(|i| 0.25 * (2.0 * PI * 330.0 * i as f32 / sr as f32).sin())
+        .collect();
+
+    let session = synth_stereo_session(sr, 2.0, dir.path().join("src.wav"));
+    let cfg = ResolvedConfig {
+        flavor_name: "brit-70".to_owned(),
+        flavor_engine: FlavorEngine::Brit70,
+        setup_name: None,
+        macros: Default::default(),
+        auto_gain_target_dbfs: -18.0,
+        subsonic_hpf_hz: 35.0,
+        tame_crest_threshold_db: 16.0,
+        include_silent_tracks: false,
+        tracks: Default::default(),
+        export: Default::default(),
+        metadata: crate::config::ResolvedMetadataConfig {
+            title: Some("AAC Test".to_owned()),
+            artist: Some("Rough/Cut".to_owned()),
+            album: Some("Vault".to_owned()),
+            bpm: Some(120.0),
+            comment_prefix: None,
+            preserve_riff_chunks: true,
+        },
+        ui: Default::default(),
+    };
+    let meta = build_export_metadata("jam_03", &session.metadata, &cfg, Some("2026-11-18"));
+    let cover = render_cover_png(&left, &right, FlavorEngine::Brit70, "AAC Test", -14.0)
+        .expect("render cover");
+
+    let out_m4a = dir.path().join("master.m4a");
+    let (bytes, kbps) = aac::write_aac(&out_m4a, &left, &right, sr, &meta, Some(&cover), None)
+        .expect("write m4a");
+    assert!(bytes > 0);
+    assert_eq!(kbps, 256);
+
+    let tag = mp4ameta::Tag::read_from_path(&out_m4a).expect("read m4a tag");
+    assert_eq!(tag.title(), Some("AAC Test"));
+    assert_eq!(tag.artist(), Some("Rough/Cut"));
+    assert_eq!(tag.bpm(), Some(120));
+    assert!(tag.artwork().is_some());
+}
+
+#[test]
+fn multi_target_parallel_export_honors_lufs_ceilings_and_naming() {
+    let dir = TempDirGuard::new("multi_export");
+    let out_dir = dir.path().join("out");
+    let session = synth_stereo_session(48_000, 3.0, dir.path().join("jam_03.wav"));
+
+    let mut formats = vec![ExportFormat::Wav, ExportFormat::Flac];
+    if cfg!(feature = "mp3") {
+        formats.push(ExportFormat::Mp3Hq);
+        formats.push(ExportFormat::Mp3Chat);
+    }
+    if aac::find_ffmpeg_executable().is_some() {
+        formats.push(ExportFormat::Aac);
+    }
+
+    let store = crate::config::ConfigStore::from_dir(dir.path().join("cfg"));
+    let runtime = RuntimeOverrides {
+        flavor: Some("swiss-71".to_owned()),
+        macros: MacroOverrides {
+            drive: Some(0.5),
+            glue: Some(0.5),
+            tone: Some(0.0),
+            width: Some(1.0),
+        },
+        export: crate::config::ExportOverrides {
+            formats: Some(formats.clone()),
+            output_mode: Some(crate::config::OutputDirectoryMode::Custom),
+            output_dir: Some(out_dir.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let resolved = store
+        .resolve_effective(None, &runtime)
+        .expect("resolve config");
+
+    let mut flavor = create_flavor(resolved.flavor_engine);
+    let recorded_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let events_sink = std::sync::Arc::clone(&recorded_events);
+    let report = export_session(
+        &session,
+        flavor.as_mut(),
+        &resolved,
+        &ExportOptions {
+            bypass: false,
+            date_override: Some("2026-11-18".to_owned()),
+            progress: Some(std::sync::Arc::new(move |ev| {
+                events_sink.lock().unwrap().push(ev);
+            })),
+        },
+    )
+    .expect("multi-target export");
+
+    let events = recorded_events.lock().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.stage == crate::progress::ProgressStage::Analysis));
+    assert!(events
+        .iter()
+        .any(|e| e.stage == crate::progress::ProgressStage::MasterBus && e.fraction == Some(1.0)));
+    assert!(events
+        .iter()
+        .any(|e| e.stage == crate::progress::ProgressStage::Encode && e.fraction == Some(1.0)));
+
+    assert_eq!(report.output_dir, out_dir);
+    assert_eq!(report.artifacts.len(), formats.len());
+
+    for art in &report.artifacts {
+        assert!(art.path.is_file(), "missing artifact {}", art.path.display());
+        assert!(art.bytes_written > 0);
+        assert!(
+            (art.finalizer.final_lufs - (-14.0)).abs() <= 0.6,
+            "{} LUFS out of range: {}",
+            art.format,
+            art.finalizer.final_lufs
+        );
+        let ceiling = art.format.true_peak_ceiling_dbtp();
+        assert!(
+            art.finalizer.final_true_peak_dbtp <= ceiling + 0.02,
+            "{} TP {} exceeded ceiling {}",
+            art.format,
+            art.finalizer.final_true_peak_dbtp,
+            ceiling
+        );
+        let fname = art.path.file_name().unwrap().to_str().unwrap();
+        assert!(fname.starts_with("2026-11-18_jam_03_[SWISS-71]_-14LUFS"));
+    }
+
+    if cfg!(feature = "mp3") {
+        assert!(out_dir
+            .join("2026-11-18_jam_03_[SWISS-71]_-14LUFS_hq.mp3")
+            .is_file());
+        assert!(out_dir
+            .join("2026-11-18_jam_03_[SWISS-71]_-14LUFS_chat.mp3")
+            .is_file());
+    }
+}

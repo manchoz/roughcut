@@ -954,3 +954,101 @@ fn header_bomb_oom_guards_rf64_and_tp7() {
     .unwrap_err();
     assert!(matches!(err, IngestError::InvalidManifest(_)));
 }
+
+#[test]
+fn probe_session_is_header_only_for_tp7_wav_and_stems() {
+    let dir = TempDirGuard::new("probe_session");
+    let sr = 48_000u32;
+    let frames = 1024usize;
+
+    // 1. `.tp7/` bundle with missing audio payload files: header-only probe must succeed without decoding FLACs.
+    let bundle_dir = dir.path().join("header_only.tp7");
+    fs::create_dir_all(&bundle_dir).expect("create tp7 dir");
+    let manifest = serde_json::json!({
+        "format_version": 1,
+        "sample_rate": sr,
+        "bit_depth": 24,
+        "num_channels": 4,
+        "num_frames": frames,
+        "metadata_bpm": 120.0,
+        "stereo_pairs": [
+            {
+                "pair_index": 1,
+                "left_channel": 1,
+                "right_channel": 2,
+                "name": "Synths",
+                "has_audio": true,
+                "is_digital_zero": false,
+                "peak_dbfs": -6.5,
+                "rms_dbfs": -18.2,
+                "flac_filename": "nonexistent_pair1.flac"
+            },
+            {
+                "pair_index": 2,
+                "left_channel": 3,
+                "right_channel": 4,
+                "has_audio": false,
+                "is_digital_zero": true,
+                "flac_filename": null
+            }
+        ]
+    });
+    fs::write(
+        bundle_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .expect("write tp7 manifest");
+
+    let probed_active = crate::ingest::probe_session(&bundle_dir, &IngestOptions::default())
+        .expect("probe tp7 active only");
+    assert_eq!(probed_active.metadata.bpm_acid, Some(120.0));
+    assert_eq!(probed_active.tracks.len(), 1);
+    assert_eq!(probed_active.tracks[0].name, "Synths");
+    assert_eq!(probed_active.tracks[0].peak_dbfs, Some(-6.5));
+    assert_eq!(probed_active.tracks[0].rms_dbfs, Some(-18.2));
+    assert_eq!(probed_active.tracks[0].is_silent, Some(false));
+
+    let probed_all = crate::ingest::probe_session(
+        &bundle_dir,
+        &IngestOptions {
+            include_silent: true,
+            ..Default::default()
+        },
+    )
+    .expect("probe tp7 include_silent");
+    assert_eq!(probed_all.tracks.len(), 2);
+    assert_eq!(probed_all.tracks[1].is_silent, Some(true));
+
+    // 2. Multitrack WAV header-only probe (4ch -> 2 stereo pairs or 4 mono tracks).
+    let wav_path = dir.path().join("four_ch.wav");
+    {
+        let spec = hound::WavSpec {
+            channels: 4,
+            sample_rate: sr,
+            bits_per_sample: 24,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&wav_path, spec).expect("create 4ch wav");
+        for _ in 0..frames {
+            for ch in 0..4 {
+                w.write_sample(1000 * (ch + 1)).unwrap();
+            }
+        }
+        w.finalize().unwrap();
+    }
+    let wav_pairs = crate::ingest::probe_session(&wav_path, &IngestOptions::default())
+        .expect("probe 4ch wav pairs");
+    assert_eq!(wav_pairs.tracks.len(), 2);
+    assert_eq!(wav_pairs.tracks[1].source_channels, (3, 4));
+
+    let wav_mono = crate::ingest::probe_session(
+        &wav_path,
+        &IngestOptions {
+            channel_grouping: ChannelGrouping::IndividualMono,
+            ..Default::default()
+        },
+    )
+    .expect("probe 4ch wav mono");
+    assert_eq!(wav_mono.tracks.len(), 4);
+    assert!(!wav_mono.tracks[0].is_stereo);
+}

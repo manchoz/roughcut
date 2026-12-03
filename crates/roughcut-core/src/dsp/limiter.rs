@@ -433,23 +433,22 @@ fn measure_lufs_and_tp_lin(
     Ok((lufs, tp_lin))
 }
 
-/// Normalizes a stereo master buffer to `target_lufs` (clamped `[-12, +18] dB`) and enforces `ceiling_dbtp` (`FEASIBILITY.md` §3.1).
-pub fn normalize_and_limit_stereo(
+/// Normalizes a stereo master buffer in place to `target_lufs` (clamped `[-12, +18] dB`).
+///
+/// Returns `(pre_lufs, norm_gain_db)` for subsequent limiting via [`limit_normalized_stereo`].
+pub fn normalize_stereo_lufs(
     left: &mut [f32],
     right: &mut [f32],
     sample_rate: u32,
     target_lufs: f32,
-    ceiling_dbtp: f32,
-    lookahead_ms: f32,
-) -> Result<FinalizerReport, DspError> {
+) -> Result<(f32, f32), DspError> {
     if sample_rate == 0 {
         return Err(DspError::InvalidSampleRate(sample_rate));
     }
     if left.len() != right.len() {
         return Err(DspError::ChannelLengthMismatch);
     }
-    let n = left.len();
-    if n == 0 {
+    if left.is_empty() {
         return Err(DspError::EmptyInput);
     }
 
@@ -466,6 +465,29 @@ pub fn normalize_and_limit_stereo(
             *l *= norm_lin;
             *r *= norm_lin;
         }
+    }
+
+    Ok((pre_lufs, norm_gain_db))
+}
+
+/// Applies lookahead True-Peak limiting to an already-normalized stereo buffer (`FEASIBILITY.md` §3.1).
+pub fn limit_normalized_stereo(
+    left: &mut [f32],
+    right: &mut [f32],
+    sample_rate: u32,
+    ceiling_dbtp: f32,
+    lookahead_ms: f32,
+    pre_lufs: f32,
+    norm_gain_db: f32,
+) -> Result<FinalizerReport, DspError> {
+    if sample_rate == 0 {
+        return Err(DspError::InvalidSampleRate(sample_rate));
+    }
+    if left.len() != right.len() {
+        return Err(DspError::ChannelLengthMismatch);
+    }
+    if left.is_empty() {
+        return Err(DspError::EmptyInput);
     }
 
     let mut limiter = TruePeakLimiter::new(sample_rate, ceiling_dbtp, lookahead_ms);
@@ -512,4 +534,25 @@ pub fn normalize_and_limit_stereo(
         final_true_peak_dbtp,
         max_limiter_gr_db,
     })
+}
+
+/// Normalizes a stereo master buffer to `target_lufs` (clamped `[-12, +18] dB`) and enforces `ceiling_dbtp` (`FEASIBILITY.md` §3.1).
+pub fn normalize_and_limit_stereo(
+    left: &mut [f32],
+    right: &mut [f32],
+    sample_rate: u32,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+    lookahead_ms: f32,
+) -> Result<FinalizerReport, DspError> {
+    let (pre_lufs, norm_gain_db) = normalize_stereo_lufs(left, right, sample_rate, target_lufs)?;
+    limit_normalized_stereo(
+        left,
+        right,
+        sample_rate,
+        ceiling_dbtp,
+        lookahead_ms,
+        pre_lufs,
+        norm_gain_db,
+    )
 }

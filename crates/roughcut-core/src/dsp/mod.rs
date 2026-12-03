@@ -22,16 +22,18 @@ pub use calibrate::{
 };
 pub use flavor::{FlavorParams, MasteringFlavor, PassthroughFlavor};
 pub use limiter::{
-    normalize_and_limit_stereo, FinalizerReport, FixedMonotonicMinDeque, TruePeakDetector4x,
-    TruePeakLimiter, DEFAULT_TARGET_LUFS, LOSSLESS_CEILING_DBTP, LOSSY_CEILING_DBTP,
-    OFFLINE_LOOKAHEAD_MS, PREVIEW_LOOKAHEAD_MS,
+    limit_normalized_stereo, normalize_and_limit_stereo, normalize_stereo_lufs, FinalizerReport,
+    FixedMonotonicMinDeque, TruePeakDetector4x, TruePeakLimiter, DEFAULT_TARGET_LUFS,
+    LOSSLESS_CEILING_DBTP, LOSSY_CEILING_DBTP, OFFLINE_LOOKAHEAD_MS, PREVIEW_LOOKAHEAD_MS,
 };
 pub use master_macros::{
     glue_makeup_gain_db, glue_threshold_shift_db, glue_wet_mix, ToneTiltEq, WidthBassMono,
 };
 pub use pipeline::{
-    prepare_session, prepare_session_owned, process_prepared_session, process_session,
-    MasterBusProcessor, PipelineOptions, PipelineOutput, PreparedSession,
+    prepare_session, prepare_session_owned, prepare_session_with_progress,
+    process_prepared_session, process_session, process_session_with_progress, render_master_bus,
+    render_master_bus_with_progress, MasterBusProcessor, MasterBusRender, PipelineOptions,
+    PipelineOutput, PreparedSession,
 };
 pub use precondition::{
     balance_gains_stereo, pan_gains_mono, precondition_stems_in_place, precondition_stems_parallel,

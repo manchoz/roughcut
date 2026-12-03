@@ -5,7 +5,8 @@ use crate::ingest::riff::{self, RiffMetadata};
 use crate::ingest::wav;
 use crate::ingest::{
     derive_session_name, BwfMetadata, CueMarker, IngestError, IngestOptions, MultitrackSession,
-    MultitrackSource, SessionMetadata, SourceKind, StemChannels, StemTrack, MAX_ZERO_FILL_FRAMES,
+    MultitrackSource, SessionMetadata, SessionProbe, SourceKind, StemChannels, StemTrack,
+    TrackProbe, MAX_ZERO_FILL_FRAMES,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -89,6 +90,10 @@ struct Tp7StereoPair {
     #[serde(default)]
     is_digital_zero: bool,
     #[serde(default)]
+    peak_dbfs: Option<f32>,
+    #[serde(default)]
+    rms_dbfs: Option<f32>,
+    #[serde(default)]
     flac_filename: Option<String>,
 }
 
@@ -144,6 +149,50 @@ impl Tp7BundleSource {
             ));
         }
         Ok(manifest)
+    }
+
+    pub(crate) fn probe_session(
+        &self,
+        options: &IngestOptions,
+    ) -> Result<SessionProbe, IngestError> {
+        let manifest = self.load_manifest()?;
+        let metadata = build_session_metadata(&manifest)?;
+        let mut tracks: Vec<TrackProbe> = manifest
+            .stereo_pairs
+            .iter()
+            .filter(|pair| {
+                options.include_silent || (pair.has_audio && pair.flac_filename.is_some())
+            })
+            .map(|pair| {
+                let is_stereo = pair.left_channel != pair.right_channel;
+                let default_name = if !is_stereo {
+                    format!("TRK {:02} (Ch {})", pair.pair_index, pair.left_channel)
+                } else {
+                    format!(
+                        "TRK {:02} (Ch {}-{})",
+                        pair.pair_index, pair.left_channel, pair.right_channel
+                    )
+                };
+                TrackProbe {
+                    track_index: pair.pair_index,
+                    source_channels: (pair.left_channel, pair.right_channel),
+                    name: pair.name.clone().unwrap_or(default_name),
+                    is_stereo,
+                    is_silent: Some(!pair.has_audio || pair.is_digital_zero),
+                    peak_dbfs: pair.peak_dbfs,
+                    rms_dbfs: pair.rms_dbfs,
+                }
+            })
+            .collect();
+        tracks.sort_by_key(|t| t.track_index);
+
+        Ok(SessionProbe {
+            source_path: self.bundle_dir.clone(),
+            source_kind: SourceKind::Tp7Bundle,
+            name: derive_session_name(&self.bundle_dir),
+            metadata,
+            tracks,
+        })
     }
 }
 

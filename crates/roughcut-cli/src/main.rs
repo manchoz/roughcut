@@ -1,13 +1,44 @@
-use clap::Parser;
-use roughcut_core::config::{ConfigStore, MacroOverrides, RuntimeOverrides};
-use roughcut_core::dsp::{process_session, PipelineOptions, PipelineOutput};
-use roughcut_core::flavors::create_flavor;
-use roughcut_core::export::write_preview_wav_24bit;
-use roughcut_core::ingest::{
-    load_session, ChannelGrouping, IngestOptions, MultitrackSession, StemChannels,
+mod progress;
+
+use clap::{Parser, ValueEnum};
+use progress::CliProgress;
+use roughcut_core::config::{
+    ConfigStore, ExportFormat, ExportOverrides, MacroOverrides, OutputDirectoryMode,
+    ResolvedTrackConfig, RuntimeOverrides, TrackOverride, WavBitDepth,
 };
+use roughcut_core::dsp::{
+    analyze_session, process_session_with_progress, PipelineOptions, PipelineOutput,
+    SessionAnalysis,
+};
+use roughcut_core::export::{
+    export_session, write_preview_wav_24bit, ExportOptions, ExportReport,
+};
+use roughcut_core::flavors::create_flavor;
+use roughcut_core::ingest::{
+    load_session, probe_session, ChannelGrouping, IngestOptions, MultitrackSession,
+    SessionMetadata, SessionProbe, SourceKind, StemChannels,
+};
+use roughcut_core::progress::{ProgressEvent, ProgressStage};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliWavBitDepth {
+    #[value(name = "24-bit")]
+    Pcm24,
+    #[value(name = "32-bit-float")]
+    Float32,
+}
+
+impl From<CliWavBitDepth> for WavBitDepth {
+    fn from(val: CliWavBitDepth) -> Self {
+        match val {
+            CliWavBitDepth::Pcm24 => Self::Pcm24,
+            CliWavBitDepth::Float32 => Self::Float32,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -27,6 +58,10 @@ struct Cli {
     /// Initialize default config.toml, setups/, and flavors/ directories
     #[arg(long)]
     init_config: bool,
+
+    /// Instant header-only metadata and track layout probe without decoding audio
+    #[arg(long)]
+    probe: bool,
 
     /// Inspect session metadata, active tracks, Pass 1 levels, and Pass 2 calibration
     #[arg(long)]
@@ -71,6 +106,50 @@ struct Cli {
     /// Write a calibrated 24-bit WAV preview (-14.0 LUFS / -1.0 dBTP) for auditioning
     #[arg(long, value_name = "OUT_WAV")]
     preview_wav: Option<PathBuf>,
+
+    /// Comma-separated export targets (wav,flac,mp3-hq,mp3-chat,mp3-light,aac)
+    #[arg(long, value_delimiter = ',', value_name = "FORMATS")]
+    out: Option<Vec<ExportFormat>>,
+
+    /// Override output directory (defaults to ./RoughCut/ subfolder next to source)
+    #[arg(long, value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+
+    /// Force leading/trailing silence trimming (-55 dBFS, 1.0 s pre-roll, 100 ms fades)
+    #[arg(long, conflicts_with = "no_trim_silence")]
+    trim_silence: bool,
+
+    /// Disable silence trimming across all export targets
+    #[arg(long, conflicts_with = "trim_silence")]
+    no_trim_silence: bool,
+
+    /// Maximum file size in decimal MB for lossy exports (e.g. 95)
+    #[arg(long, value_name = "MB")]
+    max_size: Option<f32>,
+
+    /// Bit depth for exported WAV files
+    #[arg(long, value_enum, value_name = "DEPTH")]
+    wav_bit_depth: Option<CliWavBitDepth>,
+
+    /// Disable procedural 500x500 PNG cover art embedding
+    #[arg(long)]
+    no_cover: bool,
+
+    /// Save CLI overrides into <session>.roughcut.toml next to the input source
+    #[arg(long)]
+    save_session: bool,
+
+    /// Exclude (mute) 1-based track indices (stereo pairs or mono tracks), e.g. --exclude 2,4
+    #[arg(long, visible_alias = "mute", value_delimiter = ',', value_name = "TRACKS")]
+    exclude: Option<Vec<usize>>,
+
+    /// Include only (solo) 1-based track indices (stereo pairs or mono tracks), e.g. --only 1,3
+    #[arg(long, visible_alias = "solo", value_delimiter = ',', value_name = "TRACKS")]
+    only: Option<Vec<usize>>,
+
+    /// Disable the interactive terminal throbber / progress bar on stderr
+    #[arg(long)]
+    no_progress: bool,
 }
 
 fn main() -> ExitCode {
@@ -127,7 +206,57 @@ fn main() -> ExitCode {
 
 fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), String> {
     let sidecar_path = ConfigStore::sidecar_path_for_source(input_path);
-    let sidecar = ConfigStore::load_sidecar(&sidecar_path).map_err(|e| e.to_string())?;
+    let existing_sidecar = ConfigStore::load_sidecar(&sidecar_path).map_err(|e| e.to_string())?;
+
+    let trim_override = if cli.trim_silence {
+        Some(true)
+    } else if cli.no_trim_silence {
+        Some(false)
+    } else {
+        None
+    };
+
+    let export_overrides = ExportOverrides {
+        formats: cli.out.clone(),
+        output_mode: cli.out_dir.as_ref().map(|_| OutputDirectoryMode::Custom),
+        output_dir: cli.out_dir.clone(),
+        trim_silence: trim_override,
+        max_size_mb: cli.max_size,
+        wav_bit_depth: cli.wav_bit_depth.map(Into::into),
+        embed_cover_art: cli.no_cover.then_some(false),
+        ..Default::default()
+    };
+
+    let track_overrides = build_cli_track_overrides(cli.exclude.as_deref(), cli.only.as_deref());
+
+    if cli.save_session {
+        let mut sidecar = existing_sidecar.clone().unwrap_or_default();
+        if let Some(setup) = &cli.setup {
+            sidecar.setup = Some(setup.clone());
+        }
+        if let Some(flavor) = &cli.flavor {
+            sidecar.flavor = Some(flavor.clone());
+        }
+        if cli.drive.is_some() {
+            sidecar.macros.drive = cli.drive;
+        }
+        if cli.glue.is_some() {
+            sidecar.macros.glue = cli.glue;
+        }
+        if cli.tone.is_some() {
+            sidecar.macros.tone = cli.tone;
+        }
+        if cli.width.is_some() {
+            sidecar.macros.width = cli.width;
+        }
+        if cli.include_silent {
+            sidecar.include_silent_tracks = Some(true);
+        }
+        apply_export_overrides_to_sidecar(&mut sidecar.export, &export_overrides);
+        merge_track_overrides_into_sidecar(&mut sidecar.tracks, &track_overrides);
+        ConfigStore::save_sidecar(&sidecar_path, &sidecar).map_err(|e| e.to_string())?;
+        println!("Saved session sidecar: {}", sidecar_path.display());
+    }
 
     let runtime = RuntimeOverrides {
         setup: cli.setup.clone(),
@@ -139,11 +268,13 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
             width: cli.width,
         },
         include_silent_tracks: cli.include_silent.then_some(true),
+        export: export_overrides,
+        tracks: track_overrides,
         ..Default::default()
     };
 
     let resolved = store
-        .resolve_effective(sidecar.as_ref(), &runtime)
+        .resolve_effective(existing_sidecar.as_ref(), &runtime)
         .map_err(|e| e.to_string())?;
 
     let ingest_opts = IngestOptions {
@@ -156,22 +287,124 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         ..Default::default()
     };
 
+    if cli.probe && cli.out.is_none() && cli.preview_wav.is_none() {
+        let probed = probe_session(input_path, &ingest_opts).map_err(|e| e.to_string())?;
+        let available: Vec<usize> = probed.tracks.iter().map(|t| t.track_index).collect();
+        warn_missing_track_overrides(&resolved.tracks, &available);
+        print_probe(&probed, &resolved.tracks);
+        return Ok(());
+    }
+
+    let mut progress = CliProgress::start(
+        !cli.no_progress,
+        ProgressStage::Ingest,
+        input_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session"),
+    );
+
     let session = load_session(input_path, &ingest_opts).map_err(|e| e.to_string())?;
 
+    let available: Vec<usize> = session.tracks.iter().map(|t| t.track_index).collect();
+    if resolved
+        .tracks
+        .keys()
+        .any(|idx| !available.contains(idx))
+    {
+        progress.finish();
+        warn_missing_track_overrides(&resolved.tracks, &available);
+    }
+
     let mut flavor = create_flavor(resolved.flavor_engine);
+    let progress_cb = progress.callback();
+
+    if cli.out.is_some() {
+        let report = export_session(
+            &session,
+            flavor.as_mut(),
+            &resolved,
+            &ExportOptions {
+                bypass: cli.bypass,
+                date_override: None,
+                progress: progress_cb.clone(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+        progress.finish();
+
+        if cli.inspect {
+            print_export_session_header(
+                &session,
+                flavor.id(),
+                &resolved.flavor_name,
+                &report,
+                &resolved.tracks,
+                cli.bypass,
+            );
+        }
+        print_export_report(&report, session.metadata.sample_rate);
+
+        if let Some(out_wav) = cli.preview_wav.as_deref() {
+            let mut pipeline_opts = PipelineOptions::from_resolved_config(
+                &resolved,
+                resolved.export.lossless_true_peak_dbtp,
+            );
+            pipeline_opts.bypass = cli.bypass;
+            let output =
+                process_session_with_progress(&session, flavor.as_mut(), &pipeline_opts, None)
+                    .map_err(|e| e.to_string())?;
+            write_preview_wav_24bit(
+                out_wav,
+                &output.left,
+                &output.right,
+                session.metadata.sample_rate,
+            )
+            .map_err(|e| format!("failed to write preview WAV '{}': {e}", out_wav.display()))?;
+            println!(
+                "Wrote 24-bit calibrated preview WAV: {} ({:.2} LUFS, {:.2} dBTP)",
+                out_wav.display(),
+                output.finalizer.final_lufs,
+                output.finalizer.final_true_peak_dbtp
+            );
+        }
+
+        return Ok(());
+    }
+
+    if cli.preview_wav.is_none() {
+        progress.update(ProgressEvent::indeterminate(
+            ProgressStage::Analysis,
+            format!("{} tracks", session.tracks.len()),
+        ));
+        let analysis = analyze_session(
+            &session,
+            resolved.auto_gain_target_dbfs,
+            resolved.tame_crest_threshold_db,
+        );
+        progress.finish();
+        print_pass1_inspection(&session, &analysis, &resolved.tracks);
+        return Ok(());
+    }
+
     let mut pipeline_opts =
         PipelineOptions::from_resolved_config(&resolved, resolved.export.lossless_true_peak_dbtp);
     pipeline_opts.bypass = cli.bypass;
 
-    let output =
-        process_session(&session, flavor.as_mut(), &pipeline_opts).map_err(|e| e.to_string())?;
-
-    let should_print_inspect = cli.inspect || cli.preview_wav.is_none();
-    if should_print_inspect {
-        print_inspection(&session, flavor.id(), &resolved.flavor_name, &output, cli.bypass);
-    }
+    let output = process_session_with_progress(
+        &session,
+        flavor.as_mut(),
+        &pipeline_opts,
+        progress_cb.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
 
     if let Some(out_wav) = cli.preview_wav.as_deref() {
+        progress.update(ProgressEvent::indeterminate(
+            ProgressStage::Encode,
+            "preview WAV",
+        ));
         write_preview_wav_24bit(
             out_wav,
             &output.left,
@@ -179,6 +412,22 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
             session.metadata.sample_rate,
         )
         .map_err(|e| format!("failed to write preview WAV '{}': {e}", out_wav.display()))?;
+    }
+
+    progress.finish();
+
+    if cli.inspect {
+        print_inspection(
+            &session,
+            flavor.id(),
+            &resolved.flavor_name,
+            &output,
+            &resolved.tracks,
+            cli.bypass,
+        );
+    }
+
+    if let Some(out_wav) = cli.preview_wav.as_deref() {
         println!(
             "Wrote 24-bit calibrated preview WAV: {} ({:.2} LUFS, {:.2} dBTP)",
             out_wav.display(),
@@ -190,20 +439,175 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
     Ok(())
 }
 
-fn print_inspection(
+fn warn_missing_track_overrides(
+    track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+    available: &[usize],
+) {
+    let missing_tracks: Vec<usize> = track_configs
+        .keys()
+        .copied()
+        .filter(|idx| !available.contains(idx))
+        .collect();
+    if !missing_tracks.is_empty() {
+        eprintln!(
+            "warning: track override index {:?} not present in session (available: {:?})",
+            missing_tracks, available
+        );
+    }
+}
+
+fn build_cli_track_overrides(
+    exclude: Option<&[usize]>,
+    only: Option<&[usize]>,
+) -> Vec<TrackOverride> {
+    let mut by_idx: BTreeMap<usize, TrackOverride> = BTreeMap::new();
+    if let Some(indices) = exclude {
+        for &idx in indices {
+            let entry = by_idx.entry(idx).or_insert_with(|| TrackOverride::new(idx));
+            entry.mute = Some(true);
+        }
+    }
+    if let Some(indices) = only {
+        for &idx in indices {
+            let entry = by_idx.entry(idx).or_insert_with(|| TrackOverride::new(idx));
+            entry.solo = Some(true);
+        }
+    }
+    by_idx.into_values().collect()
+}
+
+fn merge_track_overrides_into_sidecar(
+    dst: &mut Vec<TrackOverride>,
+    incoming: &[TrackOverride],
+) {
+    for ov in incoming {
+        if let Some(existing) = dst.iter_mut().find(|t| t.track_index == ov.track_index) {
+            if ov.mute.is_some() {
+                existing.mute = ov.mute;
+            }
+            if ov.solo.is_some() {
+                existing.solo = ov.solo;
+            }
+        } else {
+            dst.push(ov.clone());
+        }
+    }
+    dst.sort_by_key(|t| t.track_index);
+}
+
+fn apply_export_overrides_to_sidecar(dst: &mut ExportOverrides, src: &ExportOverrides) {
+    if src.formats.is_some() {
+        dst.formats = src.formats.clone();
+    }
+    if src.output_mode.is_some() {
+        dst.output_mode = src.output_mode;
+    }
+    if src.output_dir.is_some() {
+        dst.output_dir = src.output_dir.clone();
+    }
+    if src.trim_silence.is_some() {
+        dst.trim_silence = src.trim_silence;
+    }
+    if src.max_size_mb.is_some() {
+        dst.max_size_mb = src.max_size_mb;
+    }
+    if src.wav_bit_depth.is_some() {
+        dst.wav_bit_depth = src.wav_bit_depth;
+    }
+    if src.embed_cover_art.is_some() {
+        dst.embed_cover_art = src.embed_cover_art;
+    }
+}
+
+fn print_export_session_header(
     session: &MultitrackSession,
     flavor_id: &str,
     flavor_name: &str,
-    out: &PipelineOutput,
+    report: &ExportReport,
+    track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
     bypass: bool,
 ) {
-    let meta = &session.metadata;
-    let duration_sec = meta.num_frames as f64 / f64::from(meta.sample_rate.max(1));
+    let flavor_label = if flavor_name == flavor_id {
+        flavor_id.to_owned()
+    } else {
+        format!("{flavor_name} [{flavor_id}]")
+    };
+    let any_solo = session
+        .tracks
+        .iter()
+        .any(|t| track_configs.get(&t.track_index).is_some_and(|c| c.solo));
+    let excluded: Vec<String> = session
+        .tracks
+        .iter()
+        .filter(|t| {
+            let cfg = track_configs.get(&t.track_index);
+            let muted = cfg.is_some_and(|c| c.mute);
+            let soloed = cfg.is_some_and(|c| c.solo);
+            muted || (any_solo && !soloed)
+        })
+        .map(|t| format!("{:02}", t.track_index))
+        .collect();
 
     println!("Session : {} ({})", session.name, session.source_path.display());
+    if !excluded.is_empty() {
+        println!("Tracks  : excluded [{}]", excluded.join(", "));
+    }
+    println!(
+        "Pass 2  : Flavor={} | GR max={:.2} dB, avg={:.2} dB | Pre-Cal Sum={} (Crest {:.1} dB) | Auto-Cal={:+.2} dB{}",
+        flavor_label,
+        report.max_flavor_gr_db,
+        report.avg_flavor_gr_db,
+        format_db(report.sum_metrics.integrated_lufs),
+        report.sum_metrics.crest_factor_db,
+        report.auto_calibrate_gain_db,
+        if bypass { " | A/B BYPASS=ON" } else { "" }
+    );
+}
+
+fn print_export_report(report: &ExportReport, sample_rate: u32) {
+    println!("Export  : {}", report.output_dir.display());
+    for art in &report.artifacts {
+        let dur_sec = art.final_frames as f64 / f64::from(sample_rate.max(1));
+        let size_str = format_byte_size(art.bytes_written);
+        let rate_str = art
+            .bitrate_kbps
+            .map_or_else(String::new, |k| format!(" | {k} kbps"));
+        println!(
+            "  [{:<9}] {:<48} {:>8} | {} LUFS | {} dBTP | {}{}",
+            art.format.id(),
+            art.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("output"),
+            size_str,
+            format_db(art.finalizer.final_lufs),
+            format_db(art.finalizer.final_true_peak_dbtp),
+            format_timestamp(dur_sec),
+            rate_str
+        );
+    }
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.2} MB", bytes as f64 / 1_000_000.0)
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1_000.0)
+    }
+}
+
+fn print_session_header(
+    name: &str,
+    source_path: &Path,
+    source_kind: SourceKind,
+    meta: &SessionMetadata,
+) {
+    let duration_sec = meta.num_frames as f64 / f64::from(meta.sample_rate.max(1));
+
+    println!("Session : {} ({})", name, source_path.display());
     println!(
         "Format  : {} | {} Hz | {}-bit | {} frames ({})",
-        session.source_kind,
+        source_kind,
         meta.sample_rate,
         meta.bit_depth,
         meta.num_frames,
@@ -257,13 +661,94 @@ fn print_inspection(
             .collect();
         println!("RIFF    : preserved chunks [{}]", ids.join(", "));
     }
+}
+
+fn track_state_label(
+    track_index: usize,
+    track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+    any_solo: bool,
+) -> &'static str {
+    let cfg = track_configs.get(&track_index);
+    let muted = cfg.is_some_and(|c| c.mute);
+    let soloed = cfg.is_some_and(|c| c.solo);
+    if muted || (any_solo && !soloed) {
+        "EXCL"
+    } else if soloed {
+        "SOLO"
+    } else {
+        "ON"
+    }
+}
+
+fn print_probe(probed: &SessionProbe, track_configs: &BTreeMap<usize, ResolvedTrackConfig>) {
+    print_session_header(
+        &probed.name,
+        &probed.source_path,
+        probed.source_kind,
+        &probed.metadata,
+    );
 
     println!();
     println!(
-        "{:<6} {:<8} {:<16} {:>9} {:>9} {:>9} {:>8} {:>8} {:<5}",
-        "TRK", "CH", "NAME", "PEAK", "RMS", "LUFS", "CREST", "TRIM", "TAME"
+        "{:<6} {:<8} {:<16} {:>9} {:>9} {:<5}",
+        "TRK", "CH", "NAME", "PEAK", "RMS", "STATE"
     );
-    for (track, stem) in session.tracks.iter().zip(out.analysis.stems.iter()) {
+    let any_solo = probed
+        .tracks
+        .iter()
+        .any(|t| track_configs.get(&t.track_index).is_some_and(|c| c.solo));
+    for trk in &probed.tracks {
+        let ch_desc = if trk.is_stereo {
+            format!("S({}-{})", trk.source_channels.0, trk.source_channels.1)
+        } else {
+            format!("M({})", trk.source_channels.0)
+        };
+        let state_str = if trk.is_silent == Some(true) {
+            "SIL"
+        } else {
+            track_state_label(trk.track_index, track_configs, any_solo)
+        };
+        println!(
+            "{:<6} {:<8} {:<16} {:>9} {:>9} {:<5}",
+            format!("{:02}", trk.track_index),
+            ch_desc,
+            truncate_label(&trk.name, 16),
+            trk.peak_dbfs.map_or_else(|| "-".to_owned(), format_db),
+            trk.rms_dbfs.map_or_else(|| "-".to_owned(), format_db),
+            state_str
+        );
+    }
+}
+
+fn print_pass1_inspection(
+    session: &MultitrackSession,
+    analysis: &SessionAnalysis,
+    track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+) {
+    print_session_header(
+        &session.name,
+        &session.source_path,
+        session.source_kind,
+        &session.metadata,
+    );
+    print_pass1_tracks_and_sum(session, analysis, track_configs);
+}
+
+fn print_pass1_tracks_and_sum(
+    session: &MultitrackSession,
+    analysis: &SessionAnalysis,
+    track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+) {
+    println!();
+    println!(
+        "{:<6} {:<8} {:<16} {:>9} {:>9} {:>9} {:>8} {:>8} {:<5} {:<5}",
+        "TRK", "CH", "NAME", "PEAK", "RMS", "LUFS", "CREST", "TRIM", "TAME", "STATE"
+    );
+    let any_solo = session
+        .tracks
+        .iter()
+        .any(|t| track_configs.get(&t.track_index).is_some_and(|c| c.solo));
+    for (track, stem) in session.tracks.iter().zip(analysis.stems.iter()) {
         let ch_desc = match &track.audio {
             StemChannels::Mono(_) => format!("M({})", track.source_channels.0),
             StemChannels::Stereo(_) => {
@@ -277,8 +762,9 @@ fn print_inspection(
         } else {
             "off"
         };
+        let state_str = track_state_label(track.track_index, track_configs, any_solo);
         println!(
-            "{:<6} {:<8} {:<16} {:>9} {:>9} {:>9} {:>8} {:>8} {:<5}",
+            "{:<6} {:<8} {:<16} {:>9} {:>9} {:>9} {:>8} {:>8} {:<5} {:<5}",
             format!("{:02}", track.track_index),
             ch_desc,
             truncate_label(&track.name, 16),
@@ -287,27 +773,44 @@ fn print_inspection(
             format_db(stem.integrated_lufs),
             format!("{:.1} dB", stem.crest_factor_db),
             format!("{:+.1} dB", stem.auto_trim_db),
-            tame_str
+            tame_str,
+            state_str
         );
     }
 
     println!();
     println!(
         "Raw Sum : LUFS={} | RMS={} | Peak={} | Crest={:.1} dB",
-        format_db(out.analysis.raw_sum_lufs),
-        format_db(out.analysis.raw_sum_rms_dbfs),
-        format_db(out.analysis.raw_sum_peak_dbfs),
-        out.analysis.raw_sum_crest_factor_db
+        format_db(analysis.raw_sum_lufs),
+        format_db(analysis.raw_sum_rms_dbfs),
+        format_db(analysis.raw_sum_peak_dbfs),
+        analysis.raw_sum_crest_factor_db
     );
-    if !out.analysis.top_energy_timestamps_sec.is_empty() {
-        let markers: Vec<String> = out
-            .analysis
+    if !analysis.top_energy_timestamps_sec.is_empty() {
+        let markers: Vec<String> = analysis
             .top_energy_timestamps_sec
             .iter()
             .map(|&t| format_timestamp(t))
             .collect();
         println!("Markers : Top energy peaks at {}", markers.join(", "));
     }
+}
+
+fn print_inspection(
+    session: &MultitrackSession,
+    flavor_id: &str,
+    flavor_name: &str,
+    out: &PipelineOutput,
+    track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+    bypass: bool,
+) {
+    print_session_header(
+        &session.name,
+        &session.source_path,
+        session.source_kind,
+        &session.metadata,
+    );
+    print_pass1_tracks_and_sum(session, &out.analysis, track_configs);
     let flavor_label = if flavor_name == flavor_id {
         flavor_id.to_owned()
     } else {
@@ -557,5 +1060,158 @@ mod tests {
             err.contains("macros.glue"),
             "expected glue range validation error, got: {err}"
         );
+    }
+
+    #[test]
+    fn cli_out_multi_format_export_and_save_session_roundtrip() {
+        let dir = TempDirGuard::new("cli_export");
+        let cfg_dir = dir.path().join("cfg");
+        let out_dir = dir.path().join("rendered");
+        let in_wav = dir.path().join("jam_test.wav");
+        let sr = 48_000u32;
+        let frames = sr as usize * 3;
+
+        write_test_stereo_wav(&in_wav, sr, frames);
+
+        let cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--flavor",
+            "brit-70",
+            "--drive",
+            "0.7",
+            "--out",
+            "wav,flac,mp3-chat",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--trim-silence",
+            "--max-size",
+            "2.0",
+            "--save-session",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse multi-format export cli args");
+
+        let store = ConfigStore::resolve(cli.config_dir.as_deref()).expect("resolve config store");
+        run_session(&store, &in_wav, &cli).expect("run_session multi-format export");
+
+        let sidecar_path = ConfigStore::sidecar_path_for_source(&in_wav);
+        assert!(sidecar_path.is_file(), "expected saved session sidecar");
+        let loaded_sidecar = ConfigStore::load_sidecar(&sidecar_path)
+            .expect("load saved sidecar")
+            .expect("sidecar present");
+        assert_eq!(loaded_sidecar.flavor.as_deref(), Some("brit-70"));
+        assert_eq!(loaded_sidecar.macros.drive, Some(0.7));
+        assert_eq!(loaded_sidecar.export.trim_silence, Some(true));
+        assert_eq!(loaded_sidecar.export.max_size_mb, Some(2.0));
+
+        let entries: Vec<String> = fs::read_dir(&out_dir)
+            .expect("read out_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 3, "expected 3 exported files: {entries:?}");
+        assert!(entries.iter().any(|n| n.ends_with(".wav")));
+        assert!(entries.iter().any(|n| n.ends_with(".flac")));
+        assert!(entries.iter().any(|n| n.ends_with(".mp3")));
+    }
+
+    #[test]
+    fn cli_exclude_and_only_tracks_mute_stems_and_persist_sidecar() {
+        let dir = TempDirGuard::new("cli_exclude");
+        let cfg_dir = dir.path().join("cfg");
+        let stems_dir = dir.path().join("stems");
+        let out_wav = dir.path().join("excluded_preview.wav");
+        fs::create_dir_all(&stems_dir).expect("create stems dir");
+
+        let sr = 48_000u32;
+        let frames = sr as usize;
+        // Track 1: silent; Track 2: loud 440 Hz tone. Excluding Track 2 must yield silence.
+        let zeros = vec![0.0_f32; frames];
+        let tone: Vec<f32> = (0..frames)
+            .map(|i| 0.4 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        write_preview_wav_24bit(&stems_dir.join("01_quiet.wav"), &zeros, &zeros, sr)
+            .expect("write stem 1");
+        write_preview_wav_24bit(&stems_dir.join("02_loud.wav"), &tone, &tone, sr)
+            .expect("write stem 2");
+
+        let cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--include-silent",
+            "--exclude",
+            "2",
+            "--no-progress",
+            "--save-session",
+            "--preview-wav",
+            out_wav.to_str().unwrap(),
+            stems_dir.to_str().unwrap(),
+        ])
+        .expect("parse --exclude cli args");
+
+        let store = ConfigStore::resolve(cli.config_dir.as_deref()).expect("resolve config store");
+        run_session(&store, &stems_dir, &cli).expect("run_session with --exclude 2");
+
+        let reloaded = load_session(
+            &out_wav,
+            &IngestOptions {
+                include_silent: true,
+                ..Default::default()
+            },
+        )
+        .expect("reload preview wav");
+        let peak = reloaded.tracks[0].audio.peak_linear();
+        assert!(
+            peak < 1e-4,
+            "excluding loud track 2 should yield silence, got peak {peak}"
+        );
+
+        let sidecar_path = ConfigStore::sidecar_path_for_source(&stems_dir);
+        let sidecar = ConfigStore::load_sidecar(&sidecar_path)
+            .expect("load sidecar")
+            .expect("sidecar saved");
+        assert!(sidecar
+            .tracks
+            .iter()
+            .any(|t| t.track_index == 2 && t.mute == Some(true)));
+    }
+
+    #[test]
+    fn cli_probe_and_pass1_only_inspect_produce_no_output_files() {
+        let dir = TempDirGuard::new("cli_probe_inspect");
+        let cfg_dir = dir.path().join("cfg");
+        let in_wav = dir.path().join("jam.wav");
+        write_test_stereo_wav(&in_wav, 48_000, 48_000);
+
+        let probe_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--probe",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --probe");
+
+        let store =
+            ConfigStore::resolve(probe_cli.config_dir.as_deref()).expect("resolve config store");
+        run_session(&store, &in_wav, &probe_cli).expect("run --probe");
+
+        let inspect_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--inspect",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --inspect");
+        run_session(&store, &in_wav, &inspect_cli).expect("run Pass-1-only --inspect");
+
+        // Neither --probe nor Pass-1-only --inspect should create ./RoughCut/ output artifacts.
+        assert!(!dir.path().join("RoughCut").exists());
     }
 }

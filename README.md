@@ -43,6 +43,7 @@ roughcut/
 ├── assets/
 │   └── icon/                   # Master 1024x1024 icon & OS bundle assets
 ├── docs/
+│   ├── USAGE.md                # CLI usage guide, recipes & flag reference
 │   ├── SPECS.md                # Frozen architectural & behavioral contract (v0.3.0)
 │   ├── FEASIBILITY.md          # Crate audit, codec pipeline & real-time CPU budget
 │   ├── DSP_MATH.md             # Closed-form DSP equations & calibration formulas
@@ -84,6 +85,8 @@ roughcut path/to/session.tp7 \
 roughcut path/to/marathon_jam.wv --flavor vca-bus --out mp3-chat --max-size 95
 ```
 
+See [`docs/USAGE.md`](docs/USAGE.md) for the complete CLI flag reference, multi-format recipes, sidecar workflow, and output naming details.
+
 ### Desktop GUI (`roughcut-ui`)
 
 Launch `roughcut-ui` (or `RoughCut.app` on macOS) and drag-and-drop any `.tp7/` bundle, `.wv` archive, multitrack `.wav`, or stem directory directly onto the window or Dock icon.
@@ -92,6 +95,7 @@ Launch `roughcut-ui` (or `RoughCut.app` on macOS) and drag-and-drop any `.tp7/` 
 
 ## Documentation
 
+* [`docs/USAGE.md`](docs/USAGE.md) — Complete CLI usage guide, export recipes, and flag reference.
 * [`docs/SPECS.md`](docs/SPECS.md) — Complete system, DSP, export, UI, and native packaging specification.
 * [`docs/DSP_MATH.md`](docs/DSP_MATH.md) — Closed-form mathematical definitions, filter coefficients, and calibration formulas.
 * [`docs/FEASIBILITY.md`](docs/FEASIBILITY.md) — Cross-platform dependency verification and real-time latency/CPU budgets.
