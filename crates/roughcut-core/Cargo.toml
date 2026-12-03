@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = ["mp3"]
-mp3 = ["dep:mp3lame-encoder"]
+mp3 = ["dep:mp3lame-encoder", "dep:id3"]
 bundled-wavpack = []
 native-lzma = ["dep:xz2"]
 
@@ -21,7 +21,7 @@ xz2 = { workspace = true, optional = true }
 ebur128.workspace = true
 flacenc.workspace = true
 mp3lame-encoder = { workspace = true, optional = true }
-id3.workspace = true
+id3 = { workspace = true, optional = true }
 mp4ameta.workspace = true
 tiny-skia.workspace = true
 png.workspace = true

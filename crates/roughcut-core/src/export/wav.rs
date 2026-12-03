@@ -1,7 +1,9 @@
 //! Deterministic RIFF / RF64 WAV writer with `bext`/`acid`/`cue ` preservation (`docs/FEASIBILITY.md` §3.2, §5.5).
 
 use crate::config::WavBitDepth;
-use crate::export::quantize::{quantize_stereo_24bit_tpdf, sanitize_unit_sample};
+use crate::export::quantize::{
+    quantize_stereo_24bit_tpdf_bytes, sanitize_unit_sample, SplitMix64,
+};
 use crate::export::ExportError;
 use crate::ingest::riff::{WAVE_FORMAT_IEEE_FLOAT, WAVE_FORMAT_PCM};
 use crate::ingest::PreservedRiffChunk;
@@ -120,14 +122,12 @@ pub fn write_wav(
 
     match bit_depth {
         WavBitDepth::Pcm24 => {
-            let samples = quantize_stereo_24bit_tpdf(left, right);
-            let mut buf = Vec::with_capacity(samples.len().min(32_768) * 3);
-            for chunk in samples.chunks(32_768) {
+            const CHUNK_FRAMES: usize = 16_384;
+            let mut rng = SplitMix64::default();
+            let mut buf = Vec::with_capacity(CHUNK_FRAMES * 6);
+            for (l_chunk, r_chunk) in left.chunks(CHUNK_FRAMES).zip(right.chunks(CHUNK_FRAMES)) {
                 buf.clear();
-                for &s in chunk {
-                    let le = s.to_le_bytes();
-                    buf.extend_from_slice(&le[..3]);
-                }
+                quantize_stereo_24bit_tpdf_bytes(l_chunk, r_chunk, &mut rng, &mut buf);
                 writer.write_all(&buf)?;
             }
         }
