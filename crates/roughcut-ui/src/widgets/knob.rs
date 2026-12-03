@@ -43,7 +43,6 @@ pub struct RotaryKnob<'a> {
     bipolar: bool,
     accent: egui::Color32,
     default_value: f32,
-    suffix: &'a str,
     formatter: Option<FormatterFn<'a>>,
     style: KnobStyle,
 }
@@ -63,7 +62,6 @@ impl<'a> RotaryKnob<'a> {
             bipolar: false,
             accent: AMBER_LED,
             default_value,
-            suffix: "",
             formatter: None,
             style: KnobStyle::CompactArc,
         }
@@ -94,13 +92,6 @@ impl<'a> RotaryKnob<'a> {
     #[must_use]
     pub fn default_value(mut self, default_value: f32) -> Self {
         self.default_value = default_value;
-        self
-    }
-
-    /// Appends a unit suffix to the default numeric readout (ignored when a custom formatter is set).
-    #[must_use]
-    pub fn suffix(mut self, suffix: &'a str) -> Self {
-        self.suffix = suffix;
         self
     }
 
@@ -233,7 +224,6 @@ impl<'a> RotaryKnob<'a> {
             bipolar,
             accent,
             default_value,
-            suffix,
             formatter,
             style,
         } = self;
@@ -324,11 +314,7 @@ impl<'a> RotaryKnob<'a> {
             let angle = START_ANGLE + norm * SWEEP_ANGLE;
             let active_interaction = response.hovered() || response.dragged();
 
-            let formatted_text = match formatter {
-                Some(fmt) => fmt(*value),
-                None if suffix.is_empty() => format!("{:.2}", *value),
-                None => format!("{:.1}{suffix}", *value),
-            };
+            let formatted_text = formatter.map_or_else(|| format!("{:.2}", *value), |fmt| fmt(*value));
 
             match style {
                 KnobStyle::MasterColored {

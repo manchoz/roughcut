@@ -2,17 +2,18 @@
 
 use crate::state::RecentSessionMeta;
 use roughcut_core::config::{
-    ConfigStore, ResolvedConfig, ResolvedTrackConfig, RuntimeOverrides,
+    ConfigStore, MetadataOverrides, ResolvedConfig, ResolvedTrackConfig, RuntimeOverrides,
 };
 use roughcut_core::dsp::{
     analyze_session, compute_live_calibration, compute_processed_waveform_overview_streaming,
     compute_raw_waveform_overview, LiveCalibrationTable, SessionAnalysis, WaveformBin,
     WaveformOverview,
 };
-use roughcut_core::export::{export_session, ExportOptions, ExportReport};
+use roughcut_core::export::{export_session_with_analysis, ExportOptions, ExportReport};
 use roughcut_core::flavors::create_flavor;
 use roughcut_core::ingest::{
-    load_session, probe_session, IngestOptions, MultitrackSession, SessionProbe,
+    load_session, probe_session, IngestOptions, MultitrackSession, SessionProbe, StemChannels,
+    TrackProbe,
 };
 use roughcut_core::progress::{ProgressCallback, ProgressEvent, ProgressStage};
 use std::collections::BTreeMap;
@@ -34,12 +35,13 @@ pub const WAVEFORM_DEBOUNCE_MS: u64 = 300;
 #[derive(Debug, Clone)]
 pub struct LoadedSessionBundle {
     pub session: Arc<MultitrackSession>,
-    pub probe: Option<SessionProbe>,
+    pub probe: SessionProbe,
     pub size_bytes: u64,
     pub analysis: SessionAnalysis,
     pub resolved_config: ResolvedConfig,
     pub sidecar_path: PathBuf,
     pub has_sidecar: bool,
+    pub sidecar_metadata: MetadataOverrides,
     pub raw_waveform: WaveformOverview,
     pub calibration: LiveCalibrationTable,
 }
@@ -83,8 +85,14 @@ pub enum WorkerEvent {
         generation: u64,
         overview: WaveformOverview,
     },
-    ExportProgress(ProgressEvent),
-    ExportFinished(Result<ExportReport, String>),
+    ExportProgress {
+        generation: u64,
+        event: ProgressEvent,
+    },
+    ExportFinished {
+        generation: u64,
+        result: Result<ExportReport, String>,
+    },
 }
 
 /// Debounced background calibration scheduler that freezes recalculation while `Solo` is active.
@@ -259,6 +267,7 @@ pub struct WorkerManager {
     tx: mpsc::Sender<WorkerEvent>,
     rx: mpsc::Receiver<WorkerEvent>,
     load_generation: u64,
+    export_generation: u64,
     calibration: CalibrationScheduler,
     waveform: ProcessedWaveformScheduler,
 }
@@ -278,6 +287,7 @@ impl WorkerManager {
             tx,
             rx,
             load_generation: 0,
+            export_generation: 0,
             calibration: CalibrationScheduler::new(),
             waveform: ProcessedWaveformScheduler::new(),
         }
@@ -313,9 +323,13 @@ impl WorkerManager {
                     }
                     self.waveform.mark_finished(*generation);
                 }
-                WorkerEvent::RecentMetaReady { .. }
-                | WorkerEvent::ExportProgress(_)
-                | WorkerEvent::ExportFinished(_) => {}
+                WorkerEvent::ExportProgress { generation, .. }
+                | WorkerEvent::ExportFinished { generation, .. } => {
+                    if *generation != self.export_generation {
+                        continue;
+                    }
+                }
+                WorkerEvent::RecentMetaReady { .. } => {}
             }
             events.push(ev);
         }
@@ -327,6 +341,7 @@ impl WorkerManager {
         &mut self,
         path: PathBuf,
         store: ConfigStore,
+        setup_override: Option<String>,
         ctx: egui::Context,
     ) -> u64 {
         self.cancel_background_jobs();
@@ -335,7 +350,8 @@ impl WorkerManager {
         let tx = self.tx.clone();
 
         std::thread::spawn(move || {
-            let result = load_session_bundle(path, &store, generation, &tx, &ctx);
+            let result =
+                load_session_bundle(path, &store, setup_override, generation, &tx, &ctx);
             let _ = tx.send(WorkerEvent::SessionLoaded { generation, result });
             ctx.request_repaint();
         });
@@ -474,27 +490,34 @@ impl WorkerManager {
         self.calibration.is_pending()
     }
 
-    /// Cancels pending and active background calibration and processed-waveform jobs.
+    /// Cancels pending and active background calibration, processed-waveform, and export jobs.
     pub fn cancel_background_jobs(&mut self) {
         self.calibration.cancel();
         self.waveform.cancel();
+        self.export_generation = self.export_generation.wrapping_add(1);
     }
 
     /// Spawns a multi-format export pass on a background thread with progress reporting.
     pub fn spawn_export(
         &mut self,
         session: Arc<MultitrackSession>,
+        analysis: Option<SessionAnalysis>,
         config: ResolvedConfig,
         bypass: bool,
         ctx: egui::Context,
-    ) {
+    ) -> u64 {
+        self.export_generation = self.export_generation.wrapping_add(1);
+        let generation = self.export_generation;
         let tx = self.tx.clone();
         let progress_tx = self.tx.clone();
         let progress_ctx = ctx.clone();
 
         std::thread::spawn(move || {
             let progress_cb: ProgressCallback = Arc::new(move |ev| {
-                let _ = progress_tx.send(WorkerEvent::ExportProgress(ev));
+                let _ = progress_tx.send(WorkerEvent::ExportProgress {
+                    generation,
+                    event: ev,
+                });
                 progress_ctx.request_repaint();
             });
             let export_opts = ExportOptions {
@@ -503,17 +526,49 @@ impl WorkerManager {
                 progress: Some(progress_cb),
             };
             let mut flavor = create_flavor(config.flavor_engine);
-            let result = export_session(&session, flavor.as_mut(), &config, &export_opts)
-                .map_err(|err| err.to_string());
-            let _ = tx.send(WorkerEvent::ExportFinished(result));
+            let result = export_session_with_analysis(
+                &session,
+                analysis.as_ref(),
+                flavor.as_mut(),
+                &config,
+                &export_opts,
+            )
+            .map_err(|err| err.to_string());
+            let _ = tx.send(WorkerEvent::ExportFinished { generation, result });
             ctx.request_repaint();
         });
+
+        generation
+    }
+}
+
+fn synthesize_probe_from_session(session: &MultitrackSession) -> SessionProbe {
+    let tracks = session
+        .tracks
+        .iter()
+        .map(|track| TrackProbe {
+            track_index: track.track_index,
+            source_channels: track.source_channels,
+            name: track.name.clone(),
+            is_stereo: matches!(track.audio, StemChannels::Stereo(_)),
+            is_silent: Some(track.is_silent),
+            peak_dbfs: None,
+            rms_dbfs: None,
+        })
+        .collect();
+    SessionProbe {
+        source_path: session.source_path.clone(),
+        source_kind: session.source_kind,
+        name: session.name.clone(),
+        metadata: session.metadata.clone(),
+        tracks,
     }
 }
 
 fn load_session_bundle(
     path: PathBuf,
     store: &ConfigStore,
+    setup_override: Option<String>,
     generation: u64,
     tx: &mpsc::Sender<WorkerEvent>,
     ctx: &egui::Context,
@@ -535,8 +590,16 @@ fn load_session_bundle(
     let sidecar_path = ConfigStore::sidecar_path_for_source(&path);
     let sidecar_opt = ConfigStore::load_sidecar(&sidecar_path).map_err(|err| err.to_string())?;
     let has_sidecar = sidecar_opt.is_some();
+    let sidecar_metadata = sidecar_opt
+        .as_ref()
+        .map(|s| s.metadata.clone())
+        .unwrap_or_default();
+    let runtime = RuntimeOverrides {
+        setup: setup_override,
+        ..RuntimeOverrides::default()
+    };
     let resolved_config = store
-        .resolve_effective(sidecar_opt.as_ref(), &RuntimeOverrides::default())
+        .resolve_effective(sidecar_opt.as_ref(), &runtime)
         .map_err(|err| err.to_string())?;
 
     let ingest_opts = IngestOptions {
@@ -545,8 +608,8 @@ fn load_session_bundle(
     };
 
     let size_bytes = compute_path_size_bytes(&path);
-    let probe = probe_session(&path, &ingest_opts).ok();
-    if let Some(ref probe_ref) = probe {
+    let probe_opt = probe_session(&path, &ingest_opts).ok();
+    if let Some(ref probe_ref) = probe_opt {
         let _ = tx.send(WorkerEvent::LoadProbe {
             generation,
             probe: Box::new(probe_ref.clone()),
@@ -556,6 +619,7 @@ fn load_session_bundle(
     }
 
     let session = Arc::new(load_session(&path, &ingest_opts).map_err(|err| err.to_string())?);
+    let probe = probe_opt.unwrap_or_else(|| synthesize_probe_from_session(&session));
 
     emit_load(ProgressEvent::determinate(
         ProgressStage::Analysis,
@@ -602,6 +666,7 @@ fn load_session_bundle(
         resolved_config,
         sidecar_path,
         has_sidecar,
+        sidecar_metadata,
         raw_waveform,
         calibration,
     }))
@@ -1000,5 +1065,78 @@ mod tests {
             }
         ));
         assert!(mgr.is_waveform_updating());
+    }
+
+    #[test]
+    fn worker_manager_drops_stale_export_events_after_cancel_or_load() {
+        let mut mgr = WorkerManager::new();
+        mgr.export_generation = 1;
+
+        mgr.tx
+            .send(WorkerEvent::ExportProgress {
+                generation: 1,
+                event: ProgressEvent::determinate(ProgressStage::Encode, 0.25, "Stale export"),
+            })
+            .expect("send stale export progress");
+        mgr.tx
+            .send(WorkerEvent::ExportFinished {
+                generation: 1,
+                result: Err("stale error".to_owned()),
+            })
+            .expect("send stale export finished");
+
+        // Cancelling background jobs bumps export_generation, dropping in-flight gen-1 events.
+        mgr.cancel_background_jobs();
+        let gen_after_cancel = mgr.export_generation;
+        assert_eq!(gen_after_cancel, 2);
+        assert!(mgr.poll_events().is_empty());
+
+        // Emitting events at the current generation delivers them; spawn_load_session bumps it again.
+        let ctx = egui::Context::default();
+        let root = std::env::temp_dir().join("rc_test_export_gen");
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ConfigStore::from_dir(&root);
+
+        mgr.tx
+            .send(WorkerEvent::ExportProgress {
+                generation: gen_after_cancel,
+                event: ProgressEvent::determinate(ProgressStage::Encode, 0.50, "Pre-load"),
+            })
+            .expect("send gen-2 progress");
+        mgr.tx
+            .send(WorkerEvent::ExportFinished {
+                generation: gen_after_cancel,
+                result: Err("pre-load finished".to_owned()),
+            })
+            .expect("send gen-2 finished");
+
+        let _ = mgr.spawn_load_session(root.join("missing.wav"), store, None, ctx);
+        assert_eq!(mgr.export_generation, 3);
+
+        mgr.tx
+            .send(WorkerEvent::ExportProgress {
+                generation: mgr.export_generation,
+                event: ProgressEvent::determinate(ProgressStage::Encode, 0.90, "Current"),
+            })
+            .expect("send gen-3 progress");
+
+        let events = mgr.poll_events();
+        let export_events: Vec<_> = events
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    WorkerEvent::ExportProgress { .. } | WorkerEvent::ExportFinished { .. }
+                )
+            })
+            .collect();
+        assert_eq!(export_events.len(), 1);
+        match &export_events[0] {
+            WorkerEvent::ExportProgress { generation, event } => {
+                assert_eq!(*generation, 3);
+                assert_eq!(event.detail, "Current");
+            }
+            other => panic!("unexpected export event: {other:?}"),
+        }
     }
 }

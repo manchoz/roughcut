@@ -3,6 +3,7 @@
 pub mod app;
 pub mod audio;
 pub mod platform;
+pub mod readout;
 pub mod state;
 pub mod theme;
 pub mod widgets;

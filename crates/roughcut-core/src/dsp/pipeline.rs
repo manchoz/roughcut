@@ -14,11 +14,12 @@ use crate::dsp::limiter::{
 use crate::dsp::master_macros::{ToneTiltEq, WidthBassMono};
 use crate::dsp::precondition::{
     balance_gains_stereo, pan_gains_mono, precondition_stems_in_place, precondition_stems_parallel,
-    PreconditionedStem,
+    ChannelPreconditioner, PreconditionedStem,
 };
+use crate::dsp::preview::find_stem_analysis;
 use crate::dsp::primitives::{db_to_lin_f32, VuBallistics};
 use crate::dsp::DspError;
-use crate::ingest::{MultitrackSession, StemChannels};
+use crate::ingest::{MultitrackSession, StemChannels, StemTrack};
 use crate::progress::{emit_progress, ProgressCallback, ProgressEvent, ProgressStage};
 use std::collections::BTreeMap;
 
@@ -223,8 +224,8 @@ pub fn process_session_with_progress(
     options: &PipelineOptions,
     progress: Option<&ProgressCallback>,
 ) -> Result<PipelineOutput, DspError> {
-    let prepared = prepare_session_with_progress(session, options, progress)?;
-    let mut rendered = render_master_bus_with_progress(&prepared, flavor, options, progress)?;
+    let mut rendered =
+        render_master_bus_streaming_with_progress(session, None, flavor, options, progress)?;
     emit_progress(
         progress,
         ProgressEvent::indeterminate(ProgressStage::Finalize, "LUFS & True-Peak"),
@@ -232,7 +233,7 @@ pub fn process_session_with_progress(
     let finalizer = normalize_and_limit_stereo(
         &mut rendered.left,
         &mut rendered.right,
-        prepared.sample_rate,
+        session.metadata.sample_rate,
         options.target_lufs,
         options.true_peak_ceiling_dbtp,
         options.limiter_lookahead_ms,
@@ -271,6 +272,271 @@ pub fn render_master_bus(
     render_master_bus_with_progress(prepared, flavor, options, None)
 }
 
+const STREAM_CHUNK_FRAMES: usize = 16_384;
+
+struct StreamingStem<'a> {
+    track: &'a StemTrack,
+    cond: ChannelPreconditioner,
+    gain_l: f32,
+    gain_r: f32,
+}
+
+/// Streams borrowed session tracks in `16_384`-frame chunks through Pass 1 pre-conditioning
+/// directly into the Pass 2 stereo bus, optionally reusing an existing [`SessionAnalysis`].
+pub fn render_master_bus_streaming_with_progress(
+    session: &MultitrackSession,
+    existing_analysis: Option<&SessionAnalysis>,
+    flavor: &mut dyn MasteringFlavor,
+    options: &PipelineOptions,
+    progress: Option<&ProgressCallback>,
+) -> Result<MasterBusRender, DspError> {
+    let (sr, n_frames) = validate_session_for_prepare(session)?;
+    let analysis = if let Some(existing) = existing_analysis {
+        existing.clone()
+    } else {
+        emit_progress(
+            progress,
+            ProgressEvent::indeterminate(
+                ProgressStage::Analysis,
+                format!("{} tracks", session.tracks.len()),
+            ),
+        );
+        analyze_session(
+            session,
+            options.auto_gain_target_dbfs,
+            options.tame_crest_threshold_db,
+        )
+    };
+
+    let any_solo = session
+        .tracks
+        .iter()
+        .any(|t| options.tracks.get(&t.track_index).is_some_and(|c| c.solo));
+
+    let mut active_stems: Vec<StreamingStem<'_>> = Vec::with_capacity(session.tracks.len());
+    let mut channel_slots = 0usize;
+    for (idx, track) in session.tracks.iter().enumerate() {
+        let cfg = options.tracks.get(&track.track_index);
+        let muted = cfg.is_some_and(|c| c.mute);
+        let soloed = cfg.is_some_and(|c| c.solo);
+        if muted || (any_solo && !soloed) {
+            continue;
+        }
+
+        let stem_analysis = find_stem_analysis(&analysis, idx, track.track_index);
+        let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
+        let user_trim_db = cfg.map_or(0.0, |c| c.trim_db);
+        let pan = cfg.map_or(0.0, |c| c.pan);
+        let tame_active = if is_silent {
+            false
+        } else {
+            let auto_tame = stem_analysis.is_some_and(|a| a.auto_tame_recommended);
+            cfg.and_then(|c| c.tame).unwrap_or(auto_tame)
+        };
+        let applied_trim_db = if is_silent {
+            user_trim_db
+        } else {
+            stem_analysis.map_or(0.0, |a| a.auto_trim_db) + user_trim_db
+        };
+
+        let (gain_l, gain_r) = match &track.audio {
+            StemChannels::Mono(_) => {
+                channel_slots += 1;
+                pan_gains_mono(pan)
+            }
+            StemChannels::Stereo(_) => {
+                channel_slots += 2;
+                balance_gains_stereo(pan)
+            }
+        };
+
+        active_stems.push(StreamingStem {
+            track,
+            cond: ChannelPreconditioner::new(
+                sr,
+                options.subsonic_hpf_hz,
+                applied_trim_db,
+                tame_active,
+                pan,
+            ),
+            gain_l,
+            gain_r,
+        });
+    }
+
+    emit_progress(
+        progress,
+        ProgressEvent::determinate(ProgressStage::MasterBus, 0.0, flavor.display_name()),
+    );
+
+    flavor.prepare(sr, channel_slots);
+    flavor.reset();
+
+    let flavor_params = FlavorParams {
+        drive: options.macros.drive.clamp(0.0, 1.0),
+        glue: options.macros.glue.clamp(0.0, 1.0),
+    };
+    let per_channel = flavor.has_per_channel_stage();
+
+    let mut bus_l = vec![0.0_f32; n_frames];
+    let mut bus_r = vec![0.0_f32; n_frames];
+    let mut dry_buf = (options.bypass && per_channel)
+        .then(|| (vec![0.0_f32; n_frames], vec![0.0_f32; n_frames]));
+
+    let mut pos = 0usize;
+    while pos < n_frames {
+        let end = (pos + STREAM_CHUNK_FRAMES).min(n_frames);
+        let mut slot = 0usize;
+        for stem in &mut active_stems {
+            let gl = stem.gain_l;
+            let gr = stem.gain_r;
+            let trk_idx = stem.track.track_index;
+            match &stem.track.audio {
+                StemChannels::Mono(ch) => {
+                    let avail_end = end.min(ch.len());
+                    if pos < avail_end {
+                        let out_l = &mut bus_l[pos..avail_end];
+                        let out_r = &mut bus_r[pos..avail_end];
+                        if let Some((ref mut dry_l, ref mut dry_r)) = dry_buf {
+                            let dl = &mut dry_l[pos..avail_end];
+                            let dr = &mut dry_r[pos..avail_end];
+                            for (i, &s) in ch[pos..avail_end].iter().enumerate() {
+                                let pre = stem.cond.process_mono_sample(s);
+                                dl[i] += pre * gl;
+                                dr[i] += pre * gr;
+                                let y = if per_channel {
+                                    flavor.process_channel_sample(
+                                        slot,
+                                        trk_idx,
+                                        0,
+                                        pre,
+                                        flavor_params,
+                                    )
+                                } else {
+                                    pre
+                                };
+                                out_l[i] += y * gl;
+                                out_r[i] += y * gr;
+                            }
+                        } else {
+                            for (i, &s) in ch[pos..avail_end].iter().enumerate() {
+                                let pre = stem.cond.process_mono_sample(s);
+                                let y = if per_channel {
+                                    flavor.process_channel_sample(
+                                        slot,
+                                        trk_idx,
+                                        0,
+                                        pre,
+                                        flavor_params,
+                                    )
+                                } else {
+                                    pre
+                                };
+                                out_l[i] += y * gl;
+                                out_r[i] += y * gr;
+                            }
+                        }
+                    }
+                    slot += 1;
+                }
+                StemChannels::Stereo([l, r]) => {
+                    let avail_end = end.min(l.len().min(r.len()));
+                    let slot_l = slot;
+                    let slot_r = slot + 1;
+                    if pos < avail_end {
+                        let out_l = &mut bus_l[pos..avail_end];
+                        let out_r = &mut bus_r[pos..avail_end];
+                        if let Some((ref mut dry_l, ref mut dry_r)) = dry_buf {
+                            let dl = &mut dry_l[pos..avail_end];
+                            let dr = &mut dry_r[pos..avail_end];
+                            for (i, (&sl, &sr_s)) in l[pos..avail_end]
+                                .iter()
+                                .zip(&r[pos..avail_end])
+                                .enumerate()
+                            {
+                                let (pre_l, pre_r) = stem.cond.process_stereo_sample(sl, sr_s);
+                                dl[i] += pre_l * gl;
+                                dr[i] += pre_r * gr;
+                                let (yl, yr) = if per_channel {
+                                    (
+                                        flavor.process_channel_sample(
+                                            slot_l,
+                                            trk_idx,
+                                            0,
+                                            pre_l,
+                                            flavor_params,
+                                        ),
+                                        flavor.process_channel_sample(
+                                            slot_r,
+                                            trk_idx,
+                                            1,
+                                            pre_r,
+                                            flavor_params,
+                                        ),
+                                    )
+                                } else {
+                                    (pre_l, pre_r)
+                                };
+                                out_l[i] += yl * gl;
+                                out_r[i] += yr * gr;
+                            }
+                        } else {
+                            for (i, (&sl, &sr_s)) in l[pos..avail_end]
+                                .iter()
+                                .zip(&r[pos..avail_end])
+                                .enumerate()
+                            {
+                                let (pre_l, pre_r) = stem.cond.process_stereo_sample(sl, sr_s);
+                                let (yl, yr) = if per_channel {
+                                    (
+                                        flavor.process_channel_sample(
+                                            slot_l,
+                                            trk_idx,
+                                            0,
+                                            pre_l,
+                                            flavor_params,
+                                        ),
+                                        flavor.process_channel_sample(
+                                            slot_r,
+                                            trk_idx,
+                                            1,
+                                            pre_r,
+                                            flavor_params,
+                                        ),
+                                    )
+                                } else {
+                                    (pre_l, pre_r)
+                                };
+                                out_l[i] += yl * gl;
+                                out_r[i] += yr * gr;
+                            }
+                        }
+                    }
+                    slot += 2;
+                }
+            }
+        }
+        pos = end;
+    }
+
+    if options.bypass && !per_channel {
+        dry_buf = Some((bus_l.clone(), bus_r.clone()));
+    }
+
+    finish_master_bus_render(
+        sr,
+        n_frames,
+        analysis,
+        bus_l,
+        bus_r,
+        dry_buf,
+        flavor,
+        flavor_params,
+        options,
+        progress,
+    )
+}
+
 /// Executes Pass 2 master bus processing while reporting determinate frame progress.
 pub fn render_master_bus_with_progress(
     prepared: &PreparedSession,
@@ -302,7 +568,7 @@ pub fn render_master_bus_with_progress(
         glue: options.macros.glue.clamp(0.0, 1.0),
     };
 
-    let (mut bus_l, mut bus_r, mut dry_buf) = if flavor.has_per_channel_stage() {
+    let (bus_l, bus_r, dry_buf) = if flavor.has_per_channel_stage() {
         let dry = options
             .bypass
             .then(|| sum_preconditioned_stems(&prepared.stems, n_frames));
@@ -319,6 +585,33 @@ pub fn render_master_bus_with_progress(
         }
     };
 
+    finish_master_bus_render(
+        sr,
+        n_frames,
+        prepared.analysis.clone(),
+        bus_l,
+        bus_r,
+        dry_buf,
+        flavor,
+        flavor_params,
+        options,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_master_bus_render(
+    sr: u32,
+    n_frames: usize,
+    analysis: SessionAnalysis,
+    mut bus_l: Vec<f32>,
+    mut bus_r: Vec<f32>,
+    mut dry_buf: Option<(Vec<f32>, Vec<f32>)>,
+    flavor: &mut dyn MasteringFlavor,
+    flavor_params: FlavorParams,
+    options: &PipelineOptions,
+    progress: Option<&ProgressCallback>,
+) -> Result<MasterBusRender, DspError> {
     // Pass 2: Crest-aware Auto-Calibrate prior to Master Flavor bus.
     let sum_metrics = measure_stereo_sum_metrics(&bus_l, &bus_r, sr);
     let auto_cal_db = calc_auto_calibrate_gain_db_with_params(
@@ -380,7 +673,7 @@ pub fn render_master_bus_with_progress(
     Ok(MasterBusRender {
         left: bus_l,
         right: bus_r,
-        analysis: prepared.analysis.clone(),
+        analysis,
         sum_metrics,
         auto_calibrate_gain_db: auto_cal_db,
         max_flavor_gr_db,

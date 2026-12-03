@@ -3,8 +3,10 @@
 
 use crate::config::{FlavorEngine, MacroSettings, ResolvedConfig, ResolvedTrackConfig};
 use crate::dsp::ab_bypass::LoudnessMatchedBypass;
-use crate::dsp::analysis::{SessionAnalysis, StemAnalysis, SILENCE_THRESHOLD_DBFS};
-use crate::dsp::calibrate::{calc_auto_calibrate_gain_db, StereoSumMetrics};
+use crate::dsp::analysis::{SessionAnalysis, StemAnalysis};
+use crate::dsp::calibrate::{
+    calc_auto_calibrate_gain_db, StereoSumAccumulator, StereoSumMetrics,
+};
 use crate::dsp::flavor::{FlavorParams, MasteringFlavor};
 use crate::dsp::limiter::{TruePeakLimiter, LOSSLESS_CEILING_DBTP, PREVIEW_LOOKAHEAD_MS};
 use crate::dsp::master_macros::{ToneTiltEq, WidthBassMono};
@@ -13,11 +15,10 @@ use crate::dsp::precondition::{
 };
 use crate::dsp::primitives::{
     db_to_lin, db_to_lin_f32, flush_subnormal, one_pole_coeff, CytomicSvf64, OnePoleSmoother,
-    SvfMode, VuBallistics, EPS_FLOOR,
+    SvfMode, VuBallistics,
 };
 use crate::flavors::create_flavor;
 use crate::ingest::{MultitrackSession, StemChannels};
-use ebur128::{EbuR128, Mode};
 use std::collections::BTreeMap;
 use std::f32::consts::FRAC_1_SQRT_2 as FRAC_1_SQRT_2_F32;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
@@ -417,7 +418,13 @@ struct ActiveCalibStem<'a> {
     gain_r: f32,
 }
 
-fn find_stem_analysis(analysis: &SessionAnalysis, idx: usize, track_index: usize) -> Option<&StemAnalysis> {
+/// Looks up the [`StemAnalysis`] matching `(idx, track_index)` in `analysis`, falling back to a scan by `track_index`.
+#[must_use]
+pub fn find_stem_analysis(
+    analysis: &SessionAnalysis,
+    idx: usize,
+    track_index: usize,
+) -> Option<&StemAnalysis> {
     analysis
         .stems
         .get(idx)
@@ -425,28 +432,14 @@ fn find_stem_analysis(analysis: &SessionAnalysis, idx: usize, track_index: usize
         .or_else(|| analysis.stems.iter().find(|s| s.track_index == track_index))
 }
 
-/// Computes [`LiveCalibrationTable`] by streaming stems in `16_384`-frame chunks through
-/// [`ChannelPreconditioner`] with zero full-length stereo allocations.
-///
-/// When `ignore_solo` is `true`, all non-muted stems are included regardless of `solo`, keeping
-/// calibration locked while soloing stems in live preview.
-#[must_use]
-pub fn compute_live_calibration(
-    session: &MultitrackSession,
+fn build_active_stems<'a>(
+    session: &'a MultitrackSession,
     analysis: &SessionAnalysis,
     track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+    sample_rate: u32,
     subsonic_hpf_hz: f32,
-    target_lufs: f32,
     ignore_solo: bool,
-) -> LiveCalibrationTable {
-    let sample_rate = session.metadata.sample_rate.max(1);
-    let n_frames = session
-        .tracks
-        .iter()
-        .map(|t| t.audio.len())
-        .max()
-        .unwrap_or(session.metadata.num_frames);
-
+) -> (Vec<ActiveCalibStem<'a>>, usize) {
     let any_solo = !ignore_solo
         && session
             .tracks
@@ -454,6 +447,8 @@ pub fn compute_live_calibration(
             .any(|t| track_configs.get(&t.track_index).is_some_and(|c| c.solo));
 
     let mut active_stems: Vec<ActiveCalibStem<'_>> = Vec::with_capacity(session.tracks.len());
+    let mut channel_slots = 0usize;
+
     for (idx, track) in session.tracks.iter().enumerate() {
         let cfg = track_configs.get(&track.track_index);
         let muted = cfg.is_some_and(|c| c.mute);
@@ -479,8 +474,14 @@ pub fn compute_live_calibration(
         };
 
         let (gain_l, gain_r) = match &track.audio {
-            StemChannels::Mono(_) => pan_gains_mono(pan),
-            StemChannels::Stereo(_) => balance_gains_stereo(pan),
+            StemChannels::Mono(_) => {
+                channel_slots += 1;
+                pan_gains_mono(pan)
+            }
+            StemChannels::Stereo(_) => {
+                channel_slots += 2;
+                balance_gains_stereo(pan)
+            }
         };
 
         active_stems.push(ActiveCalibStem {
@@ -497,6 +498,40 @@ pub fn compute_live_calibration(
         });
     }
 
+    (active_stems, channel_slots)
+}
+
+/// Computes [`LiveCalibrationTable`] by streaming stems in `16_384`-frame chunks through
+/// [`ChannelPreconditioner`] with zero full-length stereo allocations.
+///
+/// When `ignore_solo` is `true`, all non-muted stems are included regardless of `solo`, keeping
+/// calibration locked while soloing stems in live preview.
+#[must_use]
+pub fn compute_live_calibration(
+    session: &MultitrackSession,
+    analysis: &SessionAnalysis,
+    track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+    subsonic_hpf_hz: f32,
+    target_lufs: f32,
+    ignore_solo: bool,
+) -> LiveCalibrationTable {
+    let sample_rate = session.metadata.sample_rate.max(1);
+    let n_frames = session
+        .tracks
+        .iter()
+        .map(|t| t.audio.len())
+        .max()
+        .unwrap_or(session.metadata.num_frames);
+
+    let (mut active_stems, _) = build_active_stems(
+        session,
+        analysis,
+        track_configs,
+        sample_rate,
+        subsonic_hpf_hz,
+        ignore_solo,
+    );
+
     if n_frames == 0 || active_stems.is_empty() {
         return LiveCalibrationTable::default();
     }
@@ -504,15 +539,7 @@ pub fn compute_live_calibration(
     let chunk_cap = n_frames.min(CALIBRATION_CHUNK_FRAMES);
     let mut chunk_l = vec![0.0_f32; chunk_cap];
     let mut chunk_r = vec![0.0_f32; chunk_cap];
-
-    let mut meter = EbuR128::new(2, sample_rate, Mode::I).ok();
-    let block_frames = ((0.050 * f64::from(sample_rate)).floor() as usize).max(1);
-    let silence_thresh = f64::from(SILENCE_THRESHOLD_DBFS);
-    let mut peak_lin = 0.0_f32;
-    let mut rms_block_sq = 0.0_f64;
-    let mut rms_block_count = 0usize;
-    let mut rms_active_sum = 0.0_f64;
-    let mut rms_active_count = 0usize;
+    let mut sum_acc = StereoSumAccumulator::new(sample_rate);
 
     let mut pos = 0usize;
     while pos < n_frames {
@@ -552,70 +579,13 @@ pub fn compute_live_calibration(
             }
         }
 
-        for i in 0..len {
-            let sl = chunk_l[i];
-            let sr_s = chunk_r[i];
-            peak_lin = peak_lin.max(sl.abs()).max(sr_s.abs());
-
-            let vl = f64::from(sl);
-            let vr = f64::from(sr_s);
-            rms_block_sq += 0.5 * (vl * vl + vr * vr);
-            rms_block_count += 1;
-            if rms_block_count == block_frames {
-                let mean_sq = rms_block_sq / block_frames as f64;
-                if mean_sq > 0.0 && 10.0 * mean_sq.log10() > silence_thresh {
-                    rms_active_sum += mean_sq;
-                    rms_active_count += 1;
-                }
-                rms_block_sq = 0.0;
-                rms_block_count = 0;
-            }
-        }
-
-        if let Some(m) = meter.as_mut() {
-            let planes: [&[f32]; 2] = [&chunk_l[..len], &chunk_r[..len]];
-            if m.add_frames_planar_f32(&planes).is_err() {
-                meter = None;
-            }
-        }
-
+        sum_acc.push_chunk(&chunk_l[..len], &chunk_r[..len]);
         pos = end;
     }
 
-    if n_frames < block_frames && rms_block_count > 0 {
-        let mean_sq = rms_block_sq / rms_block_count as f64;
-        if mean_sq > 0.0 && 10.0 * mean_sq.log10() > silence_thresh {
-            rms_active_sum += mean_sq;
-            rms_active_count += 1;
-        }
-    }
-
-    let peak_dbfs = if peak_lin <= 0.0 {
-        f32::NEG_INFINITY
-    } else {
-        20.0 * (f64::from(peak_lin).max(EPS_FLOOR)).log10() as f32
-    };
-    let gated_rms_dbfs = if rms_active_count == 0 {
-        f32::NEG_INFINITY
-    } else {
-        (10.0 * (rms_active_sum / rms_active_count as f64).log10()) as f32
-    };
-    let integrated_lufs = meter
-        .as_ref()
-        .and_then(|m| m.loudness_global().ok())
-        .map_or(f32::NEG_INFINITY, |v| v as f32);
-    let crest_factor_db = if peak_dbfs.is_finite() && gated_rms_dbfs.is_finite() {
-        (peak_dbfs - gated_rms_dbfs).max(0.0)
-    } else {
-        0.0
-    };
-
-    let sum_metrics = StereoSumMetrics {
-        integrated_lufs,
-        gated_rms_dbfs,
-        peak_dbfs,
-        crest_factor_db,
-    };
+    let sum_metrics = sum_acc.finish(n_frames);
+    let integrated_lufs = sum_metrics.integrated_lufs;
+    let crest_factor_db = sum_metrics.crest_factor_db;
 
     let mut auto_cal_db = [0.0_f32; 5];
     let mut preview_makeup_db = [0.0_f32; 5];
@@ -700,6 +670,37 @@ pub struct PreviewDspGraph {
     transport_fade: f64,
     transport_fade_step: f64,
     transport_fade_frames: usize,
+}
+
+/// Builds initial per-track [`LiveTrackParams`] from a [`ResolvedConfig`] and [`SessionAnalysis`].
+#[must_use]
+pub fn live_track_params_from_resolved(
+    session: &MultitrackSession,
+    analysis: &SessionAnalysis,
+    config: &ResolvedConfig,
+) -> Vec<LiveTrackParams> {
+    session
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, track)| {
+            let cfg = config.tracks.get(&track.track_index);
+            let stem_analysis = find_stem_analysis(analysis, i, track.track_index);
+            let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
+            let auto_tame = !is_silent && stem_analysis.is_some_and(|a| a.auto_tame_recommended);
+            LiveTrackParams {
+                trim_db: cfg.map_or(0.0, |c| c.trim_db),
+                pan: cfg.map_or(0.0, |c| c.pan),
+                tame: if is_silent {
+                    false
+                } else {
+                    cfg.and_then(|c| c.tame).unwrap_or(auto_tame)
+                },
+                mute: cfg.is_some_and(|c| c.mute),
+                solo: cfg.is_some_and(|c| c.solo),
+            }
+        })
+        .collect()
 }
 
 impl PreviewDspGraph {
@@ -836,28 +837,7 @@ impl PreviewDspGraph {
         ceiling_dbtp: f32,
         initial_frame: usize,
     ) -> Self {
-        let initial_tracks: Vec<LiveTrackParams> = session
-            .tracks
-            .iter()
-            .enumerate()
-            .map(|(i, track)| {
-                let cfg = config.tracks.get(&track.track_index);
-                let stem_analysis = find_stem_analysis(analysis, i, track.track_index);
-                let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
-                let auto_tame = !is_silent && stem_analysis.is_some_and(|a| a.auto_tame_recommended);
-                LiveTrackParams {
-                    trim_db: cfg.map_or(0.0, |c| c.trim_db),
-                    pan: cfg.map_or(0.0, |c| c.pan),
-                    tame: if is_silent {
-                        false
-                    } else {
-                        cfg.and_then(|c| c.tame).unwrap_or(auto_tame)
-                    },
-                    mute: cfg.is_some_and(|c| c.mute),
-                    solo: cfg.is_some_and(|c| c.solo),
-                }
-            })
-            .collect();
+        let initial_tracks = live_track_params_from_resolved(session, analysis, config);
 
         Self::new(
             session,
@@ -1487,6 +1467,35 @@ pub struct WaveformOverview {
     pub right_bins: Vec<WaveformBin>,
     pub total_frames: usize,
     pub sample_rate: u32,
+    pub peak_abs: f32,
+}
+
+impl WaveformOverview {
+    /// Computes the maximum absolute amplitude across `left_bins`/`right_bins` if non-empty,
+    /// or `bins` otherwise.
+    #[must_use]
+    pub fn compute_peak_abs(&self) -> f32 {
+        let mut max_abs = 0.0_f32;
+        let bins_iter = if self.left_bins.is_empty() && self.right_bins.is_empty() {
+            self.bins.iter().chain([].iter())
+        } else {
+            self.left_bins.iter().chain(self.right_bins.iter())
+        };
+        for bin in bins_iter {
+            if bin.max.is_finite() {
+                max_abs = max_abs.max(bin.max.abs());
+            }
+            if bin.min.is_finite() {
+                max_abs = max_abs.max(bin.min.abs());
+            }
+        }
+        max_abs
+    }
+
+    /// Recomputes and caches [`Self::peak_abs`] from the current bin buffers.
+    pub fn recompute_peak_abs(&mut self) {
+        self.peak_abs = self.compute_peak_abs();
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1532,66 +1541,6 @@ impl BinAcc {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct MonoBinAcc {
-    min: f32,
-    max: f32,
-    sq_sum: f64,
-    count: usize,
-}
-
-impl Default for MonoBinAcc {
-    fn default() -> Self {
-        Self {
-            min: f32::INFINITY,
-            max: f32::NEG_INFINITY,
-            sq_sum: 0.0,
-            count: 0,
-        }
-    }
-}
-
-impl MonoBinAcc {
-    #[inline]
-    fn push(&mut self, sample: f32) {
-        self.min = self.min.min(sample);
-        self.max = self.max.max(sample);
-        let fs = f64::from(sample);
-        self.sq_sum += fs * fs;
-        self.count += 1;
-    }
-
-    fn finish(self) -> WaveformBin {
-        if self.count == 0 || !self.min.is_finite() || !self.max.is_finite() {
-            WaveformBin::default()
-        } else {
-            WaveformBin {
-                min: self.min,
-                max: self.max,
-                rms: (self.sq_sum / self.count as f64).sqrt() as f32,
-            }
-        }
-    }
-}
-
-trait SparseBin: Copy {
-    fn count(&self) -> usize;
-}
-
-impl SparseBin for BinAcc {
-    #[inline]
-    fn count(&self) -> usize {
-        self.count
-    }
-}
-
-impl SparseBin for MonoBinAcc {
-    #[inline]
-    fn count(&self) -> usize {
-        self.count
-    }
-}
-
 #[inline]
 fn frame_to_bin(frame: usize, total_frames: usize, num_bins: usize) -> usize {
     let b = ((frame as u128 * num_bins as u128) / total_frames as u128) as usize;
@@ -1620,12 +1569,13 @@ pub fn compute_raw_waveform_overview(
             right_bins: Vec::new(),
             total_frames,
             sample_rate,
+            peak_abs: 0.0,
         };
     }
 
     let mut accs = vec![BinAcc::default(); num_bins];
-    let mut left_accs = vec![MonoBinAcc::default(); num_bins];
-    let mut right_accs = vec![MonoBinAcc::default(); num_bins];
+    let mut left_accs = vec![BinAcc::default(); num_bins];
+    let mut right_accs = vec![BinAcc::default(); num_bins];
     let chunk_cap = total_frames.min(CALIBRATION_CHUNK_FRAMES);
     let mut chunk_l = vec![0.0_f32; chunk_cap];
     let mut chunk_r = vec![0.0_f32; chunk_cap];
@@ -1670,8 +1620,8 @@ pub fn compute_raw_waveform_overview(
             let sl = chunk_l[i];
             let sr_s = chunk_r[i];
             accs[b].push(sl, sr_s);
-            left_accs[b].push(sl);
-            right_accs[b].push(sr_s);
+            left_accs[b].push(sl, sl);
+            right_accs[b].push(sr_s, sr_s);
         }
 
         pos = end;
@@ -1683,13 +1633,16 @@ pub fn compute_raw_waveform_overview(
         fill_sparse_bins(&mut right_accs);
     }
 
-    WaveformOverview {
+    let mut overview = WaveformOverview {
         bins: accs.into_iter().map(BinAcc::finish).collect(),
-        left_bins: left_accs.into_iter().map(MonoBinAcc::finish).collect(),
-        right_bins: right_accs.into_iter().map(MonoBinAcc::finish).collect(),
+        left_bins: left_accs.into_iter().map(BinAcc::finish).collect(),
+        right_bins: right_accs.into_iter().map(BinAcc::finish).collect(),
         total_frames,
         sample_rate,
-    }
+        peak_abs: 0.0,
+    };
+    overview.recompute_peak_abs();
+    overview
 }
 
 /// Computes the exact processed Flavor-colored waveform overview in `4096`-frame cancellable chunks.
@@ -1751,65 +1704,18 @@ pub fn compute_processed_waveform_overview_streaming(
             right_bins: Vec::new(),
             total_frames,
             sample_rate,
+            peak_abs: 0.0,
         });
     }
 
-    let any_solo = session
-        .tracks
-        .iter()
-        .any(|t| config.tracks.get(&t.track_index).is_some_and(|c| c.solo));
-
-    let mut active_stems: Vec<ActiveCalibStem<'_>> = Vec::with_capacity(session.tracks.len());
-    let mut channel_slots = 0usize;
-
-    for (idx, track) in session.tracks.iter().enumerate() {
-        let cfg = config.tracks.get(&track.track_index);
-        let muted = cfg.is_some_and(|c| c.mute);
-        let soloed = cfg.is_some_and(|c| c.solo);
-        if muted || (any_solo && !soloed) {
-            continue;
-        }
-
-        let stem_analysis = find_stem_analysis(analysis, idx, track.track_index);
-        let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
-        let user_trim_db = cfg.map_or(0.0, |c| c.trim_db);
-        let pan = cfg.map_or(0.0, |c| c.pan);
-        let tame_active = if is_silent {
-            false
-        } else {
-            let auto_tame = stem_analysis.is_some_and(|a| a.auto_tame_recommended);
-            cfg.and_then(|c| c.tame).unwrap_or(auto_tame)
-        };
-        let applied_trim_db = if is_silent {
-            user_trim_db
-        } else {
-            stem_analysis.map_or(0.0, |a| a.auto_trim_db) + user_trim_db
-        };
-
-        let (gain_l, gain_r) = match &track.audio {
-            StemChannels::Mono(_) => {
-                channel_slots += 1;
-                pan_gains_mono(pan)
-            }
-            StemChannels::Stereo(_) => {
-                channel_slots += 2;
-                balance_gains_stereo(pan)
-            }
-        };
-
-        active_stems.push(ActiveCalibStem {
-            track,
-            cond: ChannelPreconditioner::new(
-                sample_rate,
-                config.subsonic_hpf_hz,
-                applied_trim_db,
-                tame_active,
-                pan,
-            ),
-            gain_l,
-            gain_r,
-        });
-    }
+    let (mut active_stems, channel_slots) = build_active_stems(
+        session,
+        analysis,
+        &config.tracks,
+        sample_rate,
+        config.subsonic_hpf_hz,
+        false,
+    );
 
     let flavor_idx = flavor_engine_index(config.flavor_engine);
     let mut flavor = create_flavor(config.flavor_engine);
@@ -1833,8 +1739,8 @@ pub fn compute_processed_waveform_overview_streaming(
     let mut limiter = TruePeakLimiter::new(sample_rate, clean_ceiling, PREVIEW_LOOKAHEAD_MS);
 
     let mut accs = vec![BinAcc::default(); num_bins];
-    let mut left_accs = vec![MonoBinAcc::default(); num_bins];
-    let mut right_accs = vec![MonoBinAcc::default(); num_bins];
+    let mut left_accs = vec![BinAcc::default(); num_bins];
+    let mut right_accs = vec![BinAcc::default(); num_bins];
     let chunk_cap = total_frames.min(WAVEFORM_CANCEL_STRIDE);
     let mut chunk_l = vec![0.0_f32; chunk_cap];
     let mut chunk_r = vec![0.0_f32; chunk_cap];
@@ -1926,8 +1832,8 @@ pub fn compute_processed_waveform_overview_streaming(
             let (lim_l, lim_r) = limiter.process_sample(wl * makeup_lin, wr * makeup_lin);
             let b = frame_to_bin(pos + i, total_frames, num_bins);
             accs[b].push(lim_l, lim_r);
-            left_accs[b].push(lim_l);
-            right_accs[b].push(lim_r);
+            left_accs[b].push(lim_l, lim_l);
+            right_accs[b].push(lim_r, lim_r);
         }
 
         pos = end;
@@ -1951,12 +1857,12 @@ pub fn compute_processed_waveform_overview_streaming(
                 let chunk_left: Vec<WaveformBin> = left_accs[emitted_up_to..completed_bin]
                     .iter()
                     .copied()
-                    .map(MonoBinAcc::finish)
+                    .map(BinAcc::finish)
                     .collect();
                 let chunk_right: Vec<WaveformBin> = right_accs[emitted_up_to..completed_bin]
                     .iter()
                     .copied()
-                    .map(MonoBinAcc::finish)
+                    .map(BinAcc::finish)
                     .collect();
                 on_chunk(emitted_up_to, &chunk_bins, &chunk_left, &chunk_right);
                 emitted_up_to = completed_bin;
@@ -1971,13 +1877,15 @@ pub fn compute_processed_waveform_overview_streaming(
         fill_sparse_bins(&mut right_accs);
     }
 
-    let overview = WaveformOverview {
+    let mut overview = WaveformOverview {
         bins: accs.into_iter().map(BinAcc::finish).collect(),
-        left_bins: left_accs.into_iter().map(MonoBinAcc::finish).collect(),
-        right_bins: right_accs.into_iter().map(MonoBinAcc::finish).collect(),
+        left_bins: left_accs.into_iter().map(BinAcc::finish).collect(),
+        right_bins: right_accs.into_iter().map(BinAcc::finish).collect(),
         total_frames,
         sample_rate,
+        peak_abs: 0.0,
     };
+    overview.recompute_peak_abs();
 
     if emitted_up_to < overview.bins.len() && !cancel.load(Ordering::Relaxed) {
         on_chunk(
@@ -1991,10 +1899,10 @@ pub fn compute_processed_waveform_overview_streaming(
     Some(overview)
 }
 
-fn fill_sparse_bins<T: SparseBin>(accs: &mut [T]) {
-    let mut last_valid: Option<T> = None;
+fn fill_sparse_bins(accs: &mut [BinAcc]) {
+    let mut last_valid: Option<BinAcc> = None;
     for acc in accs.iter_mut() {
-        if acc.count() > 0 {
+        if acc.count > 0 {
             last_valid = Some(*acc);
         } else if let Some(valid) = last_valid {
             *acc = valid;
@@ -2412,6 +2320,8 @@ mod tests {
         assert_eq!(raw.bins.len(), 120);
         assert_eq!(raw.total_frames, session.metadata.num_frames);
         assert_eq!(raw.sample_rate, sr);
+        assert!(raw.peak_abs > 0.05);
+        assert!((raw.peak_abs - raw.compute_peak_abs()).abs() < 1e-6);
         assert!(raw
             .bins
             .iter()
@@ -2431,6 +2341,8 @@ mod tests {
         .expect("uncancelled processed overview should succeed");
         assert_eq!(processed.bins.len(), 120);
         assert_eq!(processed.total_frames, session.metadata.num_frames);
+        assert!(processed.peak_abs > 0.05 && processed.peak_abs <= 1.0);
+        assert!((processed.peak_abs - processed.compute_peak_abs()).abs() < 1e-6);
         assert!(processed
             .bins
             .iter()

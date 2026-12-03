@@ -62,11 +62,12 @@ pub struct RecentSessionMeta {
 #[derive(Debug, Clone)]
 pub struct LoadedSessionState {
     pub session: Arc<MultitrackSession>,
-    pub probe: Option<SessionProbe>,
+    pub probe: SessionProbe,
     pub size_bytes: u64,
     pub analysis: SessionAnalysis,
     pub sidecar_path: PathBuf,
     pub has_sidecar: bool,
+    pub sidecar_metadata: MetadataOverrides,
     pub raw_waveform: WaveformOverview,
     pub processed_waveform: Option<WaveformOverview>,
     pub processed_waveform_ready_bins: usize,
@@ -75,6 +76,14 @@ pub struct LoadedSessionState {
     pub loop_range: Option<(usize, usize)>,
     pub loop_enabled: bool,
     pub peak1_frame: usize,
+}
+
+/// Effect of applying a [`SetupProfile`] onto active processing state and any loaded session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupApplyEffect {
+    ControlsOnly,
+    ReanalyzePass1,
+    ReloadSession,
 }
 
 /// Complete GUI application state synchronized with `ConfigStore` and live audio parameters.
@@ -171,12 +180,13 @@ impl AppState {
     pub fn load_session_bundle(
         &mut self,
         session: Arc<MultitrackSession>,
-        probe: Option<SessionProbe>,
+        probe: SessionProbe,
         size_bytes: u64,
         analysis: SessionAnalysis,
         resolved: ResolvedConfig,
         sidecar_path: PathBuf,
         has_sidecar: bool,
+        sidecar_metadata: MetadataOverrides,
         raw_waveform: WaveformOverview,
         calibration: LiveCalibrationTable,
     ) -> usize {
@@ -272,6 +282,7 @@ impl AppState {
             analysis,
             sidecar_path,
             has_sidecar,
+            sidecar_metadata,
             raw_waveform,
             processed_waveform: None,
             processed_waveform_ready_bins: 0,
@@ -329,13 +340,18 @@ impl AppState {
     }
 
     /// Applies (or clears with `None`) a saved [`SetupProfile`] onto active processing & track controls.
-    pub fn apply_setup_profile(&mut self, name: Option<&str>) -> Result<(), String> {
+    pub fn apply_setup_profile(&mut self, name: Option<&str>) -> Result<SetupApplyEffect, String> {
         let setup = match name {
             Some(profile_name) => {
                 Some(self.store.load_setup(profile_name).map_err(|e| e.to_string())?)
             }
             None => None,
         };
+
+        let prev_include_silent = self.include_silent_tracks;
+        let prev_ag = self.auto_gain_target_dbfs;
+        let prev_hpf = self.subsonic_hpf_hz;
+        let prev_tame = self.tame_crest_threshold_db;
 
         self.auto_gain_target_dbfs = self.global_config.defaults.auto_gain_target_dbfs;
         self.subsonic_hpf_hz = self.global_config.defaults.subsonic_hpf_hz;
@@ -360,47 +376,74 @@ impl AppState {
             self.active_setup = None;
         }
 
+        if self.session.is_none() {
+            return Ok(SetupApplyEffect::ControlsOnly);
+        }
+        if self.include_silent_tracks != prev_include_silent {
+            return Ok(SetupApplyEffect::ReloadSession);
+        }
+
+        let needs_reanalyze = (self.auto_gain_target_dbfs - prev_ag).abs() > 1e-5
+            || (self.subsonic_hpf_hz - prev_hpf).abs() > 1e-5
+            || (self.tame_crest_threshold_db - prev_tame).abs() > 1e-5;
+
+        if needs_reanalyze {
+            let new_analysis = {
+                let sess = self.session.as_ref().expect("session checked above");
+                roughcut_core::dsp::analyze_session(
+                    &sess.session,
+                    self.auto_gain_target_dbfs,
+                    self.tame_crest_threshold_db,
+                )
+            };
+            if let Some(sess) = &mut self.session {
+                for (idx, track) in sess.tracks.iter_mut().enumerate() {
+                    let stem_analysis = roughcut_core::dsp::find_stem_analysis(
+                        &new_analysis,
+                        idx,
+                        track.track_index,
+                    );
+                    let raw_silent = sess.session.tracks.get(idx).is_some_and(|t| t.is_silent);
+                    let is_silent = stem_analysis.map_or(raw_silent, |a| a.is_silent);
+                    track.is_silent = is_silent;
+                    track.auto_trim_db = if is_silent {
+                        0.0
+                    } else {
+                        stem_analysis.map_or(0.0, |a| a.auto_trim_db)
+                    };
+                    track.crest_factor_db = stem_analysis.map_or(0.0, |a| a.crest_factor_db);
+                    track.gated_rms_dbfs =
+                        stem_analysis.map_or(f32::NEG_INFINITY, |a| a.gated_rms_dbfs);
+                    track.auto_tame_recommended =
+                        !is_silent && stem_analysis.is_some_and(|a| a.auto_tame_recommended);
+
+                    let raw_name = sess.session.tracks.get(idx).map(|t| t.name.as_str());
+                    apply_setup_track_overrides(track, raw_name, setup.as_ref());
+                }
+                sess.analysis = new_analysis;
+            }
+            let track_map = self.resolved_track_map(false);
+            if let Some(sess) = &mut self.session {
+                sess.calibration = roughcut_core::dsp::compute_live_calibration(
+                    &sess.session,
+                    &sess.analysis,
+                    &track_map,
+                    self.subsonic_hpf_hz,
+                    self.export_config.target_lufs,
+                    true,
+                );
+            }
+            return Ok(SetupApplyEffect::ReanalyzePass1);
+        }
+
         if let Some(sess) = &mut self.session {
             for (idx, track) in sess.tracks.iter_mut().enumerate() {
-                if let Some(raw_track) = sess.session.tracks.get(idx) {
-                    track.name = raw_track.name.clone();
-                }
-                track.trim_db = 0.0;
-                track.pan = 0.0;
-                track.tame = if track.is_silent {
-                    false
-                } else {
-                    track.auto_tame_recommended
-                };
-                track.mute = false;
-                track.solo = false;
-
-                if let Some(ref s) = setup {
-                    for ov in s.tracks.iter().filter(|ov| ov.track_index == track.track_index) {
-                        if let Some(label) = &ov.label {
-                            track.name = label.clone();
-                        }
-                        if let Some(trim_db) = ov.trim_db {
-                            track.trim_db = trim_db;
-                        }
-                        if let Some(pan) = ov.pan {
-                            track.pan = pan;
-                        }
-                        if let Some(tame) = ov.tame {
-                            track.tame = if track.is_silent { false } else { tame };
-                        }
-                        if let Some(mute) = ov.mute {
-                            track.mute = mute;
-                        }
-                        if let Some(solo) = ov.solo {
-                            track.solo = solo;
-                        }
-                    }
-                }
+                let raw_name = sess.session.tracks.get(idx).map(|t| t.name.as_str());
+                apply_setup_track_overrides(track, raw_name, setup.as_ref());
             }
         }
 
-        Ok(())
+        Ok(SetupApplyEffect::ControlsOnly)
     }
 
     /// Toggles `fmt` in `export_config.formats`, keeping at least one active format selected.
@@ -412,15 +455,6 @@ impl AppState {
         } else {
             self.export_config.formats.push(fmt);
         }
-    }
-
-    /// Cycles `export_config.trim_silence` across `Auto (None)` -> `On (Some(true))` -> `Off (Some(false))`.
-    pub fn cycle_trim_silence(&mut self) {
-        self.export_config.trim_silence = match self.export_config.trim_silence {
-            None => Some(true),
-            Some(true) => Some(false),
-            Some(false) => None,
-        };
     }
 
     /// Produces real-time per-stem parameter snapshots aligned with `session.tracks`.
@@ -471,10 +505,11 @@ impl AppState {
             .active_flavor_preset
             .clone()
             .unwrap_or_else(|| self.flavor_engine.id().to_owned());
-        let bpm = self
+        let session_bpm = self
             .session
             .as_ref()
             .and_then(|s| s.session.metadata.bpm_acid.or(s.session.metadata.bpm_detected));
+        let meta_ov = self.session.as_ref().map(|s| &s.sidecar_metadata);
 
         let resolved = ResolvedConfig {
             flavor_name,
@@ -488,12 +523,20 @@ impl AppState {
             tracks: self.resolved_track_map(clear_solo),
             export: self.export_config.clone(),
             metadata: ResolvedMetadataConfig {
-                title: None,
-                artist: self.global_config.metadata.artist.clone(),
-                album: self.global_config.metadata.album.clone(),
-                bpm,
-                comment_prefix: self.global_config.metadata.comment_prefix.clone(),
-                preserve_riff_chunks: self.global_config.metadata.preserve_riff_chunks,
+                title: meta_ov.and_then(|m| m.title.clone()),
+                artist: meta_ov
+                    .and_then(|m| m.artist.clone())
+                    .or_else(|| self.global_config.metadata.artist.clone()),
+                album: meta_ov
+                    .and_then(|m| m.album.clone())
+                    .or_else(|| self.global_config.metadata.album.clone()),
+                bpm: meta_ov.and_then(|m| m.bpm).or(session_bpm),
+                comment_prefix: meta_ov
+                    .and_then(|m| m.comment_prefix.clone())
+                    .or_else(|| self.global_config.metadata.comment_prefix.clone()),
+                preserve_riff_chunks: meta_ov
+                    .and_then(|m| m.preserve_riff_chunks)
+                    .unwrap_or(self.global_config.metadata.preserve_riff_chunks),
             },
             ui: self.global_config.ui.clone(),
         };
@@ -554,7 +597,7 @@ impl AppState {
                 max_size_mb: self.export_config.max_size_mb,
                 embed_cover_art: Some(self.export_config.embed_cover_art),
             },
-            metadata: MetadataOverrides::default(),
+            metadata: sess.sidecar_metadata.clone(),
             tracks,
         };
 
@@ -638,11 +681,53 @@ impl AppState {
     }
 }
 
+fn apply_setup_track_overrides(
+    track: &mut TrackUiState,
+    raw_name: Option<&str>,
+    setup: Option<&SetupProfile>,
+) {
+    if let Some(name) = raw_name {
+        track.name = name.to_owned();
+    }
+    track.trim_db = 0.0;
+    track.pan = 0.0;
+    track.tame = if track.is_silent {
+        false
+    } else {
+        track.auto_tame_recommended
+    };
+    track.mute = false;
+    track.solo = false;
+
+    if let Some(s) = setup {
+        for ov in s.tracks.iter().filter(|ov| ov.track_index == track.track_index) {
+            if let Some(label) = &ov.label {
+                track.name = label.clone();
+            }
+            if let Some(trim_db) = ov.trim_db {
+                track.trim_db = trim_db;
+            }
+            if let Some(pan) = ov.pan {
+                track.pan = pan;
+            }
+            if let Some(tame) = ov.tame {
+                track.tame = if track.is_silent { false } else { tame };
+            }
+            if let Some(mute) = ov.mute {
+                track.mute = mute;
+            }
+            if let Some(solo) = ov.solo {
+                track.solo = solo;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use roughcut_core::dsp::{WaveformBin, WaveformOverview};
-    use roughcut_core::ingest::{SessionMetadata, SourceKind, StemTrack};
+    use roughcut_core::ingest::{SessionMetadata, SourceKind, StemTrack, TrackProbe};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_config_dir(tag: &str) -> PathBuf {
@@ -687,6 +772,29 @@ mod tests {
         });
         let analysis = roughcut_core::dsp::analyze_session(&session, -18.0, 16.0);
         (session, analysis)
+    }
+
+    fn make_test_probe(session: &MultitrackSession) -> SessionProbe {
+        let tracks = session
+            .tracks
+            .iter()
+            .map(|t| TrackProbe {
+                track_index: t.track_index,
+                source_channels: t.source_channels,
+                name: t.name.clone(),
+                is_stereo: matches!(t.audio, StemChannels::Stereo(_)),
+                is_silent: Some(t.is_silent),
+                peak_dbfs: None,
+                rms_dbfs: None,
+            })
+            .collect();
+        SessionProbe {
+            source_path: session.source_path.clone(),
+            source_kind: session.source_kind,
+            name: session.name.clone(),
+            metadata: session.metadata.clone(),
+            tracks,
+        }
     }
 
     #[test]
@@ -759,6 +867,7 @@ mod tests {
 
         // Strict solo semantics: solo && mute on same track still counts as active solo.
         let (session, analysis) = make_test_session(2);
+        let probe = make_test_probe(&session);
         let resolved = state.build_resolved_config(false).expect("resolved");
         let raw_wf = WaveformOverview {
             bins: vec![WaveformBin::default(); 4],
@@ -766,15 +875,17 @@ mod tests {
             right_bins: vec![WaveformBin::default(); 4],
             total_frames: 1024,
             sample_rate: 48_000,
+            peak_abs: 0.0,
         };
         state.load_session_bundle(
             session,
-            None,
+            probe,
             0,
             analysis,
             resolved,
             dir.join("test.roughcut.toml"),
             false,
+            MetadataOverrides::default(),
             raw_wf,
             LiveCalibrationTable::default(),
         );
@@ -795,6 +906,7 @@ mod tests {
         let store = ConfigStore::from_dir(&dir);
         let mut state = AppState::new(store);
         let (session, analysis) = make_test_session(2);
+        let probe = make_test_probe(&session);
         let initial_resolved = state.build_resolved_config(false).expect("resolved");
         let raw_wf = WaveformOverview {
             bins: vec![WaveformBin::default(); 4],
@@ -802,15 +914,17 @@ mod tests {
             right_bins: vec![WaveformBin::default(); 4],
             total_frames: 1024,
             sample_rate: 48_000,
+            peak_abs: 0.0,
         };
         state.load_session_bundle(
             session,
-            None,
+            probe,
             0,
             analysis,
             initial_resolved,
             dir.join("test.roughcut.toml"),
             false,
+            MetadataOverrides::default(),
             raw_wf,
             LiveCalibrationTable::default(),
         );
@@ -829,6 +943,164 @@ mod tests {
         assert!(!cleared.tracks[&1].solo);
         assert!(!cleared.tracks[&2].solo);
         assert!(cleared.tracks[&2].mute);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_sidecar_metadata_preserved_and_applied_in_resolved_config() {
+        let dir = temp_config_dir("sidecar_meta");
+        let store = ConfigStore::from_dir(&dir);
+        store.init().expect("init store");
+        let mut state = AppState::new(store);
+        state.global_config.metadata.artist = Some("Global Artist".to_owned());
+        state.global_config.metadata.album = Some("Global Album".to_owned());
+        state.global_config.metadata.comment_prefix = Some("Global Comment".to_owned());
+        state.global_config.metadata.preserve_riff_chunks = true;
+
+        let (session, analysis) = make_test_session(2);
+        let probe = make_test_probe(&session);
+        let initial_resolved = state.build_resolved_config(false).expect("resolved");
+        let sidecar_path = dir.join("test_session.roughcut.toml");
+        let sidecar_meta = MetadataOverrides {
+            title: Some("Custom Session Title".to_owned()),
+            artist: Some("Sidecar Artist".to_owned()),
+            album: None,
+            bpm: Some(128.0),
+            comment_prefix: None,
+            preserve_riff_chunks: Some(false),
+        };
+        let raw_wf = WaveformOverview {
+            bins: vec![WaveformBin::default(); 4],
+            left_bins: vec![WaveformBin::default(); 4],
+            right_bins: vec![WaveformBin::default(); 4],
+            total_frames: 1024,
+            sample_rate: 48_000,
+            peak_abs: 0.0,
+        };
+        state.load_session_bundle(
+            session,
+            probe,
+            0,
+            analysis,
+            initial_resolved,
+            sidecar_path.clone(),
+            true,
+            sidecar_meta.clone(),
+            raw_wf,
+            LiveCalibrationTable::default(),
+        );
+
+        let resolved = state.build_resolved_config(false).expect("resolved with meta");
+        assert_eq!(resolved.metadata.title.as_deref(), Some("Custom Session Title"));
+        assert_eq!(resolved.metadata.artist.as_deref(), Some("Sidecar Artist"));
+        assert_eq!(resolved.metadata.album.as_deref(), Some("Global Album"));
+        assert_eq!(resolved.metadata.bpm, Some(128.0));
+        assert_eq!(
+            resolved.metadata.comment_prefix.as_deref(),
+            Some("Global Comment")
+        );
+        assert!(!resolved.metadata.preserve_riff_chunks);
+
+        let saved_path = state.save_sidecar().expect("save sidecar");
+        assert_eq!(saved_path, sidecar_path);
+        let reloaded = ConfigStore::load_sidecar(&saved_path)
+            .expect("load sidecar")
+            .expect("sidecar exists");
+        assert_eq!(reloaded.metadata, sidecar_meta);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_apply_setup_profile_returns_reload_and_reanalyze_effects() {
+        let dir = temp_config_dir("setup_effects");
+        let store = ConfigStore::from_dir(&dir);
+        store.init().expect("init store");
+
+        let setup_reanalyze = SetupProfile {
+            name: "hot-ag".to_owned(),
+            description: None,
+            auto_gain_target_dbfs: Some(-12.0),
+            subsonic_hpf_hz: Some(45.0),
+            tame_crest_threshold_db: Some(14.0),
+            include_silent_tracks: None,
+            tracks: vec![TrackOverride {
+                track_index: 1,
+                label: Some("Kick".to_owned()),
+                trim_db: Some(1.5),
+                pan: Some(-0.2),
+                tame: Some(true),
+                mute: Some(false),
+                solo: Some(false),
+            }],
+        };
+        store.save_setup(&setup_reanalyze).expect("save setup_reanalyze");
+
+        let setup_reload = SetupProfile {
+            name: "with-silent".to_owned(),
+            description: None,
+            auto_gain_target_dbfs: None,
+            subsonic_hpf_hz: None,
+            tame_crest_threshold_db: None,
+            include_silent_tracks: Some(true),
+            tracks: Vec::new(),
+        };
+        store.save_setup(&setup_reload).expect("save setup_reload");
+
+        let mut state = AppState::new(store);
+        let (session, analysis) = make_test_session(2);
+        let probe = make_test_probe(&session);
+        let initial_resolved = state.build_resolved_config(false).expect("resolved");
+        let raw_wf = WaveformOverview {
+            bins: vec![WaveformBin::default(); 4],
+            left_bins: vec![WaveformBin::default(); 4],
+            right_bins: vec![WaveformBin::default(); 4],
+            total_frames: 1024,
+            sample_rate: 48_000,
+            peak_abs: 0.0,
+        };
+        state.load_session_bundle(
+            session,
+            probe,
+            0,
+            analysis,
+            initial_resolved,
+            dir.join("test.roughcut.toml"),
+            false,
+            MetadataOverrides::default(),
+            raw_wf,
+            LiveCalibrationTable::default(),
+        );
+
+        let initial_auto_trim = state.session.as_ref().expect("session").tracks[0].auto_trim_db;
+
+        let effect1 = state
+            .apply_setup_profile(Some("hot-ag"))
+            .expect("apply hot-ag");
+        assert_eq!(effect1, SetupApplyEffect::ReanalyzePass1);
+        let sess = state.session.as_ref().expect("session");
+        assert_eq!(sess.tracks[0].name, "Kick");
+        assert!((sess.tracks[0].trim_db - 1.5).abs() < 1e-6);
+        assert!(
+            (sess.tracks[0].auto_trim_db - (initial_auto_trim + 6.0)).abs() < 0.25,
+            "expected ~+6 dB auto_trim_db change from -18 -> -12 dBFS, got {} -> {}",
+            initial_auto_trim,
+            sess.tracks[0].auto_trim_db
+        );
+
+        // Re-applying same thresholds only updates controls.
+        let effect2 = state
+            .apply_setup_profile(Some("hot-ag"))
+            .expect("reapply hot-ag");
+        assert_eq!(effect2, SetupApplyEffect::ControlsOnly);
+
+        // Changing include_silent_tracks requires ReloadSession without mutating current tracks.
+        let effect3 = state
+            .apply_setup_profile(Some("with-silent"))
+            .expect("apply with-silent");
+        assert_eq!(effect3, SetupApplyEffect::ReloadSession);
+        assert_eq!(state.session.as_ref().expect("session").tracks[0].name, "Kick");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

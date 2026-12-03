@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
 use std::sync::Arc;
 
 /// Maximum number of stems supported in the lock-free real-time mixer table.
-pub const MAX_LIVE_TRACKS: usize = 32;
+pub const MAX_LIVE_TRACKS: usize = 128;
 
 const RETIRE_OVERFLOW_CAP: usize = 8;
 
@@ -456,9 +456,6 @@ impl AudioCallbackProcessor {
             } else {
                 // `process_commands` checks `has_retire_capacity()` before popping slot-replacing commands.
                 debug_assert!(false, "retire overflow buffer exhausted");
-                if let Some(slot) = self.active.as_mut() {
-                    let _ = slot;
-                }
                 std::mem::forget(returned);
             }
         }
@@ -498,7 +495,7 @@ impl AudioCallbackProcessor {
                     }
                     self.telemetry.set_stream_info(
                         0,
-                        self.telemetry.snapshot().device_sample_rate,
+                        self.telemetry.device_sample_rate.load(Ordering::Relaxed),
                         false,
                     );
                     self.telemetry.clear_playback_meters();

@@ -46,7 +46,7 @@ impl FileOpenHub {
 }
 
 /// Returns `true` when the platform's native open dialog supports picking both audio files/packages
-/// (`.wav`, `.wv`, `.tp7`) and stem folders from one unified modal.
+/// (`.wav`, `.rf64`, `.wv`, `.tp7`) and stem folders from one unified modal.
 #[must_use]
 pub const fn supports_unified_session_picker() -> bool {
     cfg!(target_os = "macos")
@@ -70,7 +70,7 @@ pub fn is_selectable_session_path(path: &Path, is_dir: bool) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "tp7" | "wav" | "wv" | "flac"
+        "tp7" | "wav" | "rf64" | "wv"
     )
 }
 
@@ -92,7 +92,7 @@ pub fn normalize_session_open_path(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Opens the unified session picker (`.wav`, `.wv`, `.tp7` bundles, or stem folders on macOS;
+/// Opens the unified session picker (`.wav`, `.rf64`, `.wv`, `.tp7` bundles, or stem folders on macOS;
 /// audio files on non-macOS).
 #[must_use]
 pub fn pick_session_path() -> Option<PathBuf> {
@@ -104,7 +104,7 @@ pub fn pick_session_path() -> Option<PathBuf> {
     #[cfg(not(target_os = "macos"))]
     {
         rfd::FileDialog::new()
-            .add_filter("Audio Sessions", &["wav", "wv", "flac", "tp7"])
+            .add_filter("Audio Sessions", &["wav", "rf64", "wv", "tp7"])
             .pick_file()
             .map(normalize_session_open_path)
     }
@@ -297,11 +297,10 @@ fn percent_encode_uri_path(path: &Path) -> String {
 const MASTER_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon/roughcut-icon.png");
 const RUNTIME_ICON_SIZE: usize = 256;
 
-/// Returns the runtime 256x256 RGBA window/Dock icon decoded from the embedded master PNG,
-/// falling back to the procedural chassis icon if decoding fails.
+/// Returns the runtime 256x256 RGBA window/Dock icon decoded from the embedded master PNG.
 #[must_use]
 pub fn build_runtime_window_icon() -> egui::IconData {
-    decode_embedded_icon_256().unwrap_or_else(build_procedural_window_icon)
+    decode_embedded_icon_256().expect("embedded roughcut-icon.png must decode as RGBA PNG")
 }
 
 fn decode_embedded_icon_256() -> Option<egui::IconData> {
@@ -374,97 +373,6 @@ fn box_downsample_rgba(
         }
     }
     out
-}
-
-/// Procedurally renders a 128x128 RGBA industrial hardware chassis window/taskbar icon fallback.
-#[must_use]
-fn build_procedural_window_icon() -> egui::IconData {
-    const SIZE: usize = 128;
-    const CHASSIS: [f32; 3] = [20.0, 21.0, 24.0]; // #141518
-    const BEZEL: [f32; 3] = [43.0, 46.0, 54.0]; // #2B2E36
-    const SLASH: [f32; 3] = [255.0, 85.0, 0.0]; // #FF5500
-    const VU_AMBER: [f32; 3] = [245.0, 166.0, 35.0]; // #F5A623
-
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    let half = 63.5_f32;
-    let body_half = 51.5_f32;
-    let corner_r = 20.0_f32;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let px = x as f32 - half;
-            let py = y as f32 - half;
-
-            // Signed distance to rounded hardware chassis square.
-            let qx = px.abs() - (body_half - corner_r);
-            let qy = py.abs() - (body_half - corner_r);
-            let sd_chassis = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner_r;
-            let chassis_alpha = (0.5 - sd_chassis).clamp(0.0, 1.0);
-            if chassis_alpha <= 0.0 {
-                continue;
-            }
-
-            // Subtle anodized gradient + #2B2E36 machined bezel ring.
-            let shade = 1.0 + (-py / 160.0).clamp(-0.15, 0.15);
-            let mut rgb = [
-                CHASSIS[0] * shade,
-                CHASSIS[1] * shade,
-                CHASSIS[2] * shade,
-            ];
-
-            let bezel_band = (1.0 - (sd_chassis + 2.5).abs() / 2.0).clamp(0.0, 1.0);
-            rgb = blend_rgb(rgb, BEZEL, bezel_band * 0.9);
-
-            // Recessed inner bezel hairline.
-            let inner_band = (1.0 - (sd_chassis + 9.0).abs() / 1.1).clamp(0.0, 1.0);
-            rgb = blend_rgb(rgb, BEZEL, inner_band * 0.45);
-
-            // Rotated amber VU arc in the upper-right quadrant (centered around (-12, 16)).
-            let ax = px + 12.0;
-            let ay = py - 16.0;
-            let radius = ax.hypot(ay);
-            let angle = (-ay).atan2(ax); // 0 = right, +pi/2 = up
-            let arc_dist = (radius - 38.0).abs();
-            if angle > 0.12 && angle < 1.38 {
-                let core = (1.0 - (arc_dist - 1.5) / 1.8).clamp(0.0, 1.0);
-                let glow = (1.0 - arc_dist / 8.0).clamp(0.0, 1.0) * 0.25;
-                rgb = blend_rgb(rgb, VU_AMBER, (core + glow).clamp(0.0, 1.0));
-            }
-
-            // 45-degree glowing #FF5500 diagonal slash across the chassis.
-            let diag_dist = ((px + py) * std::f32::consts::FRAC_1_SQRT_2).abs();
-            let along_dist = ((px - py) * std::f32::consts::FRAC_1_SQRT_2).abs();
-            if along_dist < 42.0 {
-                let end_fade = ((42.0 - along_dist) / 3.0).clamp(0.0, 1.0);
-                let slash_core = (1.0 - (diag_dist - 3.6) / 1.6).clamp(0.0, 1.0) * end_fade;
-                let slash_glow =
-                    (1.0 - diag_dist / 13.0).clamp(0.0, 1.0).powf(2.0) * 0.42 * end_fade;
-                rgb = blend_rgb(rgb, SLASH, (slash_core + slash_glow).clamp(0.0, 1.0));
-            }
-
-            let idx = (y * SIZE + x) * 4;
-            rgba[idx] = rgb[0].round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 1] = rgb[1].round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 2] = rgb[2].round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 3] = (chassis_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-
-    egui::IconData {
-        rgba,
-        width: SIZE as u32,
-        height: SIZE as u32,
-    }
-}
-
-#[inline]
-fn blend_rgb(bg: [f32; 3], fg: [f32; 3], alpha: f32) -> [f32; 3] {
-    let inv = 1.0 - alpha;
-    [
-        bg[0] * inv + fg[0] * alpha,
-        bg[1] * inv + fg[1] * alpha,
-        bg[2] * inv + fg[2] * alpha,
-    ]
 }
 
 #[cfg(test)]
@@ -556,10 +464,18 @@ mod tests {
             false
         ));
         assert!(is_selectable_session_path(
-            Path::new("/tmp/session.wv"),
+            Path::new("/tmp/session.rf64"),
             false
         ));
         assert!(is_selectable_session_path(
+            Path::new("/tmp/session.RF64"),
+            false
+        ));
+        assert!(is_selectable_session_path(
+            Path::new("/tmp/session.wv"),
+            false
+        ));
+        assert!(!is_selectable_session_path(
             Path::new("/tmp/stem.flac"),
             false
         ));

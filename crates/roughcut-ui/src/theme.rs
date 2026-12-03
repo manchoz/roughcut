@@ -35,17 +35,8 @@ pub const TEXT_ENGRAVED: egui::Color32 = egui::Color32::from_rgb(0x8B, 0x90, 0x9
 /// Unified warm amber hardware accent (`#E09F3E`).
 pub const AMBER_LED: egui::Color32 = egui::Color32::from_rgb(0xE0, 0x9F, 0x3E);
 
-/// Luminous warm amber glow accent (`#FF6B1A`).
-pub const ACCENT_AMBER_GLOW: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x6B, 0x1A);
-
 /// Peak / clip LED red (`#EF4444`).
 pub const CLIP_RED: egui::Color32 = egui::Color32::from_rgb(0xEF, 0x44, 0x44);
-
-/// Raw silver-grey waveform fill (`#6E7379`).
-pub const RAW_WAVE_FILL: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x73, 0x79);
-
-/// Raw silver-grey waveform stroke (`#858B92`).
-pub const RAW_WAVE_STROKE: egui::Color32 = egui::Color32::from_rgb(0x85, 0x8B, 0x92);
 
 /// Machined dark metallic knob cap fill (`#2A2D33`).
 pub const KNOB_CAP_FILL: egui::Color32 = egui::Color32::from_rgb(0x2A, 0x2D, 0x33);
@@ -111,13 +102,6 @@ pub const fn flavor_accent(engine: FlavorEngine) -> egui::Color32 {
         FlavorEngine::Us2520 => egui::Color32::from_rgb(0x06, 0xB6, 0xD4),
         FlavorEngine::VcaBus => egui::Color32::from_rgb(0xA8, 0x55, 0xF7),
     }
-}
-
-/// Returns the dark brushed anodized fill color for an active Flavor toggle pill.
-#[must_use]
-pub fn flavor_pill_fill(engine: FlavorEngine) -> egui::Color32 {
-    let slate_base = egui::Color32::from_rgb(0x28, 0x2B, 0x32);
-    blend_color(slate_base, flavor_accent(engine), 0.24)
 }
 
 /// Linearly blends two opaque RGB colors (`t = 0.0` returns `a`, `t = 1.0` returns `b`).

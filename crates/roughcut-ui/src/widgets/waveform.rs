@@ -493,37 +493,26 @@ pub fn draw_empty_oscilloscope_grid(
     draw_stereo_scope_grid(painter, plot_rect, axis_rect, 1.0);
 }
 
-fn overview_max_abs(overview: &WaveformOverview) -> f32 {
-    let mut max_abs = 0.0_f32;
-    let bins_iter = if overview.left_bins.is_empty() && overview.right_bins.is_empty() {
-        overview.bins.iter().chain([].iter())
-    } else {
-        overview.left_bins.iter().chain(overview.right_bins.iter())
-    };
-    for bin in bins_iter {
-        if bin.max.is_finite() {
-            max_abs = max_abs.max(bin.max.abs());
-        }
-        if bin.min.is_finite() {
-            max_abs = max_abs.max(bin.min.abs());
-        }
-    }
-    max_abs
-}
-
 fn compute_display_peak_ceil(
     raw: &WaveformOverview,
     processed: Option<&WaveformOverview>,
     bypassed: bool,
     show_raw_outline: bool,
 ) -> f32 {
+    let peak_of = |overview: &WaveformOverview| -> f32 {
+        if overview.peak_abs.is_finite() {
+            overview.peak_abs
+        } else {
+            0.0
+        }
+    };
     let peak = if bypassed {
-        overview_max_abs(raw)
+        peak_of(raw)
     } else if show_raw_outline {
-        let proc_peak = processed.map_or(0.0, overview_max_abs);
-        overview_max_abs(raw).max(proc_peak)
+        let proc_peak = processed.map_or(0.0, peak_of);
+        peak_of(raw).max(proc_peak)
     } else {
-        processed.map_or_else(|| overview_max_abs(raw), overview_max_abs)
+        processed.map_or_else(|| peak_of(raw), peak_of)
     };
     peak.max(1.0).clamp(1.0, 6.0)
 }
@@ -1125,6 +1114,7 @@ mod tests {
             right_bins: Vec::new(),
             total_frames: 1024,
             sample_rate: 48_000,
+            peak_abs: 0.6,
         };
         assert!((compute_display_peak_ceil(&quiet, None, false, true) - 1.0).abs() < 1e-6);
 
@@ -1142,6 +1132,7 @@ mod tests {
             }],
             total_frames: 1024,
             sample_rate: 48_000,
+            peak_abs: 1.85,
         };
         assert!((compute_display_peak_ceil(&hot_raw, Some(&quiet), false, true) - 1.85).abs() < 1e-6);
         assert!(
@@ -1158,6 +1149,7 @@ mod tests {
             right_bins: Vec::new(),
             total_frames: 1024,
             sample_rate: 48_000,
+            peak_abs: 20.0,
         };
         assert!((compute_display_peak_ceil(&extreme, None, true, true) - 6.0).abs() < 1e-6);
     }

@@ -12,7 +12,7 @@ mod imp {
         NSAppleEventDescriptor, NSAppleEventManager, NSObject, NSObjectProtocol, NSString, NSURL,
     };
     use std::path::PathBuf;
-    use std::sync::{mpsc, Mutex, Once, OnceLock};
+    use std::sync::{mpsc, Mutex, OnceLock};
 
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {}
@@ -26,7 +26,7 @@ mod imp {
 
     static OPEN_TX: OnceLock<Mutex<Option<mpsc::Sender<PathBuf>>>> = OnceLock::new();
     static REPAINT_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
-    static INSTALL_ONCE: Once = Once::new();
+    static HANDLER_PTR: OnceLock<usize> = OnceLock::new();
 
     define_class!(
         // SAFETY:
@@ -61,35 +61,42 @@ mod imp {
         }
     }
 
+    fn register_apple_event_handler() {
+        // Only register with `NSAppleEventManager` when running on the macOS main thread.
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+
+        let handler_ptr = *HANDLER_PTR.get_or_init(|| {
+            let handler = OpenDocumentsHandler::new();
+            Retained::into_raw(handler) as usize
+        });
+        // SAFETY: `HANDLER_PTR` is initialized once on the main thread via `Retained::into_raw`
+        // and remains valid for the lifetime of the process.
+        let handler = unsafe { &*(handler_ptr as *const OpenDocumentsHandler) };
+        let manager = NSAppleEventManager::sharedAppleEventManager();
+        let selector = sel!(handleOpenDocumentsEvent:withReplyEvent:);
+        // SAFETY: `handler` implements `handleOpenDocumentsEvent:withReplyEvent:` with the
+        // two-object signature expected by `NSAppleEventManager`, and `HANDLER_PTR` keeps
+        // the single retained instance alive for the lifetime of the process.
+        unsafe {
+            let _: () = msg_send![
+                &*manager,
+                setEventHandler: handler,
+                andSelector: selector,
+                forEventClass: K_CORE_EVENT_CLASS,
+                andEventID: K_AE_OPEN_DOCUMENTS
+            ];
+        }
+    }
+
     pub fn install_open_documents_handler(tx: mpsc::Sender<PathBuf>) {
         let cell = OPEN_TX.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = cell.lock() {
             *guard = Some(tx);
         }
 
-        // Only register with `NSAppleEventManager` when running on the macOS main thread.
-        if MainThreadMarker::new().is_none() {
-            return;
-        }
-
-        INSTALL_ONCE.call_once(|| {
-            let handler = OpenDocumentsHandler::new();
-            let manager = NSAppleEventManager::sharedAppleEventManager();
-            let selector = sel!(handleOpenDocumentsEvent:withReplyEvent:);
-            // SAFETY: `handler` implements `handleOpenDocumentsEvent:withReplyEvent:` with the
-            // two-object signature expected by `NSAppleEventManager`, and we retain `handler`
-            // for the lifetime of the process via `mem::forget`.
-            unsafe {
-                let _: () = msg_send![
-                    &*manager,
-                    setEventHandler: &*handler,
-                    andSelector: selector,
-                    forEventClass: K_CORE_EVENT_CLASS,
-                    andEventID: K_AE_OPEN_DOCUMENTS
-                ];
-            }
-            std::mem::forget(handler);
-        });
+        register_apple_event_handler();
     }
 
     pub fn set_repaint_context(ctx: egui::Context) {
@@ -97,6 +104,8 @@ mod imp {
         if let Ok(mut guard) = cell.lock() {
             *guard = Some(ctx);
         }
+
+        register_apple_event_handler();
     }
 
     fn handle_apple_event(event: &NSAppleEventDescriptor) {
@@ -216,7 +225,7 @@ mod imp {
         // SAFETY: `+[NSOpenPanel openPanel]` is invoked on the main thread and returns a retained panel.
         let panel: Retained<AnyObject> = unsafe { msg_send![panel_cls, openPanel] };
         let title = NSString::from_str("Open Session");
-        let message = NSString::from_str("Select a .wav, .wv, .tp7 bundle, or stem folder");
+        let message = NSString::from_str("Select a .wav, .rf64, .wv, .tp7 bundle, or stem folder");
         let delegate = OpenPanelDelegate::new();
         let nil_delegate: Option<&AnyObject> = None;
 
@@ -277,7 +286,7 @@ pub fn set_repaint_context(ctx: egui::Context) {
     imp::set_repaint_context(ctx);
 }
 
-/// Opens a unified macOS `NSOpenPanel` allowing `.wav`, `.wv`, `.flac`, `.tp7` bundles,
+/// Opens a unified macOS `NSOpenPanel` allowing `.wav`, `.rf64`, `.wv`, `.tp7` bundles,
 /// and stem directories in one modal.
 pub fn pick_session_path() -> Option<PathBuf> {
     imp::pick_session_path()

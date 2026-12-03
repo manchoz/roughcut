@@ -21,9 +21,9 @@ use crate::config::{
 };
 use crate::dsp::{
     limit_normalized_stereo, normalize_stereo_lufs, prepare_session_owned_with_progress,
-    prepare_session_with_progress, render_master_bus_with_progress, DspError, FinalizerReport,
-    MasterBusRender, MasteringFlavor, PipelineOptions, PreparedSession, SessionAnalysis,
-    StereoSumMetrics, OFFLINE_LOOKAHEAD_MS,
+    render_master_bus_streaming_with_progress, render_master_bus_with_progress, DspError,
+    FinalizerReport, MasterBusRender, MasteringFlavor, PipelineOptions, PreparedSession,
+    SessionAnalysis, StereoSumMetrics, OFFLINE_LOOKAHEAD_MS,
 };
 use crate::ingest::{MultitrackSession, PreservedRiffChunk, SessionMetadata};
 use crate::progress::{emit_progress, ProgressCallback, ProgressEvent, ProgressStage};
@@ -276,9 +276,10 @@ fn collect_unique_formats(config: &ResolvedConfig) -> Result<Vec<ExportFormat>, 
     Ok(formats)
 }
 
-/// Runs Pass 1 + Pass 2 + multi-format export for `session`.
-pub fn export_session(
+/// Runs Pass 1 (reusing `existing_analysis` if provided) + streaming Pass 2 + multi-format export for `session`.
+pub fn export_session_with_analysis(
     session: &MultitrackSession,
+    existing_analysis: Option<&SessionAnalysis>,
     flavor: &mut dyn MasteringFlavor,
     config: &ResolvedConfig,
     options: &ExportOptions,
@@ -289,12 +290,25 @@ pub fn export_session(
     pipeline_opts.bypass = options.bypass;
 
     let progress = options.progress.as_ref();
-    let prepared = prepare_session_with_progress(session, &pipeline_opts, progress)?;
     let ctx = ExportSessionContext::from_session(session);
-    let sr = prepared.sample_rate;
-    let bus = render_master_bus_with_progress(&prepared, flavor, &pipeline_opts, progress)?;
-    drop(prepared);
-    finish_export_from_bus(&ctx, sr, bus, config, options)
+    let bus = render_master_bus_streaming_with_progress(
+        session,
+        existing_analysis,
+        flavor,
+        &pipeline_opts,
+        progress,
+    )?;
+    finish_export_from_bus(&ctx, session.metadata.sample_rate, bus, config, options)
+}
+
+/// Runs Pass 1 + Pass 2 + multi-format export for `session`.
+pub fn export_session(
+    session: &MultitrackSession,
+    flavor: &mut dyn MasteringFlavor,
+    config: &ResolvedConfig,
+    options: &ExportOptions,
+) -> Result<ExportReport, ExportError> {
+    export_session_with_analysis(session, None, flavor, config, options)
 }
 
 /// Consumes `session`, runs in-place Pass 1 + Pass 2, drops stem buffers before finalizing, and exports all configured formats.

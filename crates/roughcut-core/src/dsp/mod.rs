@@ -33,8 +33,9 @@ pub use master_macros::{
 pub use pipeline::{
     prepare_session, prepare_session_owned, prepare_session_owned_with_progress,
     prepare_session_with_progress, process_prepared_session, process_session,
-    process_session_with_progress, render_master_bus, render_master_bus_with_progress,
-    MasterBusProcessor, MasterBusRender, PipelineOptions, PipelineOutput, PreparedSession,
+    process_session_with_progress, render_master_bus, render_master_bus_streaming_with_progress,
+    render_master_bus_with_progress, MasterBusProcessor, MasterBusRender, PipelineOptions,
+    PipelineOutput, PreparedSession,
 };
 pub use precondition::{
     balance_gains_stereo, pan_gains_mono, precondition_stems_in_place, precondition_stems_parallel,
@@ -43,7 +44,8 @@ pub use precondition::{
 pub use preview::{
     compute_live_calibration, compute_processed_waveform_overview,
     compute_processed_waveform_overview_streaming, compute_raw_waveform_overview,
-    flavor_engine_from_index, flavor_engine_index, LiveCalibrationTable, LiveChannelStrip,
+    find_stem_analysis, flavor_engine_from_index, flavor_engine_index,
+    live_track_params_from_resolved, LiveCalibrationTable, LiveChannelStrip,
     LivePreviewFrameParams, LiveTrackParams, PreviewDspGraph, PreviewTelemetrySnapshot,
     StereoCubicResampler, WaveformBin, WaveformOverview,
 };

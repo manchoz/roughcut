@@ -442,6 +442,10 @@ fn sidecar_path_resolution_and_persistence() {
         PathBuf::from("/jams/take03.roughcut.toml")
     );
     assert_eq!(
+        ConfigStore::sidecar_path_for_source(Path::new("/jams/jam.rf64")),
+        PathBuf::from("/jams/jam.roughcut.toml")
+    );
+    assert_eq!(
         ConfigStore::sidecar_path_for_source(Path::new("/jams/session01.tp7")),
         PathBuf::from("/jams/session01.roughcut.toml")
     );

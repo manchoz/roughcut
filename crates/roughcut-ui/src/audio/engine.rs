@@ -9,9 +9,9 @@ use cpal::{
     SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
 };
 use roughcut_core::config::ResolvedConfig;
-use roughcut_core::dsp::analysis::{SessionAnalysis, StemAnalysis};
+use roughcut_core::dsp::analysis::SessionAnalysis;
 use roughcut_core::dsp::preview::{
-    LiveCalibrationTable, LiveTrackParams, PreviewDspGraph, StereoCubicResampler,
+    LiveCalibrationTable, PreviewDspGraph, StereoCubicResampler,
 };
 use roughcut_core::ingest::MultitrackSession;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -319,28 +319,8 @@ impl AudioEngine {
         self.shared.set_macros(config.macros);
         self.shared.set_ceiling_dbtp(ceiling_dbtp);
 
-        let initial_tracks: Vec<LiveTrackParams> = session
-            .tracks
-            .iter()
-            .enumerate()
-            .map(|(idx, track)| {
-                let cfg = config.tracks.get(&track.track_index);
-                let stem_analysis = find_stem_analysis(analysis, idx, track.track_index);
-                let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
-                let auto_tame = !is_silent && stem_analysis.is_some_and(|a| a.auto_tame_recommended);
-                LiveTrackParams {
-                    trim_db: cfg.map_or(0.0, |c| c.trim_db),
-                    pan: cfg.map_or(0.0, |c| c.pan),
-                    tame: if is_silent {
-                        false
-                    } else {
-                        cfg.and_then(|c| c.tame).unwrap_or(auto_tame)
-                    },
-                    mute: cfg.is_some_and(|c| c.mute),
-                    solo: cfg.is_some_and(|c| c.solo),
-                }
-            })
-            .collect();
+        let initial_tracks =
+            roughcut_core::dsp::live_track_params_from_resolved(session, analysis, config);
         self.shared.set_tracks(&initial_tracks);
     }
 
@@ -488,18 +468,6 @@ struct StreamSelection {
     preferred_config: StreamConfig,
     format: SampleFormat,
     actual_sr: u32,
-}
-
-fn find_stem_analysis(
-    analysis: &SessionAnalysis,
-    idx: usize,
-    track_index: usize,
-) -> Option<&StemAnalysis> {
-    analysis
-        .stems
-        .get(idx)
-        .filter(|s| s.track_index == track_index)
-        .or_else(|| analysis.stems.iter().find(|s| s.track_index == track_index))
 }
 
 fn is_supported_sample_format(format: SampleFormat) -> bool {

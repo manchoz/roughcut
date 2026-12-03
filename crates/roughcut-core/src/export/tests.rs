@@ -809,3 +809,130 @@ fn export_session_owned_matches_borrowed_and_cover_reflects_finalized_audio() {
         "exported cover should differ from un-normalized/untrimmed master bus cover"
     );
 }
+
+#[test]
+fn export_session_with_analysis_matches_owned_bit_for_bit() {
+    let dir = TempDirGuard::new("with_analysis_parity");
+    let sr = 48_000u32;
+    let frames = (sr as f32 * 0.8) as usize;
+
+    let mono_stem: Vec<f32> = (0..frames)
+        .map(|i| {
+            let t = i as f32 / sr as f32;
+            0.30 * (2.0 * PI * 110.0 * t).sin() + 0.15 * (2.0 * PI * 440.0 * t).sin()
+        })
+        .collect();
+    let stereo_l: Vec<f32> = (0..frames)
+        .map(|i| 0.25 * (2.0 * PI * 330.0 * i as f32 / sr as f32).sin())
+        .collect();
+    let stereo_r: Vec<f32> = (0..frames)
+        .map(|i| 0.25 * (2.0 * PI * 550.0 * i as f32 / sr as f32).sin())
+        .collect();
+
+    let session = MultitrackSession {
+        source_path: dir.path().join("multi.tp7"),
+        source_kind: SourceKind::Tp7Bundle,
+        name: "multi_parity".to_owned(),
+        metadata: SessionMetadata {
+            sample_rate: sr,
+            bit_depth: 24,
+            num_frames: frames,
+            bpm_acid: None,
+            bpm_detected: None,
+            bwf: None,
+            cue_markers: Vec::new(),
+            raw_riff_chunks: Vec::new(),
+        },
+        tracks: vec![
+            StemTrack {
+                track_index: 1,
+                source_channels: (1, 1),
+                name: "Bass".to_owned(),
+                audio: StemChannels::Mono(mono_stem),
+                is_silent: false,
+            },
+            StemTrack {
+                track_index: 2,
+                source_channels: (2, 3),
+                name: "Keys".to_owned(),
+                audio: StemChannels::Stereo([stereo_l, stereo_r]),
+                is_silent: false,
+            },
+        ],
+    };
+
+    let store = crate::config::ConfigStore::from_dir(dir.path().join("cfg"));
+    let make_cfg = |out_dir: PathBuf| {
+        store
+            .resolve_effective(
+                None,
+                &RuntimeOverrides {
+                    flavor: Some("brit-70".to_owned()),
+                    export: crate::config::ExportOverrides {
+                        formats: Some(vec![ExportFormat::Wav, ExportFormat::Flac]),
+                        output_mode: Some(crate::config::OutputDirectoryMode::Custom),
+                        output_dir: Some(out_dir),
+                        trim_silence: Some(false),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("resolve config")
+    };
+    let cfg_reused = make_cfg(dir.path().join("reused"));
+    let cfg_owned = make_cfg(dir.path().join("owned"));
+
+    let analysis = crate::dsp::analyze_session(
+        &session,
+        cfg_reused.auto_gain_target_dbfs,
+        cfg_reused.tame_crest_threshold_db,
+    );
+
+    let opts = ExportOptions {
+        bypass: false,
+        date_override: Some("2026-11-18".to_owned()),
+        progress: None,
+    };
+
+    let mut flavor_reused = create_flavor(cfg_reused.flavor_engine);
+    let report_reused = export_session_with_analysis(
+        &session,
+        Some(&analysis),
+        flavor_reused.as_mut(),
+        &cfg_reused,
+        &opts,
+    )
+    .expect("export_session_with_analysis");
+
+    let mut flavor_owned = create_flavor(cfg_owned.flavor_engine);
+    let report_owned = export_session_owned(session, flavor_owned.as_mut(), &cfg_owned, &opts)
+        .expect("export_session_owned");
+
+    assert_eq!(report_reused.analysis, report_owned.analysis);
+    assert_eq!(report_reused.sum_metrics, report_owned.sum_metrics);
+    assert_eq!(
+        report_reused.auto_calibrate_gain_db,
+        report_owned.auto_calibrate_gain_db
+    );
+    assert_eq!(report_reused.max_flavor_gr_db, report_owned.max_flavor_gr_db);
+    assert_eq!(report_reused.avg_flavor_gr_db, report_owned.avg_flavor_gr_db);
+    assert_eq!(report_reused.artifacts.len(), report_owned.artifacts.len());
+
+    for (reused_art, owned_art) in report_reused
+        .artifacts
+        .iter()
+        .zip(report_owned.artifacts.iter())
+    {
+        assert_eq!(reused_art.format, owned_art.format);
+        assert_eq!(reused_art.bytes_written, owned_art.bytes_written);
+        assert_eq!(reused_art.final_frames, owned_art.final_frames);
+        assert_eq!(reused_art.finalizer, owned_art.finalizer);
+        assert_eq!(
+            fs::read(&reused_art.path).expect("read reused artifact"),
+            fs::read(&owned_art.path).expect("read owned artifact"),
+            "artifact bytes mismatch for {}",
+            reused_art.format
+        );
+    }
+}

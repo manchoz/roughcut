@@ -236,7 +236,7 @@ fn normalize_tp7_manifest_path(source: &Path) -> &Path {
 }
 
 fn session_stem_for_path(path: &Path) -> String {
-    let has_audio_ext = ["tp7", "wv", "wav", "flac"]
+    let has_audio_ext = ["tp7", "wv", "wav", "rf64", "flac"]
         .iter()
         .any(|ext| has_extension_icase(path, ext));
 

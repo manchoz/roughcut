@@ -230,7 +230,7 @@ cargo run --release -p roughcut-ui -- path/to/session.tp7
 * **Progressive Oscilloscope:** Renders the processed waveform progressively left-to-right on flavor/macro/stem changes with headroom-safe vertical scaling and a Flavor-accented edge gradient. Toggle **`RAW`** in the transport footer to show/hide the pre-processed reference outline, click **`PK 1`–`PK 3`** to jump to the top energy peaks, or drag across the waveform to set a loop region.
 * **Master Bus & VU Meter:** Select one of the 5 flavors in the top header (`SWISS 71`, `TUBE 60`, `BRIT 70`, `US 2520`, `VCA BUS`), dial **`DRIVE`**, **`GLUE`**, **`TONE`**, and **`WIDTH`**, and watch live bus compression on the backlit **`GAIN REDUCTION`** VU meter (hover for exact numeric GR, limiter, peak L/R, and ceiling telemetry).
 * **Stems Panel:** Adjust per-stem **`TRIM`**, **`PAN`**, **`TAME`**, **`M`** (Mute), and **`S`** (Solo). Strict solo semantics apply—muting the only soloed stem produces silence rather than unmuting other stems.
-* **Render Panel:** Toggle one or more output formats (`WAV`, `FLAC`, `MP3 HQ`, `MP3 CHAT`, `MP3 LIGHT`, `AAC`), set optional silence trimming or a lossy `--max-size` cap, and click **`RENDER`**.
+* **Render Panel:** Toggle one or more output formats via the 5 bottom-deck pills (`WAV`, `FLAC`, `320`, `CHAT`, `AAC`) plus `MP3 Light (~128 kbps)` in the **`AUDIO`** utility menu, configure silence trimming or a lossy `--max-size` cap, and click **`RENDER`**.
 
 ### Keyboard Shortcuts
 
