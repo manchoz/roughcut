@@ -1,17 +1,23 @@
 ---
 name: roughcut-audition
 description: >-
-  Inspect real multitrack audio inputs, render calibrated 24-bit audition WAVs
-  in release mode via roughcut-cli or parallel multi-flavor audition_flavors, and
-  run the full Cargo feature/trademark verification suite. Use when auditioning
-  real .wav/.wv/.tp7/stem inputs or checking a milestone.
+  Probe or inspect real multitrack audio inputs, render calibrated 24-bit
+  audition WAVs or multi-format exports (--out, --max-size, --only) in release
+  mode via roughcut-cli or parallel audition_flavors, and run the full Cargo
+  feature/trademark verification suite. Use when auditioning real
+  .wav/.wv/.tp7/stem inputs or checking a milestone.
 ---
 
 # Rough/Cut CLI Audition & Verification
 
 Always pass `--release` when auditioning real multi-minute multitrack files; unoptimized debug DSP runs ~30–60× slower.
 
-## 1. Inspect Session Levels & Calibration (No Audio Written)
+## 1a. Fast Header-Only Probe (Zero Audio Decoding)
+```bash
+cargo run --release -p roughcut-cli -- "<INPUT_PATH>" --probe
+```
+
+## 1b. Inspect Session Levels & Calibration (No Audio Written)
 Run Pass 1 stem analysis and Pass 2 Auto-Calibrate reporting on any supported source (`.wav`, `.rf64`, `.wv`, `.tp7/`, or stem directory):
 
 ```bash
@@ -34,6 +40,15 @@ cargo run --release -p roughcut-cli -- "<INPUT_PATH>" --bypass \
 
 Optional flags: `--setup <NAME>`, `--mono-channels` (split >2 ch interleaved `.wav`/`.wv` into mono stems), `--include-silent`.
 
+## 2b. Multi-Format Export & Size-Cap Audition (`roughcut-cli`)
+`--out` conflicts with `--preview-wav`. Omitting `--out`, `--inspect`, `--probe`, `--preview-wav`, and `--save-session` exports using saved sidecar settings (`--save-session` without `--out` writes the sidecar only):
+
+```bash
+# Export FLAC + chat MP3 capped at 10 MB with authoritative track selection
+cargo run --release -p roughcut-cli -- "<INPUT_PATH>" \
+  --flavor swiss-71 --only 1,2 --out flac,mp3-chat --max-size 10 --out-dir out/audition
+```
+
 ## 3. Batch A/B Audition All 5 Flavors + Bypass in Parallel (`audition_flavors`)
 Runs Pass 1 once in-place (`prepare_session_owned`) and renders `bypass.wav`, `swiss71.wav`, `tube60.wav`, `brit70.wav`, `us2520.wav`, and `vcabus.wav` in parallel via `rayon`, printing live stage progress and a final LUFS / True Peak table:
 
@@ -52,5 +67,6 @@ cargo check --workspace \
   && cargo test --workspace \
   && cargo check -p roughcut-core --no-default-features \
   && cargo check -p roughcut-core --features native-lzma \
-  && ! rg -i '\b(nagra|neve|ssl|api)\b' crates/
+  && ! rg -i '\b(nagra|neve|ssl|api)\b' crates/ \
+  && git status --short
 ```

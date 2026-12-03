@@ -10,7 +10,7 @@ Before writing or modifying code, consult the frozen specification baseline in `
 
 ## 2. Hard Architectural & Hygiene Rules
 
-- **License Standard (`MPL-2.0`):** Set `license = "MPL-2.0"` in `[workspace.package]` in the root `Cargo.toml` and inherit `license.workspace = true` across all workspace crates (`roughcut-core`, `roughcut-cli`, `roughcut-ui`). Keep `mp3lame-encoder` behind a default-on `mp3` Cargo feature in `roughcut-core` for clean LGPL-2.0+ compliance.
+- **License Standard (`MPL-2.0`):** Set `license = "MPL-2.0"` in `[workspace.package]` in the root `Cargo.toml` and inherit `license.workspace = true` across all workspace crates (`roughcut-core`, `roughcut-cli`, `roughcut-ui`). Keep `mp3lame-encoder` and `id3` behind the default-on `mp3` Cargo feature in `roughcut-core` (`#[cfg(feature = "mp3")]` on MP3/ID3 tests too) for clean LGPL-2.0+ compliance.
 - **Crate Isolation:** `roughcut-core` MUST NEVER depend on `egui`, `eframe`, `wgpu`, `cpal`, `rfd`, or any windowing/OS audio crate.
 - **Trademark Hygiene:** Zero third-party commercial brand names (Nagra, Neve, API, SSL, etc.) in code identifiers, UI labels, CLI flags, preset IDs, or metadata tags. Use `swiss-71`, `tube-60`, `brit-70`, `us-2520`, `vca-bus`.
 - **Precision Policy:** Audio sample buffers are `f32`; all IIR/SVF filter state registers (`s1`, `s2`), DC blockers, and envelope accumulators MUST use `f64` with subnormal flushing (`|s| < 1e-30 -> 0.0`).
@@ -30,13 +30,18 @@ Before writing or modifying code, consult the frozen specification baseline in `
    - Handle positional CLI args, `egui` `dropped_files`, and macOS `NSAppleEventManager` `'aevt'`/`'odoc'` events via a single `mpsc::Receiver<PathBuf>`.
 5. **Untrusted Header & Probe Hygiene (`ingest/`):**
    - Cap `Vec::with_capacity` hints and `.tp7/` silent zero-fills against safety limits (`MAX_PREALLOC_FRAMES`, `MAX_ZERO_FILL_FRAMES`), call `shrink_to_fit()` on decoded channel `Vec<f32>` buffers after EOF to drop power-of-two doubling slack on long sessions, and clamp RF64 `ds64.sample_count` by actual `data` bytes on full-stream reads.
-   - Keep `probe()` header-only (e.g., 42-byte FLAC `STREAMINFO`); never read entire audio files into memory just to inspect metadata.
+   - Keep `probe()` header-only (e.g., 42-byte FLAC `STREAMINFO`); never read entire audio files into memory just to inspect metadata. Delegate `probe()` to `probe_session()` and share channel-cursor (`next_ch_cursor`) and `.tp7/` manifest/track naming helpers with `load()` so probe metadata cannot drift from full loads.
 6. **Live DSP Continuity, Gating & Mixer Semantics (`dsp/`):**
    - Never bypass IIR/SVF `.process()` calls at neutral gain (`0.0 dB` / `1.0`), or stale `s1`/`s2` states will click/ring on parameter changes; snap coefficients to exact unity and keep filters running.
    - Never duplicate universal pipeline stages (e.g., `WidthBassMono` `130 Hz` LR4) inside individual flavors; snap every flavor's `glue_smoother.step()` to exact `0.0` (`target_glue == 0.0 && raw_g < 1e-6`), and keep nonlinear bias/waveshaper transitions smooth (`tanh`, not discontinuous `sign` steps fed into differentiators) while preserving `1.000000` origin slope.
    - Gate live power/loudness-match trackers (e.g., `LoudnessMatchedBypass`) at `-55 dBFS` active power so gain holds steady across silence gaps instead of ramping toward `+24 dB`.
    - Compute `any_solo` strictly from `c.solo` (never `c.solo && !c.mute`) so muting the only soloed track produces silence rather than unmuting other tracks; Pass 2 (`process_prepared_session`) MUST treat empty active stems with `num_frames > 0` as silence rather than `EmptyInput`.
    - Stream full-session raw-sum analysis in `hop_frames` chunks rather than allocating full-length stereo `Vec`s, reuse Pass 1 via `prepare_session_owned` + `process_prepared_session` (in-place preconditioning) and `rayon` parallelism across independent Pass 2 renders, short-circuit idle below-knee dynamics before transcendentals (`log10`, `exp_m1`, `powf`), and keep `[profile.dev.package."*"] opt-level = 2` in root `Cargo.toml`.
+7. **Export Codecs, Memory & CLI Session Semantics (`export/`, `roughcut-cli/`):**
+   - **MP3 framing:** Serialize `id3::Tag` once in memory before `compute_max_size_bitrate_kbps`, write `id3_bytes` ahead of audio when `encoder.id3v2_tag_size() == 0`, and overwrite LAME's placeholder Xing/Info frame (`&mp3_bytes[skip_end..]`) rather than duplicating it. When parsing Xing `stream_bytes`, check `flags & 0x01` (`FRAMES_FLAG`) before reading `BYTES_FLAG (0x02)`.
+   - **AAC `--max-size` enforcement:** Include MP4 `moov`/`stsz` overhead (`(duration_sec * 256.0).ceil()`) in `estimated_meta_bytes`, bypass macOS `aac_at` (`&["aac"]`) when `max_size_mb.is_some()` and `bitrate_kbps < 80`, verify post-encode `cap_bytes` with one `0.88x` retry on `&["aac"]`, and delete oversized MP3/AAC files before returning `ExportError::MaxSizeTooSmall`.
+   - **Peak-RAM & cover art ordering:** Use `export_session_owned` + `prepare_session_owned_with_progress`, `drop(prepared)` immediately after `render_master_bus_with_progress`, stream 24-bit WAV (`quantize_stereo_24bit_tpdf_bytes`) and MP3 sanitization in `16_384`-frame chunks, and render cover art from the finalized (trimmed, LUFS-normalized, TP-limited) master.
+   - **CLI session & progress hygiene:** Keep `--only` authoritative over persisted sidecar/setup solos (clearing prior `solo` entries, pruning all-`None` overrides, and clearing `mute` on `--only` tracks unless also in `--exclude`), keep `--preview-wav` conflicting with `--out`, and use `thread::park_timeout`/`unpark` + `println_stderr` so warnings never stop the spinner.
 
 ## 4. Verification Loop (Mandatory Per Milestone)
 
