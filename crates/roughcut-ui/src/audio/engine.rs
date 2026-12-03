@@ -1,0 +1,663 @@
+//! Real-time `cpal` output stream management and sample-rate bridge (`AGENTS.md` §3.3).
+
+use crate::audio::shared::{
+    AudioCallbackProcessor, AudioCommand, AudioSharedParams, AudioTelemetry, LoadedAudioSlot,
+};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{
+    BufferSize, FromSample, SampleFormat, SampleRate, SizedSample, Stream, StreamConfig,
+    SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
+};
+use roughcut_core::config::ResolvedConfig;
+use roughcut_core::dsp::analysis::{SessionAnalysis, StemAnalysis};
+use roughcut_core::dsp::preview::{
+    LiveCalibrationTable, LiveTrackParams, PreviewDspGraph, StereoCubicResampler,
+};
+use roughcut_core::ingest::MultitrackSession;
+use rtrb::{Consumer, Producer, RingBuffer};
+use std::sync::Arc;
+
+const CMD_RING_CAPACITY: usize = 64;
+const RETIRE_RING_CAPACITY: usize = 64;
+const DEFAULT_FALLBACK_SR: u32 = 48_000;
+const PREFERRED_BUFFER_FRAMES: u32 = 256;
+
+type OpenedAudioStream = (Stream, Producer<AudioCommand>, Consumer<Box<LoadedAudioSlot>>);
+
+/// Enumerated audio output device descriptor for UI device selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Real-time audio engine owning the `cpal` host, output stream, and lock-free IPC channels.
+pub struct AudioEngine {
+    host: cpal::Host,
+    stream: Option<Stream>,
+    selected_device_name: Option<String>,
+    active_device_name: Option<String>,
+    device_sr: u32,
+    session_sr: u32,
+    shared: Arc<AudioSharedParams>,
+    telemetry: Arc<AudioTelemetry>,
+    cmd_tx: Producer<AudioCommand>,
+    retired_rx: Consumer<Box<LoadedAudioSlot>>,
+    last_error: Option<String>,
+    last_loop: Option<(usize, usize)>,
+}
+
+impl AudioEngine {
+    /// Initializes the real-time audio engine, opening the default output device if available.
+    ///
+    /// Headless or CI environments without audio hardware succeed cleanly with `last_error` set.
+    #[must_use]
+    pub fn new() -> Self {
+        let host = cpal::default_host();
+        let shared = Arc::new(AudioSharedParams::new());
+        let telemetry = Arc::new(AudioTelemetry::new());
+        let (cmd_tx, _cmd_rx) = RingBuffer::new(CMD_RING_CAPACITY);
+        let (_retired_tx, retired_rx) = RingBuffer::new(RETIRE_RING_CAPACITY);
+
+        let mut engine = Self {
+            host,
+            stream: None,
+            selected_device_name: None,
+            active_device_name: None,
+            device_sr: 0,
+            session_sr: 0,
+            shared,
+            telemetry,
+            cmd_tx,
+            retired_rx,
+            last_error: None,
+            last_loop: None,
+        };
+
+        if let Err(err) = engine.open_stream(DEFAULT_FALLBACK_SR) {
+            engine.last_error = Some(err);
+            engine.telemetry.set_stream_error(true);
+        }
+
+        engine
+    }
+
+    /// Returns the shared lock-free parameter block read by the audio callback.
+    #[must_use]
+    pub fn shared(&self) -> &Arc<AudioSharedParams> {
+        &self.shared
+    }
+
+    /// Returns the shared lock-free telemetry block populated by the audio callback.
+    #[must_use]
+    pub fn telemetry(&self) -> &Arc<AudioTelemetry> {
+        &self.telemetry
+    }
+
+    /// Returns the most recent device or stream error, if any.
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Returns the currently active `cpal` output device name, if a stream is open.
+    #[must_use]
+    pub fn active_device_name(&self) -> Option<&str> {
+        self.active_device_name.as_deref()
+    }
+
+    /// Returns the user-selected output device name (`None` means system default).
+    #[must_use]
+    pub fn selected_device_name(&self) -> Option<&str> {
+        self.selected_device_name.as_deref()
+    }
+
+    /// Lists available audio output devices, placing the system default first.
+    #[must_use]
+    pub fn list_output_devices(&self) -> Vec<AudioOutputDeviceInfo> {
+        let default_name = self
+            .host
+            .default_output_device()
+            .and_then(|dev| dev.name().ok());
+
+        let mut devices = Vec::new();
+        if let Ok(iter) = self.host.output_devices() {
+            for dev in iter {
+                if let Ok(name) = dev.name() {
+                    let is_default = default_name.as_deref() == Some(name.as_str());
+                    devices.push(AudioOutputDeviceInfo { name, is_default });
+                }
+            }
+        }
+
+        devices.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        devices
+    }
+
+    /// Drops any retired [`LoadedAudioSlot`] objects safely on the UI thread.
+    pub fn drain_retired(&mut self) {
+        while let Ok(slot) = self.retired_rx.pop() {
+            drop(slot);
+        }
+    }
+
+    /// Pre-allocates the 5-flavor DSP graph off-thread, ensures an optimal output stream,
+    /// and transfers ownership to the real-time audio callback without allocations.
+    pub fn load_session(
+        &mut self,
+        session: Arc<MultitrackSession>,
+        analysis: &SessionAnalysis,
+        calibration: LiveCalibrationTable,
+        config: &ResolvedConfig,
+        ceiling_dbtp: f32,
+        initial_frame: usize,
+    ) -> Result<(), String> {
+        self.drain_retired();
+
+        let session_sr = session.metadata.sample_rate.max(1);
+        self.session_sr = session_sr;
+        self.sync_shared_from_config(&session, analysis, config, ceiling_dbtp);
+
+        let needs_reopen = self.should_reopen_stream(session_sr);
+        if needs_reopen {
+            if let Err(err) = self.open_stream(session_sr) {
+                self.last_error = Some(err.clone());
+                self.telemetry.set_stream_error(true);
+                return Err(err);
+            }
+        }
+
+        let effective_device_sr = self.device_sr.max(1);
+        let graph = PreviewDspGraph::from_resolved_config(
+            &session,
+            analysis,
+            calibration,
+            config,
+            ceiling_dbtp,
+            initial_frame,
+        );
+        let resampler = StereoCubicResampler::new(session_sr, effective_device_sr);
+        let slot = Box::new(LoadedAudioSlot {
+            session,
+            graph: Box::new(graph),
+            resampler,
+        });
+
+        self.last_loop = None;
+        self.push_command(AudioCommand::LoadSession(slot))?;
+        self.telemetry.set_stream_info(
+            session_sr,
+            self.device_sr,
+            self.device_sr > 0 && session_sr != self.device_sr,
+        );
+        Ok(())
+    }
+
+    /// Unloads the active session and clears loop state.
+    pub fn unload_session(&mut self) {
+        self.drain_retired();
+        self.last_loop = None;
+        let _ = self.push_command(AudioCommand::UnloadSession);
+        if self.stream.is_none() {
+            self.telemetry.clear_playback_meters();
+            self.telemetry.set_stream_info(0, self.device_sr, false);
+        }
+    }
+
+    /// Starts or pauses real-time transport playback.
+    pub fn set_playing(&mut self, playing: bool) {
+        let _ = self.push_command(AudioCommand::SetPlaying(playing));
+    }
+
+    /// Seeks cleanly to `frame` via the DSP graph's 8 ms fade envelope.
+    pub fn seek(&mut self, frame: usize) {
+        let _ = self.push_command(AudioCommand::Seek(frame));
+    }
+
+    /// Sets or clears the transport loop region `(start_frame, end_frame)`.
+    pub fn set_loop(&mut self, range: Option<(usize, usize)>) {
+        self.last_loop = range;
+        let _ = self.push_command(AudioCommand::SetLoop(range));
+    }
+
+    /// Pushes a newly computed solo-frozen [`LiveCalibrationTable`] to the audio thread.
+    pub fn update_calibration(&mut self, calib: LiveCalibrationTable) {
+        let _ = self.push_command(AudioCommand::UpdateCalibration(calib));
+    }
+
+    /// Switches to `device_name` (`None` = system default) and seamlessly resumes at the
+    /// current playhead frame and playing state when a session is loaded.
+    pub fn select_output_device(
+        &mut self,
+        device_name: Option<String>,
+        current_session: Option<(
+            &Arc<MultitrackSession>,
+            &SessionAnalysis,
+            LiveCalibrationTable,
+            &ResolvedConfig,
+            f32,
+        )>,
+    ) -> Result<(), String> {
+        self.drain_retired();
+        let prev_snap = self.telemetry.snapshot();
+        let resume_frame = prev_snap.playhead_frame;
+        let was_playing = prev_snap.is_playing;
+
+        self.selected_device_name = device_name;
+        let target_sr = current_session.as_ref().map_or_else(
+            || {
+                if self.session_sr > 0 {
+                    self.session_sr
+                } else {
+                    DEFAULT_FALLBACK_SR
+                }
+            },
+            |(session, ..)| session.metadata.sample_rate.max(1),
+        );
+
+        if let Err(err) = self.open_stream(target_sr) {
+            self.last_error = Some(err.clone());
+            self.telemetry.set_stream_error(true);
+            return Err(err);
+        }
+
+        if let Some((session, analysis, calibration, config, ceiling_dbtp)) = current_session {
+            let session_sr = session.metadata.sample_rate.max(1);
+            self.session_sr = session_sr;
+            let graph = PreviewDspGraph::from_resolved_config(
+                session,
+                analysis,
+                calibration,
+                config,
+                ceiling_dbtp,
+                resume_frame,
+            );
+            let resampler = StereoCubicResampler::new(session_sr, self.device_sr.max(1));
+            let slot = Box::new(LoadedAudioSlot {
+                session: Arc::clone(session),
+                graph: Box::new(graph),
+                resampler,
+            });
+            self.push_command(AudioCommand::LoadSession(slot))?;
+            if let Some(loop_range) = self.last_loop {
+                let _ = self.push_command(AudioCommand::SetLoop(Some(loop_range)));
+            }
+            if was_playing {
+                let _ = self.push_command(AudioCommand::SetPlaying(true));
+            }
+            self.telemetry.set_stream_info(
+                session_sr,
+                self.device_sr,
+                self.device_sr > 0 && session_sr != self.device_sr,
+            );
+        } else {
+            self.telemetry.set_stream_info(0, self.device_sr, false);
+        }
+
+        Ok(())
+    }
+
+    fn push_command(&mut self, cmd: AudioCommand) -> Result<(), String> {
+        self.drain_retired();
+        self.cmd_tx
+            .push(cmd)
+            .map_err(|_| "audio command ring buffer is full".to_owned())
+    }
+
+    fn sync_shared_from_config(
+        &self,
+        session: &MultitrackSession,
+        analysis: &SessionAnalysis,
+        config: &ResolvedConfig,
+        ceiling_dbtp: f32,
+    ) {
+        self.shared.set_flavor(config.flavor_engine);
+        self.shared.set_macros(config.macros);
+        self.shared.set_ceiling_dbtp(ceiling_dbtp);
+
+        let initial_tracks: Vec<LiveTrackParams> = session
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(idx, track)| {
+                let cfg = config.tracks.get(&track.track_index);
+                let stem_analysis = find_stem_analysis(analysis, idx, track.track_index);
+                let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
+                let auto_tame = !is_silent && stem_analysis.is_some_and(|a| a.auto_tame_recommended);
+                LiveTrackParams {
+                    trim_db: cfg.map_or(0.0, |c| c.trim_db),
+                    pan: cfg.map_or(0.0, |c| c.pan),
+                    tame: if is_silent {
+                        false
+                    } else {
+                        cfg.and_then(|c| c.tame).unwrap_or(auto_tame)
+                    },
+                    mute: cfg.is_some_and(|c| c.mute),
+                    solo: cfg.is_some_and(|c| c.solo),
+                }
+            })
+            .collect();
+        self.shared.set_tracks(&initial_tracks);
+    }
+
+    fn resolve_target_device(&self) -> Result<(cpal::Device, String), String> {
+        if let Some(wanted) = self.selected_device_name.as_deref() {
+            let devices = self
+                .host
+                .output_devices()
+                .map_err(|e| format!("failed to enumerate audio output devices: {e}"))?;
+            for dev in devices {
+                if let Ok(name) = dev.name() {
+                    if name == wanted {
+                        return Ok((dev, name));
+                    }
+                }
+            }
+            return Err(format!("audio output device '{wanted}' not found"));
+        }
+
+        let dev = self
+            .host
+            .default_output_device()
+            .ok_or_else(|| "no default audio output device available".to_owned())?;
+        let name = dev
+            .name()
+            .unwrap_or_else(|_| "Default Output Device".to_owned());
+        Ok((dev, name))
+    }
+
+    fn should_reopen_stream(&self, target_sr: u32) -> bool {
+        let Some(_) = self.stream.as_ref() else {
+            return true;
+        };
+
+        let Ok((device, resolved_name)) = self.resolve_target_device() else {
+            return true;
+        };
+
+        if self.active_device_name.as_deref() != Some(resolved_name.as_str()) {
+            return true;
+        }
+
+        if self.device_sr == target_sr {
+            return false;
+        }
+
+        device_supports_sample_rate(&device, target_sr)
+    }
+
+    fn open_stream(&mut self, preferred_sr: u32) -> Result<(), String> {
+        // Drop any existing stream on the UI thread before opening the replacement stream
+        // so exclusive-mode backends never contend and dropped processors never free on audio threads.
+        self.stream = None;
+        self.active_device_name = None;
+        self.device_sr = 0;
+        self.drain_retired();
+
+        let (device, device_name) = self.resolve_target_device()?;
+        let selection = select_stream_config(&device, preferred_sr)?;
+
+        let (stream, cmd_tx, retired_rx) =
+            match self.try_open_with_config(&device, &selection.preferred_config, selection.format)
+            {
+                Ok(opened) => opened,
+                Err(first_err)
+                    if !matches!(selection.preferred_config.buffer_size, BufferSize::Default) =>
+                {
+                    let mut fallback_cfg = selection.preferred_config.clone();
+                    fallback_cfg.buffer_size = BufferSize::Default;
+                    self.try_open_with_config(&device, &fallback_cfg, selection.format)
+                        .map_err(|fallback_err| {
+                            format!(
+                                "failed to open output stream on '{device_name}': {first_err}; fallback failed: {fallback_err}"
+                            )
+                        })?
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "failed to open output stream on '{device_name}': {err}"
+                    ));
+                }
+            };
+
+        self.stream = Some(stream);
+        self.cmd_tx = cmd_tx;
+        self.retired_rx = retired_rx;
+        self.active_device_name = Some(device_name);
+        self.device_sr = selection.actual_sr;
+        self.last_error = None;
+        self.telemetry.set_stream_error(false);
+        self.telemetry.set_stream_info(
+            self.session_sr,
+            self.device_sr,
+            self.session_sr > 0 && self.session_sr != self.device_sr,
+        );
+        Ok(())
+    }
+
+    fn try_open_with_config(
+        &self,
+        device: &cpal::Device,
+        config: &StreamConfig,
+        format: SampleFormat,
+    ) -> Result<OpenedAudioStream, String> {
+        let (cmd_tx, cmd_rx) = RingBuffer::new(CMD_RING_CAPACITY);
+        let (retired_tx, retired_rx) = RingBuffer::new(RETIRE_RING_CAPACITY);
+        let processor = AudioCallbackProcessor::new(
+            Arc::clone(&self.shared),
+            Arc::clone(&self.telemetry),
+            cmd_rx,
+            retired_tx,
+        );
+        let telemetry_err = Arc::clone(&self.telemetry);
+
+        let stream = match format {
+            SampleFormat::F32 => build_typed_stream::<f32>(device, config, processor, telemetry_err),
+            SampleFormat::I16 => build_typed_stream::<i16>(device, config, processor, telemetry_err),
+            SampleFormat::U16 => build_typed_stream::<u16>(device, config, processor, telemetry_err),
+            other => {
+                return Err(format!("unsupported output sample format: {other}"));
+            }
+        }
+        .map_err(|e| e.to_string())?;
+
+        stream.play().map_err(|e| format!("stream play failed: {e}"))?;
+        Ok((stream, cmd_tx, retired_rx))
+    }
+}
+
+impl Default for AudioEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        // Ensure the audio stream stops before draining any retired audio slots.
+        self.stream = None;
+        self.drain_retired();
+    }
+}
+
+struct StreamSelection {
+    preferred_config: StreamConfig,
+    format: SampleFormat,
+    actual_sr: u32,
+}
+
+fn find_stem_analysis(
+    analysis: &SessionAnalysis,
+    idx: usize,
+    track_index: usize,
+) -> Option<&StemAnalysis> {
+    analysis
+        .stems
+        .get(idx)
+        .filter(|s| s.track_index == track_index)
+        .or_else(|| analysis.stems.iter().find(|s| s.track_index == track_index))
+}
+
+fn is_supported_sample_format(format: SampleFormat) -> bool {
+    matches!(
+        format,
+        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+    )
+}
+
+fn format_rank(format: SampleFormat) -> u8 {
+    match format {
+        SampleFormat::F32 => 3,
+        SampleFormat::I16 => 2,
+        SampleFormat::U16 => 1,
+        _ => 0,
+    }
+}
+
+fn channel_rank(channels: u16) -> (u8, u16) {
+    if channels == 2 {
+        (3, 0)
+    } else if channels > 2 {
+        // Prefer >= 2 channels, fewest extra channels first.
+        (2, u16::MAX - channels)
+    } else if channels == 1 {
+        (1, 0)
+    } else {
+        (0, 0)
+    }
+}
+
+fn device_supports_sample_rate(device: &cpal::Device, target_sr: u32) -> bool {
+    let Ok(ranges) = device.supported_output_configs() else {
+        return false;
+    };
+    for range in ranges {
+        if is_supported_sample_format(range.sample_format())
+            && range.channels() >= 2
+            && range.min_sample_rate().0 <= target_sr
+            && target_sr <= range.max_sample_rate().0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn select_buffer_size(supported: &SupportedBufferSize) -> BufferSize {
+    match supported {
+        SupportedBufferSize::Range { min, max } => {
+            if *min <= *max {
+                BufferSize::Fixed(PREFERRED_BUFFER_FRAMES.clamp(*min, *max))
+            } else {
+                BufferSize::Default
+            }
+        }
+        SupportedBufferSize::Unknown => BufferSize::Default,
+    }
+}
+
+fn stream_config_from_supported(supported: &SupportedStreamConfig) -> StreamConfig {
+    StreamConfig {
+        channels: supported.channels(),
+        sample_rate: supported.sample_rate(),
+        buffer_size: select_buffer_size(supported.buffer_size()),
+    }
+}
+
+fn select_stream_config(device: &cpal::Device, preferred_sr: u32) -> Result<StreamSelection, String> {
+    let ranges: Vec<SupportedStreamConfigRange> = device
+        .supported_output_configs()
+        .map(|iter| {
+            iter.filter(|r| is_supported_sample_format(r.sample_format()) && r.channels() >= 1)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Prefer exact native `preferred_sr` (`channels >= 2`, `F32` first).
+    let exact_match = ranges
+        .iter()
+        .copied()
+        .filter(|r| r.min_sample_rate().0 <= preferred_sr && preferred_sr <= r.max_sample_rate().0)
+        .max_by_key(|r| (channel_rank(r.channels()), format_rank(r.sample_format())))
+        .and_then(|r| r.try_with_sample_rate(SampleRate(preferred_sr)));
+
+    if let Some(cfg) = exact_match {
+        let actual_sr = cfg.sample_rate().0;
+        let format = cfg.sample_format();
+        return Ok(StreamSelection {
+            preferred_config: stream_config_from_supported(&cfg),
+            format,
+            actual_sr,
+        });
+    }
+
+    // 2. Fall back to the device's default stereo output config (`StereoCubicResampler` handles rate).
+    if let Ok(default_cfg) = device.default_output_config() {
+        if is_supported_sample_format(default_cfg.sample_format()) && default_cfg.channels() >= 2 {
+            let actual_sr = default_cfg.sample_rate().0;
+            let format = default_cfg.sample_format();
+            return Ok(StreamSelection {
+                preferred_config: stream_config_from_supported(&default_cfg),
+                format,
+                actual_sr,
+            });
+        }
+    }
+
+    // 3. Final fallback: best supported range clamped to `preferred_sr`.
+    if let Some(best) = ranges
+        .into_iter()
+        .max_by_key(|r| (channel_rank(r.channels()), format_rank(r.sample_format())))
+    {
+        let clamped_sr = preferred_sr.clamp(best.min_sample_rate().0, best.max_sample_rate().0);
+        let cfg = best.with_sample_rate(SampleRate(clamped_sr));
+        let actual_sr = cfg.sample_rate().0;
+        let format = cfg.sample_format();
+        return Ok(StreamSelection {
+            preferred_config: stream_config_from_supported(&cfg),
+            format,
+            actual_sr,
+        });
+    }
+
+    Err("output device reported no supported stream configurations".to_owned())
+}
+
+fn build_typed_stream<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    mut processor: AudioCallbackProcessor,
+    telemetry_err: Arc<AudioTelemetry>,
+) -> Result<Stream, cpal::BuildStreamError>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = config.channels.max(1) as usize;
+    device.build_output_stream(
+        config,
+        move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
+            let frame_count = data.len() / channels;
+            let mut chunks = data.chunks_exact_mut(channels);
+            processor.render_stereo_frames(frame_count, |_idx, left, right| {
+                if let Some(frame_out) = chunks.next() {
+                    if channels == 1 {
+                        frame_out[0] = T::from_sample(0.5 * (left + right));
+                    } else {
+                        frame_out[0] = T::from_sample(left);
+                        frame_out[1] = T::from_sample(right);
+                        frame_out[2..].fill(T::EQUILIBRIUM);
+                    }
+                }
+            });
+            chunks.into_remainder().fill(T::EQUILIBRIUM);
+        },
+        move |_err| {
+            telemetry_err.set_stream_error(true);
+        },
+        None,
+    )
+}

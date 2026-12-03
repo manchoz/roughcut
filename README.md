@@ -29,7 +29,7 @@ Turn raw field recordings, hardware jam stems, and portable multitrack archives 
   * Renders `wav` (24-bit PCM + RIFF chunks), `flac` (24-bit lossless), `mp3-hq` (320 kbps VBR), `mp3-chat` (~192 kbps VBR), `mp3-light` (~128 kbps VBR), and `aac` (256 kbps `.m4a`) in a single pass.
   * Normalized to **-14.0 LUFS integrated** with format-aware ITU-R BS.1770-4 True-Peak ceilings (**-1.0 dBTP** lossless, **-1.5 dBTP** lossy), `--trim-silence`, `--max-size <MB>`, metadata tags, and procedural 500×500 px waveform cover art.
 * **Native Desktop GUI & Headless CLI:**
-  * Zero web runtimes—100% pure Rust (`eframe`/`wgpu` + lock-free `cpal` real-time preview with level-matched `A/B BYPASS` and 300 ms ballistic GR VU metering).
+  * Zero web runtimes—100% pure Rust (`eframe`/`wgpu` + lock-free `cpal` real-time preview with level-matched `A/B BYPASS`, GPU-rendered incandescent `GR` VU meter, progressive oscilloscope with toggleable `RAW` reference outline, and live `INFO` session readout).
 
 ---
 
@@ -43,7 +43,7 @@ roughcut/
 ├── assets/
 │   └── icon/                   # Master 1024x1024 icon & OS bundle assets
 ├── docs/
-│   ├── USAGE.md                # CLI usage guide, recipes & flag reference
+│   ├── USAGE.md                # CLI & Desktop GUI usage guide, recipes & flag reference
 │   ├── SPECS.md                # Frozen architectural & behavioral contract (v0.3.0)
 │   ├── FEASIBILITY.md          # Crate audit, codec pipeline & real-time CPU budget
 │   ├── DSP_MATH.md             # Closed-form DSP equations & calibration formulas
@@ -89,13 +89,24 @@ See [`docs/USAGE.md`](docs/USAGE.md) for the complete CLI flag reference, multi-
 
 ### Desktop GUI (`roughcut-ui`)
 
-Launch `roughcut-ui` (or `RoughCut.app` on macOS) and drag-and-drop any `.tp7/` bundle, `.wv` archive, multitrack `.wav`, or stem directory directly onto the window or Dock icon.
+```bash
+# Launch the GPU-accelerated desktop app (optionally opening a session directly)
+cargo run --release -p roughcut-ui
+cargo run --release -p roughcut-ui -- path/to/session.tp7
+```
+
+* **Open & Inspect:** Click **`OPEN SESSION`** (native macOS `NSOpenPanel` supporting `.tp7/` bundles including iCloud Drive, `.wv`, `.wav`/RF64, and stem folders), pick from **`RECENT`** cards (with live format/size/duration/sidecar metadata), or drag-and-drop onto the window or Dock icon. Click **`INFO`** in the transport footer any time to open the full session probe & Pass 1 stem readout.
+* **Audition & Shape:** Switch between the 5 mastering flavors in real time, dial **`DRIVE` / `GLUE` / `TONE` / `WIDTH`**, monitor the backlit **`GAIN REDUCTION`** VU meter, tweak per-stem **`TRIM` / `PAN` / `TAME` / `M` / `S`**, and toggle **`A/B BYPASS`** or the **`RAW`** waveform outline overlay.
+* **Export:** Select one or more output formats (`WAV`, `FLAC`, `MP3 HQ`, `MP3 CHAT`, `MP3 LIGHT`, `AAC`), optionally enable silence trimming or a size cap, and click **`RENDER`**.
+
+See [`docs/USAGE.md`](docs/USAGE.md) for full CLI and Desktop GUI documentation.
 
 ---
 
 ## Documentation
 
-* [`docs/USAGE.md`](docs/USAGE.md) — Complete CLI usage guide, export recipes, and flag reference.
+* [`docs/USAGE.md`](docs/USAGE.md) — Complete CLI & Desktop GUI usage guide, export recipes, and flag reference.
+* [`AGENTS.md`](AGENTS.md) — Agent implementation contract, `roughcut-core`/`roughcut-ui` guardrails, and mandatory verification loop.
 * [`docs/SPECS.md`](docs/SPECS.md) — Complete system, DSP, export, UI, and native packaging specification.
 * [`docs/DSP_MATH.md`](docs/DSP_MATH.md) — Closed-form mathematical definitions, filter coefficients, and calibration formulas.
 * [`docs/FEASIBILITY.md`](docs/FEASIBILITY.md) — Cross-platform dependency verification and real-time latency/CPU budgets.

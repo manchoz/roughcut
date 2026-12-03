@@ -19,6 +19,11 @@ eframe.workspace = true
 egui.workspace = true
 wgpu.workspace = true
 rfd.workspace = true
+png.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSObject", "NSString", "NSURL"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres.workspace = true

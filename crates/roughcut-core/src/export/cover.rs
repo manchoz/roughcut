@@ -164,8 +164,8 @@ pub fn render_cover_png(
 #[must_use]
 const fn flavor_accent_rgb(flavor: FlavorEngine) -> (u8, u8, u8) {
     match flavor {
-        FlavorEngine::Swiss71 => (0xFF, 0x55, 0x00),
-        FlavorEngine::Tube60 => (0xF5, 0xA6, 0x23),
+        FlavorEngine::Swiss71 => (0xE0, 0x2F, 0x6B),
+        FlavorEngine::Tube60 => (0x94, 0xD8, 0x2D),
         FlavorEngine::Brit70 => (0x3B, 0x82, 0xF6),
         FlavorEngine::Us2520 => (0x06, 0xB6, 0xD4),
         FlavorEngine::VcaBus => (0xA8, 0x55, 0xF7),

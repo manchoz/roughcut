@@ -60,6 +60,11 @@ cargo run --release -p roughcut-core --example audition_flavors -- "<INPUT_PATH>
 cargo run --release -p roughcut-core --example audition_flavors -- --max-seconds 30 "<INPUT_PATH>" [OUT_DIR]
 ```
 
+## 3b. Launch the Desktop GUI in Release Mode (`roughcut-ui`)
+```bash
+cargo run --release -p roughcut-ui -- "<INPUT_PATH>"
+```
+
 ## 4. Verify Workspace, Cargo Feature Matrix & Trademark Hygiene
 ```bash
 cargo check --workspace \

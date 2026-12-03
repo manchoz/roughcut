@@ -1,0 +1,657 @@
+//! Warm incandescent backlit cream Gain Reduction VU meter and horizontal stereo stem meters.
+
+use crate::theme::{
+    blend_color, with_alpha, AMBER_LED, BORDER_DARK, BORDER_SUBTLE, CLIP_RED, METER_AMBER,
+    METER_GREEN, METER_TRACK, METER_YELLOW_GREEN, TEXT_ENGRAVED, TEXT_MUTED, VU_CREAM_CENTER,
+    VU_CREAM_EDGE, VU_CREAM_MID, VU_NEEDLE, VU_SCALE_RED,
+};
+
+const MAX_VU_GR_DB: f32 = 12.0;
+const VU_ANGLE_MIN: f32 = -134.0_f32.to_radians(); // 0 dB GR (left of arc)
+const VU_ANGLE_MAX: f32 = -46.0_f32.to_radians(); // 12 dB GR (right of arc)
+const MIN_METER_DBFS: f32 = -60.0;
+
+/// Live telemetry snapshot rendered by [`draw_gr_vu_meter`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VuMeterInput {
+    pub vu_gr_db: f32,
+    pub limiter_gr_db: f32,
+    pub out_peak_l: f32,
+    pub out_peak_r: f32,
+    pub ceiling_dbtp: f32,
+    pub accent: egui::Color32,
+    pub bypassed: bool,
+}
+
+/// Renders the warm incandescent backlit cream analog Gain Reduction VU meter (`0..12 dB GR`)
+/// with a discrete corner limiter ceiling LED, hover telemetry tooltip, and engraved
+/// `GAIN REDUCTION` faceplate caption underneath.
+pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
+    let total_size = egui::vec2(260.0, 126.0);
+    let (rect, response) = ui.allocate_exact_size(total_size, egui::Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+
+        let bezel_rect = egui::Rect::from_min_size(rect.min, egui::vec2(260.0, 100.0));
+        let glass_rect = bezel_rect.shrink(6.0);
+
+        // Soft cast drop shadow beneath the analog VU bezel.
+        painter.rect_filled(
+            bezel_rect.translate(egui::vec2(0.0, 3.0)),
+            egui::Rounding::same(6.0),
+            egui::Color32::from_black_alpha(75),
+        );
+
+        // Deep dark double-beveled outer frame with subtle bottom/right catch-light.
+        painter.rect(
+            bezel_rect,
+            egui::Rounding::same(5.0),
+            egui::Color32::from_rgb(0x13, 0x15, 0x19),
+            egui::Stroke::new(1.2_f32, BORDER_DARK),
+        );
+        painter.rect_stroke(
+            bezel_rect.shrink(1.2),
+            egui::Rounding::same(4.0),
+            egui::Stroke::new(0.8_f32, with_alpha(BORDER_SUBTLE, 145)),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(bezel_rect.left() + 4.0, bezel_rect.bottom() - 0.8),
+                egui::pos2(bezel_rect.right() - 4.0, bezel_rect.bottom() - 0.8),
+            ],
+            egui::Stroke::new(0.9_f32, egui::Color32::from_white_alpha(18)),
+        );
+
+        // Warm backlit cream-amber window with GPU-interpolated radial incandescent glow
+        // and smooth inner-bezel recess vignette.
+        paint_vu_backlight_mesh(painter, glass_rect, input.bypassed);
+        painter.rect_stroke(
+            glass_rect,
+            egui::Rounding::same(3.0),
+            egui::Stroke::new(1.1_f32, BORDER_DARK),
+        );
+
+        // Curved analog scale geometry anchored below the lower bezel; numerals sit cleanly
+        // outside/above the tick ring so the resting needle at 0 dB never obscures the `0` numeral.
+        let pivot = egui::pos2(glass_rect.center().x, glass_rect.bottom() + 34.0);
+        let scale_radius = glass_rect.height() + 7.0;
+        let split_angle = gr_to_angle(5.0);
+
+        let ink_dark = if input.bypassed {
+            with_alpha(VU_NEEDLE, 175)
+        } else {
+            VU_NEEDLE
+        };
+        let ink_red = if input.bypassed {
+            blend_color(VU_SCALE_RED, VU_NEEDLE, 0.45)
+        } else {
+            VU_SCALE_RED
+        };
+
+        // Scale arc: 0..5 dB dark charcoal, 5..12 dB terracotta-red.
+        draw_arc_segment(
+            painter,
+            pivot,
+            scale_radius,
+            VU_ANGLE_MIN,
+            split_angle,
+            18,
+            egui::Stroke::new(1.3_f32, ink_dark),
+        );
+        draw_arc_segment(
+            painter,
+            pivot,
+            scale_radius,
+            split_angle,
+            VU_ANGLE_MAX,
+            16,
+            egui::Stroke::new(1.6_f32, ink_red),
+        );
+
+        // Major & minor calibrated GR ticks.
+        const MAJOR_TICKS: &[(f32, Option<&str>)] = &[
+            (0.0, Some("0")),
+            (1.0, None),
+            (2.0, Some("2")),
+            (3.0, None),
+            (5.0, Some("5")),
+            (7.0, None),
+            (10.0, Some("10")),
+            (12.0, Some("12")),
+        ];
+        const MINOR_TICKS: &[f32] = &[0.5, 1.5, 2.5, 4.0, 6.0, 8.5, 11.0];
+
+        for &db in MINOR_TICKS {
+            let ang = gr_to_angle(db);
+            let col = if db > 5.0 { ink_red } else { ink_dark };
+            let p0 = polar(pivot, scale_radius, ang);
+            let p1 = polar(pivot, scale_radius + 3.5, ang);
+            painter.line_segment([p0, p1], egui::Stroke::new(0.8_f32, with_alpha(col, 190)));
+        }
+
+        for &(db, label) in MAJOR_TICKS {
+            let ang = gr_to_angle(db);
+            let col = if db > 5.0 { ink_red } else { ink_dark };
+            let p0 = polar(pivot, scale_radius - 1.5, ang);
+            let p1 = polar(pivot, scale_radius + 6.0, ang);
+            painter.line_segment([p0, p1], egui::Stroke::new(1.3_f32, col));
+
+            if let Some(txt) = label {
+                let lbl_pos = polar(pivot, scale_radius + 13.0, ang);
+                painter.text(
+                    lbl_pos,
+                    egui::Align2::CENTER_CENTER,
+                    txt,
+                    egui::FontId::new(9.0, egui::FontFamily::Proportional),
+                    col,
+                );
+            }
+        }
+
+        // Crisp dark centered `GR` text.
+        painter.text(
+            egui::pos2(glass_rect.center().x, glass_rect.bottom() - 17.0),
+            egui::Align2::CENTER_CENTER,
+            "GR",
+            egui::FontId::new(14.5, egui::FontFamily::Proportional),
+            ink_dark,
+        );
+
+        // Razor-sharp dark analog needle with soft offset cast shadow, clipped to glass window.
+        let gr_db = if input.bypassed || !input.vu_gr_db.is_finite() {
+            0.0
+        } else {
+            input.vu_gr_db.clamp(0.0, MAX_VU_GR_DB)
+        };
+        let needle_ang = gr_to_angle(gr_db);
+        let needle_start = polar(pivot, (scale_radius - glass_rect.height() + 2.0).max(8.0), needle_ang);
+        let needle_tip = polar(pivot, scale_radius + 4.8, needle_ang);
+
+        let glass_clip = painter.clip_rect().intersect(glass_rect.shrink(1.0));
+        if glass_clip.is_positive() {
+            let glass_painter = painter.with_clip_rect(glass_clip);
+            let shadow_off = egui::vec2(1.6, 1.4);
+            glass_painter.line_segment(
+                [needle_start + shadow_off, needle_tip + shadow_off],
+                egui::Stroke::new(2.8_f32, egui::Color32::from_black_alpha(55)),
+            );
+            glass_painter.line_segment(
+                [needle_start, needle_tip],
+                egui::Stroke::new(2.0_f32, VU_NEEDLE),
+            );
+
+            // Whisper-subtle feathered diagonal glass reflection in the upper-left corner + top sheen.
+            let mut refl_mesh = egui::Mesh::default();
+            refl_mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(glass_rect.left() + 1.5, glass_rect.top() + 1.5),
+                uv: egui::epaint::WHITE_UV,
+                color: egui::Color32::from_white_alpha(20),
+            });
+            refl_mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(glass_rect.left() + glass_rect.width() * 0.46, glass_rect.top() + 1.5),
+                uv: egui::epaint::WHITE_UV,
+                color: egui::Color32::from_white_alpha(0),
+            });
+            refl_mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(
+                    glass_rect.left() + glass_rect.width() * 0.22,
+                    glass_rect.top() + glass_rect.height() * 0.48,
+                ),
+                uv: egui::epaint::WHITE_UV,
+                color: egui::Color32::from_white_alpha(0),
+            });
+            refl_mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(glass_rect.left() + 1.5, glass_rect.top() + glass_rect.height() * 0.28),
+                uv: egui::epaint::WHITE_UV,
+                color: egui::Color32::from_white_alpha(8),
+            });
+            refl_mesh.add_triangle(0, 1, 2);
+            refl_mesh.add_triangle(0, 2, 3);
+            glass_painter.add(egui::Shape::mesh(refl_mesh));
+            glass_painter.line_segment(
+                [
+                    egui::pos2(glass_rect.left() + 4.0, glass_rect.top() + 1.5),
+                    egui::pos2(glass_rect.right() - 4.0, glass_rect.top() + 1.5),
+                ],
+                egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(20)),
+            );
+        }
+
+        // Discrete tiny limiter LED dot tucked neatly in the top-right bezel corner.
+        let lim_active =
+            !input.bypassed && input.limiter_gr_db.is_finite() && input.limiter_gr_db > 0.05;
+        let led_center = egui::pos2(bezel_rect.right() - 10.5, bezel_rect.top() + 10.5);
+        let led_color = if lim_active {
+            if input.limiter_gr_db > 2.0 {
+                CLIP_RED
+            } else {
+                AMBER_LED
+            }
+        } else {
+            egui::Color32::from_rgb(0x28, 0x2B, 0x31)
+        };
+        if lim_active {
+            painter.circle_filled(led_center, 4.8, with_alpha(led_color, 75));
+        }
+        painter.circle_filled(led_center, 2.5, led_color);
+        painter.circle_stroke(
+            led_center,
+            2.5,
+            egui::Stroke::new(0.8_f32, BORDER_DARK),
+        );
+
+        // Engraved `GAIN REDUCTION` label centered cleanly beneath the meter bezel.
+        painter.text(
+            egui::pos2(rect.center().x, rect.bottom() - 9.0),
+            egui::Align2::CENTER_CENTER,
+            "GAIN REDUCTION",
+            egui::FontId::new(10.0, egui::FontFamily::Proportional),
+            TEXT_ENGRAVED,
+        );
+    }
+
+    // Exact numeric telemetry tooltip on hover.
+    let gr_disp = if input.bypassed || !input.vu_gr_db.is_finite() {
+        0.0
+    } else {
+        input.vu_gr_db.clamp(0.0, MAX_VU_GR_DB)
+    };
+    let lim_disp = if input.bypassed || !input.limiter_gr_db.is_finite() {
+        0.0
+    } else {
+        input.limiter_gr_db.max(0.0)
+    };
+    let tip = format!(
+        "GR: -{} dB | Limiter: -{} dB | Peak L/R: {} / {} dBFS | Ceiling: {:.1} dBTP{}",
+        format_gr_val(gr_disp),
+        format_gr_val(lim_disp),
+        format_dbfs(input.out_peak_l),
+        format_dbfs(input.out_peak_r),
+        input.ceiling_dbtp,
+        if input.bypassed { " (BYPASSED)" } else { "" },
+    );
+    response.on_hover_text(tip);
+}
+
+/// Renders recessed dual horizontal green-to-amber stereo level troughs (or a single trough for
+/// mono stems) with bright crisp vertical peak-hold tick marks.
+pub fn draw_stem_horizontal_stereo_meter(
+    ui: &mut egui::Ui,
+    peak_l: f32,
+    peak_r: f32,
+    hold_l: f32,
+    hold_r: f32,
+    is_stereo: bool,
+    muted: bool,
+) {
+    let width = ui.available_width().max(40.0);
+    let height = if is_stereo { 24.0 } else { 14.0 };
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+
+    let painter = ui.painter();
+    if is_stereo {
+        let top_rect = egui::Rect::from_min_size(rect.min, egui::vec2(width, 10.0));
+        let bot_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), rect.top() + 14.0),
+            egui::vec2(width, 10.0),
+        );
+        draw_horizontal_meter_trough(painter, top_rect, peak_l, hold_l, muted);
+        draw_horizontal_meter_trough(painter, bot_rect, peak_r, hold_r, muted);
+    } else {
+        let mono_peak = peak_l.max(peak_r);
+        let mono_hold = hold_l.max(hold_r);
+        draw_horizontal_meter_trough(painter, rect, mono_peak, mono_hold, muted);
+    }
+}
+
+fn draw_horizontal_meter_trough(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    peak_linear: f32,
+    hold_linear: f32,
+    muted: bool,
+) {
+    // Recessed trough well + subtle outer bevel.
+    painter.rect(
+        rect,
+        egui::Rounding::same(1.5),
+        METER_TRACK,
+        egui::Stroke::new(0.8_f32, BORDER_DARK),
+    );
+
+    let inner = rect.shrink(1.0);
+    if inner.width() <= 2.0 || inner.height() <= 1.0 {
+        return;
+    }
+
+    // Subtle top inner trough shadow & bottom inner catch-light.
+    painter.line_segment(
+        [inner.left_top(), inner.right_top()],
+        egui::Stroke::new(1.2_f32, egui::Color32::from_black_alpha(110)),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(rect.left() + 1.0, rect.bottom() + 0.3),
+            egui::pos2(rect.right() - 1.0, rect.bottom() + 0.3),
+        ],
+        egui::Stroke::new(0.8_f32, egui::Color32::from_white_alpha(14)),
+    );
+
+    let norm = linear_peak_to_norm(peak_linear);
+    if norm > 0.002 {
+        let fill_w = (inner.width() * norm).max(1.5);
+        let fill_rect = egui::Rect::from_min_size(inner.min, egui::vec2(fill_w, inner.height()));
+        paint_horizontal_meter_gradient(painter, inner, fill_rect, muted);
+        // Subtle 1.5 px top specular reflection strip across the lit meter bar.
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                fill_rect.min + egui::vec2(0.0, 0.5),
+                egui::vec2(fill_rect.width(), 1.5),
+            ),
+            egui::Rounding::ZERO,
+            egui::Color32::from_white_alpha(38),
+        );
+    }
+
+    // Bright crisp vertical peak-hold tick mark with tiny soft glow.
+    let hold_norm = linear_peak_to_norm(hold_linear);
+    if hold_norm > 0.01 {
+        let tick_x = (inner.left() + inner.width() * hold_norm)
+            .clamp(inner.left() + 1.0, inner.right() - 1.0);
+        let tick_color = if muted {
+            with_alpha(TEXT_MUTED, 150)
+        } else if hold_linear >= 0.96 {
+            CLIP_RED
+        } else {
+            egui::Color32::from_rgb(0xE8, 0xEA, 0xED)
+        };
+        painter.line_segment(
+            [
+                egui::pos2(tick_x, inner.top()),
+                egui::pos2(tick_x, inner.bottom()),
+            ],
+            egui::Stroke::new(3.2_f32, with_alpha(tick_color, 45)),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(tick_x, inner.top()),
+                egui::pos2(tick_x, inner.bottom()),
+            ],
+            egui::Stroke::new(1.7_f32, tick_color),
+        );
+    }
+}
+
+fn paint_horizontal_meter_gradient(
+    painter: &egui::Painter,
+    full_inner: egui::Rect,
+    clip_fill_rect: egui::Rect,
+    muted: bool,
+) {
+    let stops: &[(f32, egui::Color32)] = if muted {
+        &[
+            (0.00, egui::Color32::from_rgb(0x46, 0x4A, 0x52)),
+            (0.65, egui::Color32::from_rgb(0x58, 0x5D, 0x66)),
+            (1.00, egui::Color32::from_rgb(0x6C, 0x70, 0x79)),
+        ]
+    } else {
+        &[
+            (0.00, METER_GREEN),
+            (0.55, METER_YELLOW_GREEN),
+            (0.84, METER_AMBER),
+            (0.97, CLIP_RED),
+            (1.00, CLIP_RED),
+        ]
+    };
+
+    let mut mesh = egui::Mesh::default();
+    let top_y = full_inner.top();
+    let bot_y = full_inner.bottom();
+
+    for (idx, &(t, col)) in stops.iter().enumerate() {
+        let x = full_inner.left() + t * full_inner.width();
+        let v_top = mesh.vertices.len() as u32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(x, top_y),
+            uv: egui::epaint::WHITE_UV,
+            color: blend_color(col, egui::Color32::WHITE, 0.08),
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(x, bot_y),
+            uv: egui::epaint::WHITE_UV,
+            color: blend_color(col, BORDER_DARK, 0.15),
+        });
+        if idx > 0 {
+            let prev = v_top - 2;
+            mesh.add_triangle(prev, v_top, prev + 1);
+            mesh.add_triangle(prev + 1, v_top, v_top + 1);
+        }
+    }
+
+    let clip = painter.clip_rect().intersect(clip_fill_rect);
+    if clip.is_positive() {
+        painter
+            .with_clip_rect(clip)
+            .add(egui::Shape::mesh(mesh));
+    }
+}
+
+#[inline]
+fn linear_peak_to_norm(peak_linear: f32) -> f32 {
+    if !peak_linear.is_finite() || peak_linear <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * peak_linear.max(1e-6).log10();
+    ((db - MIN_METER_DBFS) / -MIN_METER_DBFS).clamp(0.0, 1.0)
+}
+
+fn format_gr_val(gr_db: f32) -> String {
+    if gr_db < 0.05 {
+        "0.0".to_owned()
+    } else {
+        format!("{gr_db:.1}")
+    }
+}
+
+fn format_dbfs(peak_linear: f32) -> String {
+    if !peak_linear.is_finite() || peak_linear <= 1e-6 {
+        "-inf".to_owned()
+    } else {
+        let db = 20.0 * peak_linear.log10();
+        format!("{db:.1}")
+    }
+}
+
+#[inline]
+fn gr_to_angle(gr_db: f32) -> f32 {
+    // Nonlinear compression on high GR so 0..5 dB reads clearly and 5..12 dB compresses naturally.
+    let norm = (gr_db.clamp(0.0, MAX_VU_GR_DB) / MAX_VU_GR_DB).powf(0.82);
+    VU_ANGLE_MIN + norm * (VU_ANGLE_MAX - VU_ANGLE_MIN)
+}
+
+#[inline]
+fn polar(center: egui::Pos2, radius: f32, angle: f32) -> egui::Pos2 {
+    egui::pos2(
+        center.x + radius * angle.cos(),
+        center.y + radius * angle.sin(),
+    )
+}
+
+fn draw_arc_segment(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    start_angle: f32,
+    end_angle: f32,
+    segments: usize,
+    stroke: egui::Stroke,
+) {
+    let steps = segments.max(2);
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = start_angle + t * (end_angle - start_angle);
+        pts.push(polar(center, radius, a));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+const VU_MESH_COLS: usize = 32;
+const VU_MESH_ROWS: usize = 24;
+
+fn sample_vu_backlight_color(u: f32, v: f32, bypassed: bool) -> egui::Color32 {
+    let (corner_col, edge_col, mid_col, center_col, filament_col) = if bypassed {
+        (
+            egui::Color32::from_rgb(0x5E, 0x5B, 0x54),
+            egui::Color32::from_rgb(0x76, 0x73, 0x6B),
+            egui::Color32::from_rgb(0x90, 0x8D, 0x84),
+            egui::Color32::from_rgb(0xA4, 0xA0, 0x96),
+            egui::Color32::from_rgb(0xAE, 0xAA, 0x9F),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(0x96, 0x61, 0x22),
+            VU_CREAM_EDGE,
+            VU_CREAM_MID,
+            VU_CREAM_CENTER,
+            egui::Color32::from_rgb(0xF9, 0xE0, 0x9C),
+        )
+    };
+
+    let u = u.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let dx = (u - 0.50) / 0.56;
+    let dy = (v - 0.38) / 0.64;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let raw = (1.0 - (dist / 1.28).clamp(0.0, 1.0)).powf(1.30);
+    let t = raw * raw * (3.0 - 2.0 * raw);
+
+    let base = if t < 0.30 {
+        blend_color(corner_col, edge_col, t / 0.30)
+    } else if t < 0.60 {
+        blend_color(edge_col, mid_col, (t - 0.30) / 0.30)
+    } else if t < 0.85 {
+        blend_color(mid_col, center_col, (t - 0.60) / 0.25)
+    } else {
+        blend_color(center_col, filament_col, (t - 0.85) / 0.15)
+    };
+
+    let top_v = (-v * 9.0).exp() * 0.24;
+    let side_v = ((-u * 14.0).exp() + (-(1.0 - u) * 14.0).exp()) * 0.12;
+    let bot_v = (-(1.0 - v) * 14.0).exp() * 0.10;
+    let shade = 1.0 - (top_v + side_v + bot_v).clamp(0.0, 0.44);
+
+    egui::Color32::from_rgb(
+        (base.r() as f32 * shade).round().clamp(0.0, 255.0) as u8,
+        (base.g() as f32 * shade).round().clamp(0.0, 255.0) as u8,
+        (base.b() as f32 * shade).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn paint_vu_backlight_mesh(painter: &egui::Painter, glass_rect: egui::Rect, bypassed: bool) {
+    painter.rect_filled(
+        glass_rect,
+        egui::Rounding::same(3.0),
+        sample_vu_backlight_color(0.0, 0.0, bypassed),
+    );
+
+    let mut mesh = egui::Mesh::default();
+    let stride = VU_MESH_COLS + 1;
+    mesh.vertices.reserve(stride * (VU_MESH_ROWS + 1));
+
+    for iy in 0..=VU_MESH_ROWS {
+        let v = iy as f32 / VU_MESH_ROWS as f32;
+        for ix in 0..=VU_MESH_COLS {
+            let u = ix as f32 / VU_MESH_COLS as f32;
+            let mut x = glass_rect.left() + u * glass_rect.width();
+            let mut y = glass_rect.top() + v * glass_rect.height();
+
+            if (ix == 0 || ix == VU_MESH_COLS) && (iy == 0 || iy == VU_MESH_ROWS) {
+                x += if ix == 0 { 0.9 } else { -0.9 };
+                y += if iy == 0 { 0.9 } else { -0.9 };
+            }
+
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: egui::pos2(x, y),
+                uv: egui::epaint::WHITE_UV,
+                color: sample_vu_backlight_color(u, v, bypassed),
+            });
+        }
+    }
+
+    for iy in 0..VU_MESH_ROWS {
+        for ix in 0..VU_MESH_COLS {
+            let tl = (iy * stride + ix) as u32;
+            let tr = tl + 1;
+            let bl = ((iy + 1) * stride + ix) as u32;
+            let br = bl + 1;
+            mesh.add_triangle(tl, tr, bl);
+            mesh.add_triangle(tr, br, bl);
+        }
+    }
+
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luma(col: egui::Color32) -> f32 {
+        0.2126 * col.r() as f32 + 0.7152 * col.g() as f32 + 0.0722 * col.b() as f32
+    }
+
+    fn max_channel_delta(a: egui::Color32, b: egui::Color32) -> u8 {
+        a.r().abs_diff(b.r())
+            .max(a.g().abs_diff(b.g()))
+            .max(a.b().abs_diff(b.b()))
+    }
+
+    #[test]
+    fn vu_backlight_gradient_is_smooth_and_centered_at_hotspot() {
+        for bypassed in [false, true] {
+            let center = sample_vu_backlight_color(0.50, 0.38, bypassed);
+            let mid_left = sample_vu_backlight_color(0.20, 0.38, bypassed);
+            let top_left = sample_vu_backlight_color(0.0, 0.0, bypassed);
+            let bot_right = sample_vu_backlight_color(1.0, 1.0, bypassed);
+
+            assert!(
+                luma(center) > luma(mid_left) && luma(mid_left) > luma(top_left),
+                "expected monotonic falloff from hotspot to top-left corner (bypassed={bypassed})"
+            );
+            assert!(
+                luma(center) > luma(bot_right),
+                "expected hotspot brighter than bottom-right corner (bypassed={bypassed})"
+            );
+
+            let mut max_step = 0u8;
+            for iy in 0..=VU_MESH_ROWS {
+                let v = iy as f32 / VU_MESH_ROWS as f32;
+                for ix in 0..=VU_MESH_COLS {
+                    let u = ix as f32 / VU_MESH_COLS as f32;
+                    let cur = sample_vu_backlight_color(u, v, bypassed);
+                    if ix < VU_MESH_COLS {
+                        let next_u = (ix + 1) as f32 / VU_MESH_COLS as f32;
+                        max_step = max_step
+                            .max(max_channel_delta(cur, sample_vu_backlight_color(next_u, v, bypassed)));
+                    }
+                    if iy < VU_MESH_ROWS {
+                        let next_v = (iy + 1) as f32 / VU_MESH_ROWS as f32;
+                        max_step = max_step
+                            .max(max_channel_delta(cur, sample_vu_backlight_color(u, next_v, bypassed)));
+                    }
+                }
+            }
+
+            assert!(
+                max_step <= 28,
+                "expected smooth per-step gradient across mesh grid, got max_step={max_step} (bypassed={bypassed})"
+            );
+        }
+    }
+}

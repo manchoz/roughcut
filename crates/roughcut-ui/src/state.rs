@@ -1,0 +1,835 @@
+//! UI session, track, export, and profile state management.
+
+use roughcut_core::config::{
+    ConfigStore, ExportConfig, ExportFormat, ExportOverrides, FlavorEngine, FlavorProfile,
+    GlobalConfig, MacroOverrides, MacroSettings, MetadataOverrides, ResolvedConfig,
+    ResolvedMetadataConfig, ResolvedTrackConfig, SessionSidecar, SetupProfile, TrackOverride,
+};
+use roughcut_core::dsp::{
+    LiveCalibrationTable, LiveTrackParams, SessionAnalysis, WaveformOverview,
+};
+use roughcut_core::export::ExportReport;
+use roughcut_core::ingest::{MultitrackSession, SessionProbe, SourceKind, StemChannels};
+use roughcut_core::progress::ProgressEvent;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+
+/// Per-stem UI control & Pass 1 metric snapshot for the collapsible `STEMS` drawer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackUiState {
+    pub track_index: usize,
+    pub name: String,
+    pub is_stereo: bool,
+    pub is_silent: bool,
+    pub auto_trim_db: f32,
+    pub crest_factor_db: f32,
+    pub gated_rms_dbfs: f32,
+    pub auto_tame_recommended: bool,
+    pub trim_db: f32,
+    pub pan: f32,
+    pub tame: bool,
+    pub mute: bool,
+    pub solo: bool,
+}
+
+/// Export workflow phase displayed in the bottom-bar render cluster.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExportUiState {
+    Idle,
+    ConfirmSolo,
+    Rendering(ProgressEvent),
+    Done(ExportReport),
+    Failed(String),
+}
+
+/// Cached header-only metadata for a recent session entry (probed asynchronously off the UI thread).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentSessionMeta {
+    pub exists: bool,
+    pub size_bytes: u64,
+    pub has_sidecar: bool,
+    pub source_kind: Option<SourceKind>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u16>,
+    pub duration_sec: Option<f64>,
+    pub track_count: Option<usize>,
+    pub bpm: Option<f32>,
+}
+
+/// Loaded multitrack session buffers, analysis, waveforms, and per-track UI state.
+#[derive(Debug, Clone)]
+pub struct LoadedSessionState {
+    pub session: Arc<MultitrackSession>,
+    pub probe: Option<SessionProbe>,
+    pub size_bytes: u64,
+    pub analysis: SessionAnalysis,
+    pub sidecar_path: PathBuf,
+    pub has_sidecar: bool,
+    pub raw_waveform: WaveformOverview,
+    pub processed_waveform: Option<WaveformOverview>,
+    pub processed_waveform_ready_bins: usize,
+    pub calibration: LiveCalibrationTable,
+    pub tracks: Vec<TrackUiState>,
+    pub loop_range: Option<(usize, usize)>,
+    pub loop_enabled: bool,
+    pub peak1_frame: usize,
+}
+
+/// Complete GUI application state synchronized with `ConfigStore` and live audio parameters.
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub store: ConfigStore,
+    pub global_config: GlobalConfig,
+    pub available_setups: Vec<String>,
+    pub available_flavors: Vec<String>,
+
+    // Active processing state
+    pub flavor_engine: FlavorEngine,
+    pub active_flavor_preset: Option<String>,
+    pub active_setup: Option<String>,
+    pub macros: MacroSettings,
+    pub bypass: bool,
+    pub monitor_gain_db: f32,
+    pub auto_gain_target_dbfs: f32,
+    pub subsonic_hpf_hz: f32,
+    pub tame_crest_threshold_db: f32,
+    pub include_silent_tracks: bool,
+
+    // Active export controls
+    pub export_config: ExportConfig,
+
+    // UI chrome state
+    pub stems_drawer_open: bool,
+    pub session: Option<LoadedSessionState>,
+    pub loading_path: Option<PathBuf>,
+    pub loading_progress: Option<ProgressEvent>,
+    pub loading_probe: Option<SessionProbe>,
+    pub loading_size_bytes: Option<u64>,
+    pub loading_analysis: Option<SessionAnalysis>,
+    pub recent_meta: HashMap<PathBuf, RecentSessionMeta>,
+    pub export_state: ExportUiState,
+    pub status_toast: Option<(String, bool)>,
+}
+
+impl AppState {
+    /// Initializes application state from `store`, loading `config.toml` and available profile lists.
+    #[must_use]
+    pub fn new(store: ConfigStore) -> Self {
+        let global_config = store.load_global().unwrap_or_default();
+        let mut macros = global_config.defaults.macros.clamped();
+        let (flavor_engine, active_flavor_preset) =
+            if let Ok(profile) = store.load_flavor(&global_config.defaults.flavor) {
+                macros.apply_overrides(&profile.macros);
+                macros = macros.clamped();
+                (profile.engine, Some(profile.name))
+            } else {
+                let engine = FlavorEngine::from_str(&global_config.defaults.flavor).unwrap_or_default();
+                (engine, None)
+            };
+
+        let mut state = Self {
+            store,
+            active_setup: global_config.defaults.setup.clone(),
+            flavor_engine,
+            active_flavor_preset,
+            macros,
+            bypass: false,
+            monitor_gain_db: 0.0,
+            auto_gain_target_dbfs: global_config.defaults.auto_gain_target_dbfs,
+            subsonic_hpf_hz: global_config.defaults.subsonic_hpf_hz,
+            tame_crest_threshold_db: global_config.defaults.tame_crest_threshold_db,
+            include_silent_tracks: global_config.defaults.include_silent_tracks,
+            export_config: global_config.export.clone(),
+            stems_drawer_open: global_config.ui.stems_drawer_open,
+            available_setups: Vec::new(),
+            available_flavors: Vec::new(),
+            global_config,
+            session: None,
+            loading_path: None,
+            loading_progress: None,
+            loading_probe: None,
+            loading_size_bytes: None,
+            loading_analysis: None,
+            recent_meta: HashMap::new(),
+            export_state: ExportUiState::Idle,
+            status_toast: None,
+        };
+        state.refresh_profile_lists();
+        state
+    }
+
+    /// Reloads available setup and flavor preset names from disk.
+    pub fn refresh_profile_lists(&mut self) {
+        self.available_setups = self.store.list_setups().unwrap_or_default();
+        self.available_flavors = self.store.list_flavors().unwrap_or_default();
+    }
+
+    /// Installs a freshly loaded session bundle and returns the initial Peak #1 frame index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_session_bundle(
+        &mut self,
+        session: Arc<MultitrackSession>,
+        probe: Option<SessionProbe>,
+        size_bytes: u64,
+        analysis: SessionAnalysis,
+        resolved: ResolvedConfig,
+        sidecar_path: PathBuf,
+        has_sidecar: bool,
+        raw_waveform: WaveformOverview,
+        calibration: LiveCalibrationTable,
+    ) -> usize {
+        self.flavor_engine = resolved.flavor_engine;
+        self.active_flavor_preset = if resolved.flavor_name != resolved.flavor_engine.id()
+            && self.store.load_flavor(&resolved.flavor_name).is_ok()
+        {
+            Some(resolved.flavor_name.clone())
+        } else {
+            None
+        };
+        self.active_setup = resolved.setup_name.clone();
+        self.macros = resolved.macros.clamped();
+        self.auto_gain_target_dbfs = resolved.auto_gain_target_dbfs;
+        self.subsonic_hpf_hz = resolved.subsonic_hpf_hz;
+        self.tame_crest_threshold_db = resolved.tame_crest_threshold_db;
+        self.include_silent_tracks = resolved.include_silent_tracks;
+        self.export_config = resolved.export.clone();
+
+        let tracks = session
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(idx, track)| {
+                let stem_analysis = analysis
+                    .stems
+                    .get(idx)
+                    .filter(|s| s.track_index == track.track_index)
+                    .or_else(|| {
+                        analysis
+                            .stems
+                            .iter()
+                            .find(|s| s.track_index == track.track_index)
+                    });
+                let cfg = resolved.tracks.get(&track.track_index);
+                let is_stereo = matches!(track.audio, StemChannels::Stereo(_));
+                let is_silent = stem_analysis.map_or(track.is_silent, |a| a.is_silent);
+                let auto_trim_db = if is_silent {
+                    0.0
+                } else {
+                    stem_analysis.map_or(0.0, |a| a.auto_trim_db)
+                };
+                let crest_factor_db = stem_analysis.map_or(0.0, |a| a.crest_factor_db);
+                let gated_rms_dbfs =
+                    stem_analysis.map_or(f32::NEG_INFINITY, |a| a.gated_rms_dbfs);
+                let auto_tame_recommended =
+                    !is_silent && stem_analysis.is_some_and(|a| a.auto_tame_recommended);
+
+                TrackUiState {
+                    track_index: track.track_index,
+                    name: cfg
+                        .and_then(|c| c.label.clone())
+                        .unwrap_or_else(|| track.name.clone()),
+                    is_stereo,
+                    is_silent,
+                    auto_trim_db,
+                    crest_factor_db,
+                    gated_rms_dbfs,
+                    auto_tame_recommended,
+                    trim_db: cfg.map_or(0.0, |c| c.trim_db),
+                    pan: cfg.map_or(0.0, |c| c.pan),
+                    tame: if is_silent {
+                        false
+                    } else {
+                        cfg.and_then(|c| c.tame).unwrap_or(auto_tame_recommended)
+                    },
+                    mute: cfg.is_some_and(|c| c.mute),
+                    solo: cfg.is_some_and(|c| c.solo),
+                }
+            })
+            .collect();
+
+        let total_frames = raw_waveform.total_frames;
+        let sample_rate = session.metadata.sample_rate.max(1);
+        let peak1_frame = if total_frames == 0 {
+            0
+        } else {
+            analysis
+                .top_energy_timestamps_sec
+                .first()
+                .copied()
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .map_or(0, |sec| {
+                    ((sec * f64::from(sample_rate)).round() as usize)
+                        .min(total_frames.saturating_sub(1))
+                })
+        };
+
+        self.session = Some(LoadedSessionState {
+            session,
+            probe,
+            size_bytes,
+            analysis,
+            sidecar_path,
+            has_sidecar,
+            raw_waveform,
+            processed_waveform: None,
+            processed_waveform_ready_bins: 0,
+            calibration,
+            tracks,
+            loop_range: None,
+            loop_enabled: false,
+            peak1_frame,
+        });
+        self.loading_path = None;
+        self.loading_progress = None;
+        self.loading_probe = None;
+        self.loading_size_bytes = None;
+        self.loading_analysis = None;
+        self.export_state = ExportUiState::Idle;
+        self.refresh_profile_lists();
+
+        peak1_frame
+    }
+
+    /// Format-aware preview True-Peak ceiling (`-1.5 dBTP` when lossy-only, else `-1.0 dBTP`).
+    #[must_use]
+    pub fn active_preview_ceiling_dbtp(&self) -> f32 {
+        if !self.export_config.formats.is_empty()
+            && self.export_config.formats.iter().all(|f| f.is_lossy())
+        {
+            self.export_config.lossy_true_peak_dbtp
+        } else {
+            self.export_config.lossless_true_peak_dbtp
+        }
+    }
+
+    /// Strict solo status (`AGENTS.md` §3.6): depends solely on `t.solo`, ignoring `t.mute`.
+    #[must_use]
+    pub fn any_solo_active(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.tracks.iter().any(|t| t.solo))
+    }
+
+    /// Switches to a built-in Flavor engine while preserving current macro knobs intact.
+    pub fn select_flavor_engine(&mut self, engine: FlavorEngine) {
+        self.flavor_engine = engine;
+        self.active_flavor_preset = None;
+    }
+
+    /// Loads a saved [`FlavorProfile`] from `ConfigStore`, applying both engine and stored macros.
+    pub fn apply_flavor_preset(&mut self, name: &str) -> Result<(), String> {
+        let profile = self.store.load_flavor(name).map_err(|e| e.to_string())?;
+        self.flavor_engine = profile.engine;
+        self.active_flavor_preset = Some(profile.name);
+        self.macros.apply_overrides(&profile.macros);
+        self.macros = self.macros.clamped();
+        Ok(())
+    }
+
+    /// Applies (or clears with `None`) a saved [`SetupProfile`] onto active processing & track controls.
+    pub fn apply_setup_profile(&mut self, name: Option<&str>) -> Result<(), String> {
+        let setup = match name {
+            Some(profile_name) => {
+                Some(self.store.load_setup(profile_name).map_err(|e| e.to_string())?)
+            }
+            None => None,
+        };
+
+        self.auto_gain_target_dbfs = self.global_config.defaults.auto_gain_target_dbfs;
+        self.subsonic_hpf_hz = self.global_config.defaults.subsonic_hpf_hz;
+        self.tame_crest_threshold_db = self.global_config.defaults.tame_crest_threshold_db;
+        self.include_silent_tracks = self.global_config.defaults.include_silent_tracks;
+
+        if let Some(ref s) = setup {
+            self.active_setup = Some(s.name.clone());
+            if let Some(v) = s.auto_gain_target_dbfs {
+                self.auto_gain_target_dbfs = v;
+            }
+            if let Some(v) = s.subsonic_hpf_hz {
+                self.subsonic_hpf_hz = v;
+            }
+            if let Some(v) = s.tame_crest_threshold_db {
+                self.tame_crest_threshold_db = v;
+            }
+            if let Some(v) = s.include_silent_tracks {
+                self.include_silent_tracks = v;
+            }
+        } else {
+            self.active_setup = None;
+        }
+
+        if let Some(sess) = &mut self.session {
+            for (idx, track) in sess.tracks.iter_mut().enumerate() {
+                if let Some(raw_track) = sess.session.tracks.get(idx) {
+                    track.name = raw_track.name.clone();
+                }
+                track.trim_db = 0.0;
+                track.pan = 0.0;
+                track.tame = if track.is_silent {
+                    false
+                } else {
+                    track.auto_tame_recommended
+                };
+                track.mute = false;
+                track.solo = false;
+
+                if let Some(ref s) = setup {
+                    for ov in s.tracks.iter().filter(|ov| ov.track_index == track.track_index) {
+                        if let Some(label) = &ov.label {
+                            track.name = label.clone();
+                        }
+                        if let Some(trim_db) = ov.trim_db {
+                            track.trim_db = trim_db;
+                        }
+                        if let Some(pan) = ov.pan {
+                            track.pan = pan;
+                        }
+                        if let Some(tame) = ov.tame {
+                            track.tame = if track.is_silent { false } else { tame };
+                        }
+                        if let Some(mute) = ov.mute {
+                            track.mute = mute;
+                        }
+                        if let Some(solo) = ov.solo {
+                            track.solo = solo;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Toggles `fmt` in `export_config.formats`, keeping at least one active format selected.
+    pub fn toggle_export_format(&mut self, fmt: ExportFormat) {
+        if let Some(pos) = self.export_config.formats.iter().position(|&f| f == fmt) {
+            if self.export_config.formats.len() > 1 {
+                self.export_config.formats.remove(pos);
+            }
+        } else {
+            self.export_config.formats.push(fmt);
+        }
+    }
+
+    /// Cycles `export_config.trim_silence` across `Auto (None)` -> `On (Some(true))` -> `Off (Some(false))`.
+    pub fn cycle_trim_silence(&mut self) {
+        self.export_config.trim_silence = match self.export_config.trim_silence {
+            None => Some(true),
+            Some(true) => Some(false),
+            Some(false) => None,
+        };
+    }
+
+    /// Produces real-time per-stem parameter snapshots aligned with `session.tracks`.
+    #[must_use]
+    pub fn live_track_params(&self) -> Vec<LiveTrackParams> {
+        let Some(sess) = &self.session else {
+            return Vec::new();
+        };
+        sess.tracks
+            .iter()
+            .map(|t| LiveTrackParams {
+                trim_db: t.trim_db,
+                pan: t.pan,
+                tame: t.tame,
+                mute: t.mute,
+                solo: t.solo,
+            })
+            .collect()
+    }
+
+    /// Builds a validated per-track configuration map keyed by 1-based `track_index`.
+    #[must_use]
+    pub fn resolved_track_map(&self, clear_solo: bool) -> BTreeMap<usize, ResolvedTrackConfig> {
+        let mut map = BTreeMap::new();
+        let Some(sess) = &self.session else {
+            return map;
+        };
+        for t in &sess.tracks {
+            map.insert(
+                t.track_index,
+                ResolvedTrackConfig {
+                    track_index: t.track_index,
+                    label: Some(t.name.clone()),
+                    trim_db: t.trim_db,
+                    pan: t.pan,
+                    tame: Some(t.tame),
+                    mute: t.mute,
+                    solo: if clear_solo { false } else { t.solo },
+                },
+            );
+        }
+        map
+    }
+
+    /// Builds and validates a complete [`ResolvedConfig`] snapshot for export or background preview.
+    pub fn build_resolved_config(&self, clear_solo: bool) -> Result<ResolvedConfig, String> {
+        let flavor_name = self
+            .active_flavor_preset
+            .clone()
+            .unwrap_or_else(|| self.flavor_engine.id().to_owned());
+        let bpm = self
+            .session
+            .as_ref()
+            .and_then(|s| s.session.metadata.bpm_acid.or(s.session.metadata.bpm_detected));
+
+        let resolved = ResolvedConfig {
+            flavor_name,
+            flavor_engine: self.flavor_engine,
+            setup_name: self.active_setup.clone(),
+            macros: self.macros.clamped(),
+            auto_gain_target_dbfs: self.auto_gain_target_dbfs,
+            subsonic_hpf_hz: self.subsonic_hpf_hz,
+            tame_crest_threshold_db: self.tame_crest_threshold_db,
+            include_silent_tracks: self.include_silent_tracks,
+            tracks: self.resolved_track_map(clear_solo),
+            export: self.export_config.clone(),
+            metadata: ResolvedMetadataConfig {
+                title: None,
+                artist: self.global_config.metadata.artist.clone(),
+                album: self.global_config.metadata.album.clone(),
+                bpm,
+                comment_prefix: self.global_config.metadata.comment_prefix.clone(),
+                preserve_riff_chunks: self.global_config.metadata.preserve_riff_chunks,
+            },
+            ui: self.global_config.ui.clone(),
+        };
+        resolved.validate().map_err(|e| e.to_string())?;
+        Ok(resolved)
+    }
+
+    /// Saves the current session controls into `<session>.roughcut.toml`.
+    pub fn save_sidecar(&mut self) -> Result<PathBuf, String> {
+        let sess = self
+            .session
+            .as_mut()
+            .ok_or_else(|| "no session loaded".to_owned())?;
+
+        let tracks = sess
+            .tracks
+            .iter()
+            .map(|t| TrackOverride {
+                track_index: t.track_index,
+                label: Some(t.name.clone()),
+                trim_db: Some(t.trim_db),
+                pan: Some(t.pan),
+                tame: Some(t.tame),
+                mute: Some(t.mute),
+                solo: Some(t.solo),
+            })
+            .collect();
+
+        let macros = self.macros.clamped();
+        let sidecar = SessionSidecar {
+            version: roughcut_core::config::CONFIG_SCHEMA_VERSION,
+            setup: self.active_setup.clone(),
+            flavor: Some(
+                self.active_flavor_preset
+                    .clone()
+                    .unwrap_or_else(|| self.flavor_engine.id().to_owned()),
+            ),
+            macros: MacroOverrides {
+                drive: Some(macros.drive),
+                glue: Some(macros.glue),
+                tone: Some(macros.tone),
+                width: Some(macros.width),
+            },
+            auto_gain_target_dbfs: Some(self.auto_gain_target_dbfs),
+            subsonic_hpf_hz: Some(self.subsonic_hpf_hz),
+            tame_crest_threshold_db: Some(self.tame_crest_threshold_db),
+            include_silent_tracks: Some(self.include_silent_tracks),
+            export: ExportOverrides {
+                formats: Some(self.export_config.formats.clone()),
+                target_lufs: Some(self.export_config.target_lufs),
+                lossless_true_peak_dbtp: Some(self.export_config.lossless_true_peak_dbtp),
+                lossy_true_peak_dbtp: Some(self.export_config.lossy_true_peak_dbtp),
+                wav_bit_depth: Some(self.export_config.wav_bit_depth),
+                output_mode: Some(self.export_config.output_mode),
+                output_subfolder: Some(self.export_config.output_subfolder.clone()),
+                output_dir: self.export_config.output_dir.clone(),
+                trim_silence: self.export_config.trim_silence,
+                max_size_mb: self.export_config.max_size_mb,
+                embed_cover_art: Some(self.export_config.embed_cover_art),
+            },
+            metadata: MetadataOverrides::default(),
+            tracks,
+        };
+
+        ConfigStore::save_sidecar(&sess.sidecar_path, &sidecar).map_err(|e| e.to_string())?;
+        sess.has_sidecar = true;
+        Ok(sess.sidecar_path.clone())
+    }
+
+    /// Saves current channel-map and Pass 1 thresholds as `setups/<name>.toml`.
+    pub fn save_setup_profile(&mut self, name: &str) -> Result<PathBuf, String> {
+        let tracks = self
+            .session
+            .as_ref()
+            .map(|sess| {
+                sess.tracks
+                    .iter()
+                    .map(|t| TrackOverride {
+                        track_index: t.track_index,
+                        label: Some(t.name.clone()),
+                        trim_db: Some(t.trim_db),
+                        pan: Some(t.pan),
+                        tame: Some(t.tame),
+                        mute: Some(t.mute),
+                        solo: Some(t.solo),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let profile = SetupProfile {
+            name: name.to_owned(),
+            description: None,
+            auto_gain_target_dbfs: Some(self.auto_gain_target_dbfs),
+            subsonic_hpf_hz: Some(self.subsonic_hpf_hz),
+            tame_crest_threshold_db: Some(self.tame_crest_threshold_db),
+            include_silent_tracks: Some(self.include_silent_tracks),
+            tracks,
+        };
+        let path = self.store.save_setup(&profile).map_err(|e| e.to_string())?;
+        self.active_setup = Some(profile.name);
+        self.refresh_profile_lists();
+        Ok(path)
+    }
+
+    /// Saves current flavor engine and macro knobs as `flavors/<name>.toml`.
+    pub fn save_flavor_preset(&mut self, name: &str) -> Result<PathBuf, String> {
+        let macros = self.macros.clamped();
+        let profile = FlavorProfile {
+            name: name.to_owned(),
+            description: None,
+            engine: self.flavor_engine,
+            macros: MacroOverrides {
+                drive: Some(macros.drive),
+                glue: Some(macros.glue),
+                tone: Some(macros.tone),
+                width: Some(macros.width),
+            },
+        };
+        let path = self.store.save_flavor(&profile).map_err(|e| e.to_string())?;
+        self.active_flavor_preset = Some(profile.name);
+        self.refresh_profile_lists();
+        Ok(path)
+    }
+
+    /// Pushes `path` onto MRU recent sessions and persists `config.toml`.
+    pub fn record_recent_session(&mut self, path: PathBuf) {
+        self.global_config.ui.push_recent_session(path);
+        let _ = self.store.save_global(&self.global_config);
+    }
+
+    /// Persists `stems_drawer_open` and window dimensions into `config.toml`.
+    pub fn persist_ui_prefs(&mut self, width: f32, height: f32) {
+        self.global_config.ui.stems_drawer_open = self.stems_drawer_open;
+        if width.is_finite() && width > 0.0 {
+            self.global_config.ui.window_width = Some(width);
+        }
+        if height.is_finite() && height > 0.0 {
+            self.global_config.ui.window_height = Some(height);
+        }
+        let _ = self.store.save_global(&self.global_config);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roughcut_core::dsp::{WaveformBin, WaveformOverview};
+    use roughcut_core::ingest::{SessionMetadata, SourceKind, StemTrack};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_config_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "roughcut_ui_state_test_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn make_test_session(num_tracks: usize) -> (Arc<MultitrackSession>, SessionAnalysis) {
+        let tracks: Vec<StemTrack> = (1..=num_tracks)
+            .map(|i| StemTrack {
+                track_index: i,
+                source_channels: (i, i),
+                name: format!("TRK {i:02}"),
+                audio: StemChannels::Mono(vec![0.1; 1024]),
+                is_silent: false,
+            })
+            .collect();
+        let session = Arc::new(MultitrackSession {
+            source_path: PathBuf::from("/tmp/test_session.wav"),
+            source_kind: SourceKind::WavFile,
+            name: "test_session".to_owned(),
+            metadata: SessionMetadata {
+                sample_rate: 48_000,
+                bit_depth: 24,
+                num_frames: 1024,
+                bpm_acid: Some(120.0),
+                bpm_detected: None,
+                bwf: None,
+                cue_markers: Vec::new(),
+                raw_riff_chunks: Vec::new(),
+            },
+            tracks,
+        });
+        let analysis = roughcut_core::dsp::analyze_session(&session, -18.0, 16.0);
+        (session, analysis)
+    }
+
+    #[test]
+    fn state_flavor_switch_preserves_macros_while_preset_applies_macros() {
+        let dir = temp_config_dir("flavor_macros");
+        let store = ConfigStore::from_dir(&dir);
+        store.init().expect("init store");
+
+        let mut state = AppState::new(store);
+        state.macros = MacroSettings {
+            drive: 0.82,
+            glue: 0.71,
+            tone: -0.35,
+            width: 1.40,
+        };
+        state.flavor_engine = FlavorEngine::Swiss71;
+        state.save_flavor_preset("warm-tape").expect("save preset");
+        assert_eq!(state.active_flavor_preset.as_deref(), Some("warm-tape"));
+
+        // Switching to a built-in Flavor engine keeps custom macros intact and clears preset badge.
+        state.macros = MacroSettings {
+            drive: 0.25,
+            glue: 0.90,
+            tone: 0.45,
+            width: 0.75,
+        };
+        state.select_flavor_engine(FlavorEngine::Brit70);
+        assert_eq!(state.flavor_engine, FlavorEngine::Brit70);
+        assert_eq!(state.active_flavor_preset, None);
+        assert!((state.macros.drive - 0.25).abs() < 1e-6);
+        assert!((state.macros.glue - 0.90).abs() < 1e-6);
+        assert!((state.macros.tone - 0.45).abs() < 1e-6);
+        assert!((state.macros.width - 0.75).abs() < 1e-6);
+
+        // Applying saved FlavorProfile restores both engine and stored macros.
+        state
+            .apply_flavor_preset("warm-tape")
+            .expect("apply preset");
+        assert_eq!(state.flavor_engine, FlavorEngine::Swiss71);
+        assert_eq!(state.active_flavor_preset.as_deref(), Some("warm-tape"));
+        assert!((state.macros.drive - 0.82).abs() < 1e-6);
+        assert!((state.macros.glue - 0.71).abs() < 1e-6);
+        assert!((state.macros.tone - (-0.35)).abs() < 1e-6);
+        assert!((state.macros.width - 1.40).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_ceiling_selection_and_strict_solo() {
+        let dir = temp_config_dir("ceiling_solo");
+        let store = ConfigStore::from_dir(&dir);
+        let mut state = AppState::new(store);
+
+        // Default formats contain WAV + Mp3Chat -> lossless ceiling (-1.0 dBTP).
+        assert!((state.active_preview_ceiling_dbtp() - (-1.0)).abs() < 1e-6);
+
+        // Remove WAV leaving only lossy Mp3Chat -> lossy ceiling (-1.5 dBTP).
+        state.toggle_export_format(ExportFormat::Wav);
+        assert_eq!(state.export_config.formats, vec![ExportFormat::Mp3Chat]);
+        assert!((state.active_preview_ceiling_dbtp() - (-1.5)).abs() < 1e-6);
+
+        // Cannot deselect the final remaining format.
+        state.toggle_export_format(ExportFormat::Mp3Chat);
+        assert_eq!(state.export_config.formats, vec![ExportFormat::Mp3Chat]);
+
+        // Adding FLAC switches back to lossless ceiling (-1.0 dBTP).
+        state.toggle_export_format(ExportFormat::Flac);
+        assert!((state.active_preview_ceiling_dbtp() - (-1.0)).abs() < 1e-6);
+
+        // Strict solo semantics: solo && mute on same track still counts as active solo.
+        let (session, analysis) = make_test_session(2);
+        let resolved = state.build_resolved_config(false).expect("resolved");
+        let raw_wf = WaveformOverview {
+            bins: vec![WaveformBin::default(); 4],
+            left_bins: vec![WaveformBin::default(); 4],
+            right_bins: vec![WaveformBin::default(); 4],
+            total_frames: 1024,
+            sample_rate: 48_000,
+        };
+        state.load_session_bundle(
+            session,
+            None,
+            0,
+            analysis,
+            resolved,
+            dir.join("test.roughcut.toml"),
+            false,
+            raw_wf,
+            LiveCalibrationTable::default(),
+        );
+        assert!(!state.any_solo_active());
+        {
+            let sess = state.session.as_mut().expect("session");
+            sess.tracks[0].solo = true;
+            sess.tracks[0].mute = true;
+        }
+        assert!(state.any_solo_active());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_build_resolved_config_clear_solo_clears_solo_flags() {
+        let dir = temp_config_dir("clear_solo");
+        let store = ConfigStore::from_dir(&dir);
+        let mut state = AppState::new(store);
+        let (session, analysis) = make_test_session(2);
+        let initial_resolved = state.build_resolved_config(false).expect("resolved");
+        let raw_wf = WaveformOverview {
+            bins: vec![WaveformBin::default(); 4],
+            left_bins: vec![WaveformBin::default(); 4],
+            right_bins: vec![WaveformBin::default(); 4],
+            total_frames: 1024,
+            sample_rate: 48_000,
+        };
+        state.load_session_bundle(
+            session,
+            None,
+            0,
+            analysis,
+            initial_resolved,
+            dir.join("test.roughcut.toml"),
+            false,
+            raw_wf,
+            LiveCalibrationTable::default(),
+        );
+
+        {
+            let sess = state.session.as_mut().expect("session");
+            sess.tracks[0].solo = true;
+            sess.tracks[1].mute = true;
+        }
+
+        let kept = state.build_resolved_config(false).expect("kept");
+        assert!(kept.tracks[&1].solo);
+        assert!(kept.tracks[&2].mute);
+
+        let cleared = state.build_resolved_config(true).expect("cleared");
+        assert!(!cleared.tracks[&1].solo);
+        assert!(!cleared.tracks[&2].solo);
+        assert!(cleared.tracks[&2].mute);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

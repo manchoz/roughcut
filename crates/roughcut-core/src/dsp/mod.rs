@@ -8,6 +8,7 @@ pub mod limiter;
 pub mod master_macros;
 pub mod pipeline;
 pub mod precondition;
+pub mod preview;
 pub mod primitives;
 
 #[cfg(test)]
@@ -38,6 +39,13 @@ pub use pipeline::{
 pub use precondition::{
     balance_gains_stereo, pan_gains_mono, precondition_stems_in_place, precondition_stems_parallel,
     AutoPeakTamer, ChannelPreconditioner, PreconditionedStem,
+};
+pub use preview::{
+    compute_live_calibration, compute_processed_waveform_overview,
+    compute_processed_waveform_overview_streaming, compute_raw_waveform_overview,
+    flavor_engine_from_index, flavor_engine_index, LiveCalibrationTable, LiveChannelStrip,
+    LivePreviewFrameParams, LiveTrackParams, PreviewDspGraph, PreviewTelemetrySnapshot,
+    StereoCubicResampler, WaveformBin, WaveformOverview,
 };
 pub use primitives::{
     db_to_lin, db_to_lin_f32, flush_subnormal, lin_to_db, one_pole_coeff,
