@@ -30,10 +30,10 @@ pub use master_macros::{
     glue_makeup_gain_db, glue_threshold_shift_db, glue_wet_mix, ToneTiltEq, WidthBassMono,
 };
 pub use pipeline::{
-    prepare_session, prepare_session_owned, prepare_session_with_progress,
-    process_prepared_session, process_session, process_session_with_progress, render_master_bus,
-    render_master_bus_with_progress, MasterBusProcessor, MasterBusRender, PipelineOptions,
-    PipelineOutput, PreparedSession,
+    prepare_session, prepare_session_owned, prepare_session_owned_with_progress,
+    prepare_session_with_progress, process_prepared_session, process_session,
+    process_session_with_progress, render_master_bus, render_master_bus_with_progress,
+    MasterBusProcessor, MasterBusRender, PipelineOptions, PipelineOutput, PreparedSession,
 };
 pub use precondition::{
     balance_gains_stereo, pan_gains_mono, precondition_stems_in_place, precondition_stems_parallel,

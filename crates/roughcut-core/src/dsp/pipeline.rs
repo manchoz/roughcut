@@ -163,11 +163,34 @@ pub fn prepare_session_owned(
     session: MultitrackSession,
     options: &PipelineOptions,
 ) -> Result<PreparedSession, DspError> {
+    prepare_session_owned_with_progress(session, options, None)
+}
+
+/// Consumes `session` and executes Pass 1 pre-conditioning in-place while reporting stage progress.
+pub fn prepare_session_owned_with_progress(
+    session: MultitrackSession,
+    options: &PipelineOptions,
+    progress: Option<&ProgressCallback>,
+) -> Result<PreparedSession, DspError> {
     let (sr, n_frames) = validate_session_for_prepare(&session)?;
+    emit_progress(
+        progress,
+        ProgressEvent::indeterminate(
+            ProgressStage::Analysis,
+            format!("{} tracks", session.tracks.len()),
+        ),
+    );
     let analysis = analyze_session(
         &session,
         options.auto_gain_target_dbfs,
         options.tame_crest_threshold_db,
+    );
+    emit_progress(
+        progress,
+        ProgressEvent::indeterminate(
+            ProgressStage::Precondition,
+            format!("{} tracks", session.tracks.len()),
+        ),
     );
     let stems = precondition_stems_in_place(
         session.tracks,

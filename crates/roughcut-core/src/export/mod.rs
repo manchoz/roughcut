@@ -20,9 +20,10 @@ use crate::config::{
     ConfigError, ExportConfig, ExportFormat, OutputDirectoryMode, ResolvedConfig,
 };
 use crate::dsp::{
-    limit_normalized_stereo, normalize_stereo_lufs, prepare_session_with_progress,
-    render_master_bus_with_progress, DspError, FinalizerReport, MasteringFlavor, PipelineOptions,
-    PreparedSession, SessionAnalysis, StereoSumMetrics, OFFLINE_LOOKAHEAD_MS,
+    limit_normalized_stereo, normalize_stereo_lufs, prepare_session_owned_with_progress,
+    prepare_session_with_progress, render_master_bus_with_progress, DspError, FinalizerReport,
+    MasterBusRender, MasteringFlavor, PipelineOptions, PreparedSession, SessionAnalysis,
+    StereoSumMetrics, OFFLINE_LOOKAHEAD_MS,
 };
 use crate::ingest::{MultitrackSession, PreservedRiffChunk, SessionMetadata};
 use crate::progress::{emit_progress, ProgressCallback, ProgressEvent, ProgressStage};
@@ -259,33 +260,8 @@ struct LimitedMaster {
     finalizer: FinalizerReport,
 }
 
-/// Runs Pass 1 + Pass 2 + multi-format export for `session`.
-pub fn export_session(
-    session: &MultitrackSession,
-    flavor: &mut dyn MasteringFlavor,
-    config: &ResolvedConfig,
-    options: &ExportOptions,
-) -> Result<ExportReport, ExportError> {
+fn collect_unique_formats(config: &ResolvedConfig) -> Result<Vec<ExportFormat>, ExportError> {
     config.validate()?;
-    let mut pipeline_opts =
-        PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
-    pipeline_opts.bypass = options.bypass;
-
-    let prepared = prepare_session_with_progress(session, &pipeline_opts, options.progress.as_ref())?;
-    let ctx = ExportSessionContext::from_session(session);
-    export_prepared_session(&ctx, &prepared, flavor, config, options)
-}
-
-/// Executes Pass 2 once on `prepared` and renders all configured export formats in parallel.
-pub fn export_prepared_session(
-    ctx: &ExportSessionContext,
-    prepared: &PreparedSession,
-    flavor: &mut dyn MasteringFlavor,
-    config: &ResolvedConfig,
-    options: &ExportOptions,
-) -> Result<ExportReport, ExportError> {
-    config.validate()?;
-
     let mut formats = Vec::with_capacity(config.export.formats.len());
     for &fmt in &config.export.formats {
         if !formats.contains(&fmt) {
@@ -297,41 +273,80 @@ pub fn export_prepared_session(
             "at least one export format must be specified".to_owned(),
         ));
     }
+    Ok(formats)
+}
 
+/// Runs Pass 1 + Pass 2 + multi-format export for `session`.
+pub fn export_session(
+    session: &MultitrackSession,
+    flavor: &mut dyn MasteringFlavor,
+    config: &ResolvedConfig,
+    options: &ExportOptions,
+) -> Result<ExportReport, ExportError> {
+    let _ = collect_unique_formats(config)?;
     let mut pipeline_opts =
         PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
     pipeline_opts.bypass = options.bypass;
 
-    // 1. Run Pass 2 (summing + auto-calibrate + flavor + TONE + WIDTH) once.
+    let progress = options.progress.as_ref();
+    let prepared = prepare_session_with_progress(session, &pipeline_opts, progress)?;
+    let ctx = ExportSessionContext::from_session(session);
+    let sr = prepared.sample_rate;
+    let bus = render_master_bus_with_progress(&prepared, flavor, &pipeline_opts, progress)?;
+    drop(prepared);
+    finish_export_from_bus(&ctx, sr, bus, config, options)
+}
+
+/// Consumes `session`, runs in-place Pass 1 + Pass 2, drops stem buffers before finalizing, and exports all configured formats.
+pub fn export_session_owned(
+    session: MultitrackSession,
+    flavor: &mut dyn MasteringFlavor,
+    config: &ResolvedConfig,
+    options: &ExportOptions,
+) -> Result<ExportReport, ExportError> {
+    let _ = collect_unique_formats(config)?;
+    let ctx = ExportSessionContext::from_session(&session);
+    let mut pipeline_opts =
+        PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
+    pipeline_opts.bypass = options.bypass;
+
+    let progress = options.progress.as_ref();
+    let prepared = prepare_session_owned_with_progress(session, &pipeline_opts, progress)?;
+    let sr = prepared.sample_rate;
+    let bus = render_master_bus_with_progress(&prepared, flavor, &pipeline_opts, progress)?;
+    drop(prepared);
+    finish_export_from_bus(&ctx, sr, bus, config, options)
+}
+
+/// Executes Pass 2 once on `prepared` and renders all configured export formats in parallel.
+pub fn export_prepared_session(
+    ctx: &ExportSessionContext,
+    prepared: &PreparedSession,
+    flavor: &mut dyn MasteringFlavor,
+    config: &ResolvedConfig,
+    options: &ExportOptions,
+) -> Result<ExportReport, ExportError> {
+    let _ = collect_unique_formats(config)?;
+    let mut pipeline_opts =
+        PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
+    pipeline_opts.bypass = options.bypass;
+
     let progress = options.progress.as_ref();
     let bus = render_master_bus_with_progress(prepared, flavor, &pipeline_opts, progress)?;
-    let sr = prepared.sample_rate;
+    finish_export_from_bus(ctx, prepared.sample_rate, bus, config, options)
+}
 
-    // 2. Build metadata & procedural 500x500 PNG cover art once.
-    let export_meta = build_export_metadata(
-        &ctx.session_name,
-        &ctx.metadata,
-        config,
-        options.date_override.as_deref(),
-    );
-    let any_supports_cover = formats.iter().any(|f| !matches!(f, ExportFormat::Wav));
-    let cover_png: Option<Arc<[u8]>> = if config.export.embed_cover_art && any_supports_cover {
-        emit_progress(
-            progress,
-            ProgressEvent::indeterminate(ProgressStage::CoverArt, "500x500 PNG"),
-        );
-        Some(Arc::from(render_cover_png(
-            &bus.left,
-            &bus.right,
-            config.flavor_engine,
-            &export_meta.title,
-            config.export.target_lufs,
-        )?))
-    } else {
-        None
-    };
+fn finish_export_from_bus(
+    ctx: &ExportSessionContext,
+    sr: u32,
+    bus: MasterBusRender,
+    config: &ResolvedConfig,
+    options: &ExportOptions,
+) -> Result<ExportReport, ExportError> {
+    let formats = collect_unique_formats(config)?;
+    let progress = options.progress.as_ref();
 
-    // 3. Group targets by `(trim_silence, ceiling_bits)` to avoid redundant LUFS & limiter passes.
+    // 1. Group targets by `(trim_silence, ceiling_bits)` to avoid redundant LUFS & limiter passes.
     emit_progress(
         progress,
         ProgressEvent::indeterminate(ProgressStage::Finalize, "LUFS & True-Peak"),
@@ -417,7 +432,40 @@ pub fn export_prepared_session(
         }
     }
 
-    // 4. Resolve output directory and fan out target encoders in parallel via `rayon`.
+    // 2. Build metadata & procedural 500x500 PNG cover art from the finalized non-WAV master.
+    let export_meta = build_export_metadata(
+        &ctx.session_name,
+        &ctx.metadata,
+        config,
+        options.date_override.as_deref(),
+    );
+    let cover_format = formats
+        .iter()
+        .copied()
+        .find(|f| !matches!(f, ExportFormat::Wav));
+    let cover_png: Option<Arc<[u8]>> = if config.export.embed_cover_art {
+        if let Some(fmt) = cover_format {
+            emit_progress(
+                progress,
+                ProgressEvent::indeterminate(ProgressStage::CoverArt, "500x500 PNG"),
+            );
+            let trim = config.export.should_trim_silence(fmt);
+            let ceiling_key = (config.export.true_peak_ceiling_for(fmt) * 100.0).round() as i32;
+            let master = &limited_masters[&(trim, ceiling_key)];
+            Some(Arc::from(render_cover_png(
+                &master.left,
+                &master.right,
+                config.flavor_engine,
+                config.export.target_lufs,
+            )?))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 3. Resolve output directory and fan out target encoders in parallel via `rayon`.
     let output_dir = resolve_output_dir(&ctx.source_path, &config.export)?;
     fs::create_dir_all(&output_dir)?;
 

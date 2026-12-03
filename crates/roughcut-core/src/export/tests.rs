@@ -248,7 +248,7 @@ fn cover_art_generates_valid_500x500_rgba_png_for_all_flavors() {
 
     let mut first_pixels = Vec::new();
     for (idx, engine) in FlavorEngine::all().into_iter().enumerate() {
-        let png_bytes = render_cover_png(&left, &right, engine, "jam03", -14.0)
+        let png_bytes = render_cover_png(&left, &right, engine, -14.0)
             .expect("render procedural cover png");
         assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
@@ -365,8 +365,8 @@ fn flac_export_writes_24bit_audio_vorbis_comments_and_picture() {
         ui: Default::default(),
     };
     let meta = build_export_metadata("jam_03", &session.metadata, &cfg, Some("2026-11-18"));
-    let cover = render_cover_png(&left, &right, FlavorEngine::Swiss71, "FLAC Test", -14.0)
-        .expect("render cover");
+    let cover =
+        render_cover_png(&left, &right, FlavorEngine::Swiss71, -14.0).expect("render cover");
 
     flac::write_flac(&out_flac, &left, &right, sr, &meta, Some(&cover)).expect("write flac");
 
@@ -423,8 +423,8 @@ fn mp3_export_tags_and_max_size_enforcement() {
     };
     cfg.export.target_lufs = -14.0;
     let meta = build_export_metadata("jam_03", &session.metadata, &cfg, Some("2026-11-18"));
-    let cover = render_cover_png(&left, &right, FlavorEngine::Tube60, "MP3 Test", -14.0)
-        .expect("render cover");
+    let cover =
+        render_cover_png(&left, &right, FlavorEngine::Tube60, -14.0).expect("render cover");
 
     let out_mp3 = dir.path().join("chat.mp3");
     let (bytes_len, abr) = mp3::write_mp3(
@@ -503,8 +503,8 @@ fn aac_export_writes_m4a_and_mp4_tags_when_ffmpeg_available() {
         ui: Default::default(),
     };
     let meta = build_export_metadata("jam_03", &session.metadata, &cfg, Some("2026-11-18"));
-    let cover = render_cover_png(&left, &right, FlavorEngine::Brit70, "AAC Test", -14.0)
-        .expect("render cover");
+    let cover =
+        render_cover_png(&left, &right, FlavorEngine::Brit70, -14.0).expect("render cover");
 
     let out_m4a = dir.path().join("master.m4a");
     let (bytes, kbps) = aac::write_aac(&out_m4a, &left, &right, sr, &meta, Some(&cover), None)
@@ -615,4 +615,197 @@ fn multi_target_parallel_export_honors_lufs_ceilings_and_naming() {
             .join("2026-11-18_jam_03_[SWISS-71]_-14LUFS_chat.mp3")
             .is_file());
     }
+}
+
+fn extract_flac_picture_png(flac_bytes: &[u8]) -> Vec<u8> {
+    assert!(flac_bytes.starts_with(b"fLaC"));
+    let mut cursor = 4_usize;
+    while cursor + 4 <= flac_bytes.len() {
+        let header = flac_bytes[cursor];
+        let is_last = (header & 0x80) != 0;
+        let block_type = header & 0x7F;
+        let block_len = u32::from_be_bytes([
+            0,
+            flac_bytes[cursor + 1],
+            flac_bytes[cursor + 2],
+            flac_bytes[cursor + 3],
+        ]) as usize;
+        cursor += 4;
+        let payload = &flac_bytes[cursor..cursor + block_len];
+        if block_type == 6 {
+            let mut p = 4_usize; // picture type
+            let mime_len = u32::from_be_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
+            p += 4 + mime_len;
+            let desc_len = u32::from_be_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
+            p += 4 + desc_len + 16; // width, height, depth, colors
+            let data_len = u32::from_be_bytes(payload[p..p + 4].try_into().unwrap()) as usize;
+            p += 4;
+            return payload[p..p + data_len].to_vec();
+        }
+        cursor += block_len;
+        if is_last {
+            break;
+        }
+    }
+    panic!("FLAC file missing METADATA_BLOCK_PICTURE");
+}
+
+#[test]
+fn export_session_owned_matches_borrowed_and_cover_reflects_finalized_audio() {
+    let dir = TempDirGuard::new("owned_and_cover");
+    let borrowed_dir = dir.path().join("borrowed");
+    let owned_dir = dir.path().join("owned");
+
+    let sr = 48_000_u32;
+    let lead_sil = sr as usize * 2; // 2.0s leading silence
+    let active = sr as usize * 2; // 2.0s active quiet (-30 dBFS) signal
+    let trail_sil = sr as usize * 2; // 2.0s trailing silence
+    let total = lead_sil + active + trail_sil;
+    let amp = 10.0_f32.powf(-30.0 / 20.0); // ~0.0316 (-30 dBFS)
+
+    let mut left = vec![0.0_f32; total];
+    let mut right = vec![0.0_f32; total];
+    for i in 0..active {
+        let t = i as f32 / sr as f32;
+        left[lead_sil + i] = amp * (2.0 * PI * 220.0 * t).sin();
+        right[lead_sil + i] = amp * (2.0 * PI * 330.0 * t).sin();
+    }
+
+    let session = MultitrackSession {
+        source_path: dir.path().join("quiet_session.wav"),
+        source_kind: SourceKind::WavFile,
+        name: "quiet_01".to_owned(),
+        metadata: SessionMetadata {
+            sample_rate: sr,
+            bit_depth: 24,
+            num_frames: total,
+            bpm_acid: None,
+            bpm_detected: None,
+            bwf: None,
+            cue_markers: Vec::new(),
+            raw_riff_chunks: Vec::new(),
+        },
+        tracks: vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 2),
+            name: "Quiet Mix".to_owned(),
+            audio: StemChannels::Stereo([left.clone(), right.clone()]),
+            is_silent: false,
+        }],
+    };
+
+    let store = crate::config::ConfigStore::from_dir(dir.path().join("cfg"));
+    let make_cfg = |out_dir: PathBuf| {
+        store
+            .resolve_effective(
+                None,
+                &RuntimeOverrides {
+                    flavor: Some("swiss-71".to_owned()),
+                    export: crate::config::ExportOverrides {
+                        formats: Some(vec![ExportFormat::Wav, ExportFormat::Flac]),
+                        output_mode: Some(crate::config::OutputDirectoryMode::Custom),
+                        output_dir: Some(out_dir),
+                        trim_silence: Some(true),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("resolve config")
+    };
+    let cfg_borrowed = make_cfg(borrowed_dir);
+    let cfg_owned = make_cfg(owned_dir);
+
+    let opts = ExportOptions {
+        bypass: false,
+        date_override: Some("2026-11-18".to_owned()),
+        progress: None,
+    };
+
+    let mut flavor_borrowed = create_flavor(cfg_borrowed.flavor_engine);
+    let report_borrowed =
+        export_session(&session, flavor_borrowed.as_mut(), &cfg_borrowed, &opts)
+            .expect("borrowed export_session");
+
+    let mut flavor_owned = create_flavor(cfg_owned.flavor_engine);
+    let report_owned = export_session_owned(session.clone(), flavor_owned.as_mut(), &cfg_owned, &opts)
+        .expect("owned export_session_owned");
+
+    assert_eq!(report_owned.analysis, report_borrowed.analysis);
+    assert_eq!(report_owned.sum_metrics, report_borrowed.sum_metrics);
+    assert_eq!(
+        report_owned.auto_calibrate_gain_db,
+        report_borrowed.auto_calibrate_gain_db
+    );
+    assert_eq!(report_owned.max_flavor_gr_db, report_borrowed.max_flavor_gr_db);
+    assert_eq!(report_owned.avg_flavor_gr_db, report_borrowed.avg_flavor_gr_db);
+    assert_eq!(report_owned.artifacts.len(), report_borrowed.artifacts.len());
+
+    for (owned_art, borrowed_art) in report_owned
+        .artifacts
+        .iter()
+        .zip(report_borrowed.artifacts.iter())
+    {
+        assert_eq!(owned_art.format, borrowed_art.format);
+        assert_eq!(owned_art.bytes_written, borrowed_art.bytes_written);
+        assert_eq!(
+            owned_art.trimmed_leading_frames,
+            borrowed_art.trimmed_leading_frames
+        );
+        assert_eq!(owned_art.final_frames, borrowed_art.final_frames);
+        assert_eq!(owned_art.finalizer, borrowed_art.finalizer);
+        assert_eq!(owned_art.bitrate_kbps, borrowed_art.bitrate_kbps);
+        assert_eq!(
+            fs::read(&owned_art.path).expect("read owned artifact"),
+            fs::read(&borrowed_art.path).expect("read borrowed artifact"),
+            "artifact bytes mismatch for {}",
+            owned_art.format
+        );
+    }
+
+    // Verify cover art was generated from trimmed + normalized audio rather than raw/untrimmed audio.
+    let flac_art = report_owned
+        .artifacts
+        .iter()
+        .find(|a| a.format == ExportFormat::Flac)
+        .expect("flac artifact present");
+    assert!(
+        flac_art.trimmed_leading_frames > 0,
+        "expected leading silence to be trimmed"
+    );
+    assert!(flac_art.final_frames < total);
+
+    let embedded_cover =
+        extract_flac_picture_png(&fs::read(&flac_art.path).expect("read exported flac"));
+    let raw_untrimmed_cover = render_cover_png(
+        &left,
+        &right,
+        cfg_owned.flavor_engine,
+        cfg_owned.export.target_lufs,
+    )
+    .expect("render raw untrimmed cover");
+    assert_ne!(
+        embedded_cover, raw_untrimmed_cover,
+        "exported cover should reflect finalized audio rather than raw quiet untrimmed input"
+    );
+
+    let pipeline_opts = PipelineOptions::from_resolved_config(
+        &cfg_owned,
+        cfg_owned.export.lossless_true_peak_dbtp,
+    );
+    let prepared = crate::dsp::prepare_session(&session, &pipeline_opts).expect("prepare");
+    let mut flavor_bus = create_flavor(cfg_owned.flavor_engine);
+    let bus = crate::dsp::render_master_bus(&prepared, flavor_bus.as_mut(), &pipeline_opts)
+        .expect("render bus");
+    let bus_unfinalized_cover = render_cover_png(
+        &bus.left,
+        &bus.right,
+        cfg_owned.flavor_engine,
+        cfg_owned.export.target_lufs,
+    )
+    .expect("render unfinalized bus cover");
+    assert_ne!(
+        embedded_cover, bus_unfinalized_cover,
+        "exported cover should differ from un-normalized/untrimmed master bus cover"
+    );
 }

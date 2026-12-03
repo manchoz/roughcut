@@ -2,7 +2,7 @@
 
 use crate::config::FlavorEngine;
 use crate::export::ExportError;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 const COVER_SIZE: u32 = 500;
 const WAVE_BUCKETS: usize = 180;
@@ -13,7 +13,6 @@ pub fn render_cover_png(
     left: &[f32],
     right: &[f32],
     flavor: FlavorEngine,
-    _title: &str,
     target_lufs: f32,
 ) -> Result<Vec<u8>, ExportError> {
     let mut pixmap = Pixmap::new(COVER_SIZE, COVER_SIZE)
@@ -251,7 +250,6 @@ fn draw_slash(
         ..Stroke::default()
     };
     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    let _ = FillRule::Winding;
 }
 
 fn text_width(text: &str, scale: f32) -> f32 {
