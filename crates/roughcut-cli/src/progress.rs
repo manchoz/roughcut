@@ -55,7 +55,7 @@ impl CliProgress {
                         let _ = stderr.flush();
                     }
                     tick = tick.wrapping_add(1);
-                    thread::sleep(Duration::from_millis(80));
+                    thread::park_timeout(Duration::from_millis(80));
                 }
             }))
         } else {
@@ -95,10 +95,23 @@ impl CliProgress {
         }))
     }
 
+    /// Prints a message to `stderr` without stopping the active progress ticker.
+    pub fn println_stderr(&self, msg: &str) {
+        if self.enabled {
+            let _state_guard = self.state.lock();
+            let mut stderr = io::stderr().lock();
+            let _ = write!(stderr, "\r\x1b[2K{msg}\n");
+            let _ = stderr.flush();
+        } else {
+            eprintln!("{msg}");
+        }
+    }
+
     /// Stops the background ticker and clears the terminal progress line.
     pub fn finish(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
         if self.enabled {

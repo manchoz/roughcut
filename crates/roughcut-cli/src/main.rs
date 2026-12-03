@@ -11,7 +11,7 @@ use roughcut_core::dsp::{
     SessionAnalysis,
 };
 use roughcut_core::export::{
-    export_session, write_preview_wav_24bit, ExportOptions, ExportReport,
+    export_session_owned, write_preview_wav_24bit, ExportOptions, ExportReport,
 };
 use roughcut_core::flavors::create_flavor;
 use roughcut_core::ingest::{
@@ -104,7 +104,7 @@ struct Cli {
     bypass: bool,
 
     /// Write a calibrated 24-bit WAV preview (-14.0 LUFS / -1.0 dBTP) for auditioning
-    #[arg(long, value_name = "OUT_WAV")]
+    #[arg(long, value_name = "OUT_WAV", conflicts_with = "out")]
     preview_wav: Option<PathBuf>,
 
     /// Comma-separated export targets (wav,flac,mp3-hq,mp3-chat,mp3-light,aac)
@@ -253,7 +253,11 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
             sidecar.include_silent_tracks = Some(true);
         }
         apply_export_overrides_to_sidecar(&mut sidecar.export, &export_overrides);
-        merge_track_overrides_into_sidecar(&mut sidecar.tracks, &track_overrides);
+        merge_track_overrides_into_sidecar(
+            &mut sidecar.tracks,
+            &track_overrides,
+            cli.only.is_some(),
+        );
         ConfigStore::save_sidecar(&sidecar_path, &sidecar).map_err(|e| e.to_string())?;
         println!("Saved session sidecar: {}", sidecar_path.display());
     }
@@ -273,9 +277,16 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         ..Default::default()
     };
 
-    let resolved = store
+    let mut resolved = store
         .resolve_effective(existing_sidecar.as_ref(), &runtime)
         .map_err(|e| e.to_string())?;
+    if let Some(only_indices) = cli.only.as_deref() {
+        for (&idx, cfg) in &mut resolved.tracks {
+            if !only_indices.contains(&idx) {
+                cfg.solo = false;
+            }
+        }
+    }
 
     let ingest_opts = IngestOptions {
         include_silent: resolved.include_silent_tracks,
@@ -290,7 +301,7 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
     if cli.probe && cli.out.is_none() && cli.preview_wav.is_none() {
         let probed = probe_session(input_path, &ingest_opts).map_err(|e| e.to_string())?;
         let available: Vec<usize> = probed.tracks.iter().map(|t| t.track_index).collect();
-        warn_missing_track_overrides(&resolved.tracks, &available);
+        warn_missing_track_overrides(&resolved.tracks, &available, None);
         print_probe(&probed, &resolved.tracks);
         return Ok(());
     }
@@ -307,21 +318,20 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
     let session = load_session(input_path, &ingest_opts).map_err(|e| e.to_string())?;
 
     let available: Vec<usize> = session.tracks.iter().map(|t| t.track_index).collect();
-    if resolved
-        .tracks
-        .keys()
-        .any(|idx| !available.contains(idx))
-    {
-        progress.finish();
-        warn_missing_track_overrides(&resolved.tracks, &available);
-    }
+    warn_missing_track_overrides(&resolved.tracks, &available, Some(&progress));
 
     let mut flavor = create_flavor(resolved.flavor_engine);
     let progress_cb = progress.callback();
 
-    if cli.out.is_some() {
-        let report = export_session(
-            &session,
+    let should_export = cli.out.is_some()
+        || (!cli.inspect && !cli.probe && cli.preview_wav.is_none() && !cli.save_session);
+
+    if should_export {
+        let session_name = session.name.clone();
+        let source_path = session.source_path.clone();
+        let sample_rate = session.metadata.sample_rate;
+        let report = export_session_owned(
+            session,
             flavor.as_mut(),
             &resolved,
             &ExportOptions {
@@ -335,8 +345,13 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         progress.finish();
 
         if cli.inspect {
+            let summary = ExportSessionSummary {
+                name: &session_name,
+                source_path: &source_path,
+                available_tracks: &available,
+            };
             print_export_session_header(
-                &session,
+                &summary,
                 flavor.id(),
                 &resolved.flavor_name,
                 &report,
@@ -344,31 +359,7 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
                 cli.bypass,
             );
         }
-        print_export_report(&report, session.metadata.sample_rate);
-
-        if let Some(out_wav) = cli.preview_wav.as_deref() {
-            let mut pipeline_opts = PipelineOptions::from_resolved_config(
-                &resolved,
-                resolved.export.lossless_true_peak_dbtp,
-            );
-            pipeline_opts.bypass = cli.bypass;
-            let output =
-                process_session_with_progress(&session, flavor.as_mut(), &pipeline_opts, None)
-                    .map_err(|e| e.to_string())?;
-            write_preview_wav_24bit(
-                out_wav,
-                &output.left,
-                &output.right,
-                session.metadata.sample_rate,
-            )
-            .map_err(|e| format!("failed to write preview WAV '{}': {e}", out_wav.display()))?;
-            println!(
-                "Wrote 24-bit calibrated preview WAV: {} ({:.2} LUFS, {:.2} dBTP)",
-                out_wav.display(),
-                output.finalizer.final_lufs,
-                output.finalizer.final_true_peak_dbtp
-            );
-        }
+        print_export_report(&report, sample_rate);
 
         return Ok(());
     }
@@ -442,6 +433,7 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
 fn warn_missing_track_overrides(
     track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
     available: &[usize],
+    progress: Option<&CliProgress>,
 ) {
     let missing_tracks: Vec<usize> = track_configs
         .keys()
@@ -449,10 +441,15 @@ fn warn_missing_track_overrides(
         .filter(|idx| !available.contains(idx))
         .collect();
     if !missing_tracks.is_empty() {
-        eprintln!(
+        let msg = format!(
             "warning: track override index {:?} not present in session (available: {:?})",
             missing_tracks, available
         );
+        if let Some(progress) = progress {
+            progress.println_stderr(&msg);
+        } else {
+            eprintln!("{msg}");
+        }
     }
 }
 
@@ -469,17 +466,36 @@ fn build_cli_track_overrides(
     }
     if let Some(indices) = only {
         for &idx in indices {
+            let is_excluded = exclude.is_some_and(|ex| ex.contains(&idx));
             let entry = by_idx.entry(idx).or_insert_with(|| TrackOverride::new(idx));
             entry.solo = Some(true);
+            if !is_excluded {
+                entry.mute = Some(false);
+            }
         }
     }
     by_idx.into_values().collect()
 }
 
+fn track_override_is_empty(ov: &TrackOverride) -> bool {
+    ov.label.is_none()
+        && ov.trim_db.is_none()
+        && ov.pan.is_none()
+        && ov.tame.is_none()
+        && ov.mute.is_none()
+        && ov.solo.is_none()
+}
+
 fn merge_track_overrides_into_sidecar(
     dst: &mut Vec<TrackOverride>,
     incoming: &[TrackOverride],
+    clear_previous_solos: bool,
 ) {
+    if clear_previous_solos {
+        for existing in dst.iter_mut() {
+            existing.solo = None;
+        }
+    }
     for ov in incoming {
         if let Some(existing) = dst.iter_mut().find(|t| t.track_index == ov.track_index) {
             if ov.mute.is_some() {
@@ -492,6 +508,7 @@ fn merge_track_overrides_into_sidecar(
             dst.push(ov.clone());
         }
     }
+    dst.retain(|t| !track_override_is_empty(t));
     dst.sort_by_key(|t| t.track_index);
 }
 
@@ -519,8 +536,14 @@ fn apply_export_overrides_to_sidecar(dst: &mut ExportOverrides, src: &ExportOver
     }
 }
 
+struct ExportSessionSummary<'a> {
+    name: &'a str,
+    source_path: &'a Path,
+    available_tracks: &'a [usize],
+}
+
 fn print_export_session_header(
-    session: &MultitrackSession,
+    session: &ExportSessionSummary<'_>,
     flavor_id: &str,
     flavor_name: &str,
     report: &ExportReport,
@@ -533,19 +556,19 @@ fn print_export_session_header(
         format!("{flavor_name} [{flavor_id}]")
     };
     let any_solo = session
-        .tracks
+        .available_tracks
         .iter()
-        .any(|t| track_configs.get(&t.track_index).is_some_and(|c| c.solo));
+        .any(|idx| track_configs.get(idx).is_some_and(|c| c.solo));
     let excluded: Vec<String> = session
-        .tracks
+        .available_tracks
         .iter()
-        .filter(|t| {
-            let cfg = track_configs.get(&t.track_index);
+        .filter(|idx| {
+            let cfg = track_configs.get(idx);
             let muted = cfg.is_some_and(|c| c.mute);
             let soloed = cfg.is_some_and(|c| c.solo);
             muted || (any_solo && !soloed)
         })
-        .map(|t| format!("{:02}", t.track_index))
+        .map(|idx| format!("{idx:02}"))
         .collect();
 
     println!("Session : {} ({})", session.name, session.source_path.display());
@@ -1213,5 +1236,185 @@ mod tests {
 
         // Neither --probe nor Pass-1-only --inspect should create ./RoughCut/ output artifacts.
         assert!(!dir.path().join("RoughCut").exists());
+    }
+
+    #[test]
+    fn cli_preview_wav_conflicts_with_out() {
+        let parsed = Cli::try_parse_from([
+            "roughcut",
+            "--out",
+            "wav",
+            "--preview-wav",
+            "preview.wav",
+            "input.wav",
+        ]);
+        assert!(
+            parsed.is_err(),
+            "--preview-wav and --out should conflict in CLI argument parsing"
+        );
+    }
+
+    #[test]
+    fn cli_save_session_and_default_export_from_sidecar() {
+        let dir = TempDirGuard::new("cli_default_export");
+        let cfg_dir = dir.path().join("cfg");
+        let in_wav = dir.path().join("sidecar_jam.wav");
+        let default_out_dir = dir.path().join("RoughCut");
+        write_test_stereo_wav(&in_wav, 48_000, 48_000 * 2);
+
+        // 1) --flavor tube-60 --save-session (without --out) creates sidecar only, no export.
+        let save_only_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--flavor",
+            "tube-60",
+            "--no-progress",
+            "--save-session",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse save-only cli");
+        let store =
+            ConfigStore::resolve(save_only_cli.config_dir.as_deref()).expect("resolve store");
+        run_session(&store, &in_wav, &save_only_cli).expect("run save-only session");
+
+        let sidecar_path = ConfigStore::sidecar_path_for_source(&in_wav);
+        assert!(sidecar_path.is_file(), "expected saved sidecar");
+        assert!(
+            !default_out_dir.exists(),
+            "--save-session without --out must not create RoughCut/ export dir"
+        );
+
+        // 2) --out flac --flavor tube-60 --save-session saves formats=[Flac] and exports;
+        //    after removing RoughCut/, running with no --out flag re-exports .flac from sidecar.
+        let save_flac_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "flac",
+            "--flavor",
+            "tube-60",
+            "--no-progress",
+            "--save-session",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --out flac --save-session");
+        run_session(&store, &in_wav, &save_flac_cli).expect("run --out flac --save-session");
+
+        let loaded_sidecar = ConfigStore::load_sidecar(&sidecar_path)
+            .expect("load sidecar")
+            .expect("sidecar present");
+        assert_eq!(loaded_sidecar.flavor.as_deref(), Some("tube-60"));
+        assert_eq!(
+            loaded_sidecar.export.formats.as_deref(),
+            Some(&[ExportFormat::Flac][..])
+        );
+        assert!(default_out_dir.is_dir(), "expected export dir from --out flac");
+        fs::remove_dir_all(&default_out_dir).expect("remove initial export dir");
+
+        let default_run_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse bare default export cli");
+        run_session(&store, &in_wav, &default_run_cli).expect("run default export from sidecar");
+
+        let entries: Vec<String> = fs::read_dir(&default_out_dir)
+            .expect("read default RoughCut dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 1, "expected 1 .flac file: {entries:?}");
+        assert!(
+            entries[0].ends_with(".flac") && entries[0].contains("[TUBE-60]"),
+            "expected tube-60 .flac export from sidecar, got {entries:?}"
+        );
+    }
+
+    fn tone_energy_at_hz(samples: &[f32], sample_rate: u32, freq_hz: f32) -> f64 {
+        let mut re = 0.0_f64;
+        let mut im = 0.0_f64;
+        let step = 2.0 * std::f64::consts::PI * f64::from(freq_hz) / f64::from(sample_rate);
+        for (i, &s) in samples.iter().enumerate() {
+            let phase = step * i as f64;
+            re += f64::from(s) * phase.cos();
+            im += f64::from(s) * phase.sin();
+        }
+        (re * re + im * im).sqrt() / samples.len().max(1) as f64
+    }
+
+    #[test]
+    fn cli_only_overrides_previous_sidecar_only_and_exclude() {
+        let dir = TempDirGuard::new("cli_only_authoritative");
+        let cfg_dir = dir.path().join("cfg");
+        let stems_dir = dir.path().join("stems");
+        let first_preview = dir.path().join("preview_step1.wav");
+        let second_preview = dir.path().join("preview_step2.wav");
+        fs::create_dir_all(&stems_dir).expect("create stems dir");
+
+        let sr = 48_000u32;
+        let frames = sr as usize;
+        // Track 1: 220 Hz tone; Track 2: 880 Hz tone.
+        let trk1: Vec<f32> = (0..frames)
+            .map(|i| 0.35 * (2.0 * PI * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let trk2: Vec<f32> = (0..frames)
+            .map(|i| 0.35 * (2.0 * PI * 880.0 * i as f32 / sr as f32).sin())
+            .collect();
+        write_preview_wav_24bit(&stems_dir.join("01_bass.wav"), &trk1, &trk1, sr)
+            .expect("write stem 1");
+        write_preview_wav_24bit(&stems_dir.join("02_lead.wav"), &trk2, &trk2, sr)
+            .expect("write stem 2");
+
+        // Step 1: Save --only 1 --exclude 2 --save-session (sidecar has trk 1 solo, trk 2 mute).
+        let step1_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--only",
+            "1",
+            "--exclude",
+            "2",
+            "--no-progress",
+            "--save-session",
+            "--preview-wav",
+            first_preview.to_str().unwrap(),
+            stems_dir.to_str().unwrap(),
+        ])
+        .expect("parse step 1");
+        let store = ConfigStore::resolve(step1_cli.config_dir.as_deref()).expect("resolve store");
+        run_session(&store, &stems_dir, &step1_cli).expect("run step 1");
+
+        // Step 2: Run --only 2 --preview-wav ... without --save-session.
+        // Must play ONLY track 2 (880 Hz, non-silent) and NOT track 1 (220 Hz).
+        let step2_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--only",
+            "2",
+            "--no-progress",
+            "--preview-wav",
+            second_preview.to_str().unwrap(),
+            stems_dir.to_str().unwrap(),
+        ])
+        .expect("parse step 2");
+        run_session(&store, &stems_dir, &step2_cli).expect("run step 2");
+
+        let reloaded = load_session(&second_preview, &IngestOptions::default())
+            .expect("reload step 2 preview");
+        let left = match &reloaded.tracks[0].audio {
+            StemChannels::Stereo([l, _]) | StemChannels::Mono(l) => l.as_slice(),
+        };
+        let e220 = tone_energy_at_hz(left, sr, 220.0);
+        let e880 = tone_energy_at_hz(left, sr, 880.0);
+        assert!(
+            e880 > 0.05 && e880 > e220 * 20.0,
+            "expected ONLY track 2 (880 Hz) to play, got e880={e880:.6}, e220={e220:.6}"
+        );
     }
 }
