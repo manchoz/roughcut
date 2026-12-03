@@ -90,17 +90,7 @@ impl MultitrackSource for WavPackSource {
     }
 
     fn probe(&self) -> Result<SessionMetadata, IngestError> {
-        let info = parse_wavpack_metadata(&self.path)?;
-        Ok(SessionMetadata {
-            sample_rate: info.sample_rate,
-            bit_depth: info.bit_depth,
-            num_frames: info.num_frames,
-            bpm_acid: info.riff.bpm_acid,
-            bpm_detected: None,
-            bwf: info.riff.bwf,
-            cue_markers: info.riff.cue_markers,
-            raw_riff_chunks: info.riff.raw_riff_chunks,
-        })
+        Ok(self.probe_session(&IngestOptions::default())?.metadata)
     }
 
     fn load(&self, options: &IngestOptions) -> Result<MultitrackSession, IngestError> {

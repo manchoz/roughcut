@@ -53,13 +53,7 @@ impl MultitrackSource for WavSource {
     }
 
     fn probe(&self) -> Result<SessionMetadata, IngestError> {
-        let file = File::open(&self.path).map_err(|source| IngestError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
-        let mut reader = BufReader::new(file);
-        let (hdr, meta) = riff::parse_wav_stream(&mut reader)?;
-        Ok(session_metadata_from_wav(&hdr, meta, None))
+        Ok(self.probe_session(&IngestOptions::default())?.metadata)
     }
 
     fn load(&self, options: &IngestOptions) -> Result<MultitrackSession, IngestError> {

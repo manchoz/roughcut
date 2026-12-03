@@ -165,18 +165,10 @@ impl Tp7BundleSource {
             })
             .map(|pair| {
                 let is_stereo = pair.left_channel != pair.right_channel;
-                let default_name = if !is_stereo {
-                    format!("TRK {:02} (Ch {})", pair.pair_index, pair.left_channel)
-                } else {
-                    format!(
-                        "TRK {:02} (Ch {}-{})",
-                        pair.pair_index, pair.left_channel, pair.right_channel
-                    )
-                };
                 TrackProbe {
                     track_index: pair.pair_index,
                     source_channels: (pair.left_channel, pair.right_channel),
-                    name: pair.name.clone().unwrap_or(default_name),
+                    name: pair_track_name(pair, is_stereo),
                     is_stereo,
                     is_silent: Some(!pair.has_audio || pair.is_digital_zero),
                     peak_dbfs: pair.peak_dbfs,
@@ -189,7 +181,7 @@ impl Tp7BundleSource {
         Ok(SessionProbe {
             source_path: self.bundle_dir.clone(),
             source_kind: SourceKind::Tp7Bundle,
-            name: derive_session_name(&self.bundle_dir),
+            name: manifest_session_name(&manifest, &self.bundle_dir),
             metadata,
             tracks,
         })
@@ -234,18 +226,7 @@ impl MultitrackSource for Tp7BundleSource {
             return Err(IngestError::EmptySession(self.bundle_dir.clone()));
         }
 
-        let name = manifest
-            .source_filename
-            .as_deref()
-            .map(|s| {
-                Path::new(s)
-                    .file_stem()
-                    .and_then(|st| st.to_str())
-                    .unwrap_or(s)
-                    .to_owned()
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| derive_session_name(&self.bundle_dir));
+        let name = manifest_session_name(&manifest, &self.bundle_dir);
 
         Ok(MultitrackSession {
             source_path: self.bundle_dir.clone(),
@@ -255,6 +236,41 @@ impl MultitrackSource for Tp7BundleSource {
             tracks,
         })
     }
+}
+
+fn manifest_session_name(manifest: &Tp7Manifest, bundle_dir: &Path) -> String {
+    manifest
+        .source_filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            Path::new(s)
+                .file_stem()
+                .and_then(|st| st.to_str())
+                .map(str::trim)
+                .unwrap_or(s)
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| derive_session_name(bundle_dir))
+}
+
+fn pair_track_name(pair: &Tp7StereoPair, is_stereo: bool) -> String {
+    let default_name = if is_stereo {
+        format!(
+            "TRK {:02} (Ch {}-{})",
+            pair.pair_index, pair.left_channel, pair.right_channel
+        )
+    } else {
+        format!("TRK {:02} (Ch {})", pair.pair_index, pair.left_channel)
+    };
+    pair.name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(default_name)
 }
 
 fn build_session_metadata(manifest: &Tp7Manifest) -> Result<SessionMetadata, IngestError> {
@@ -382,21 +398,7 @@ fn decode_pair(
     options: &IngestOptions,
 ) -> Result<StemTrack, IngestError> {
     let is_odd_mono = pair.right_channel == pair.left_channel;
-    let default_name = if is_odd_mono {
-        format!("TRK {:02} (Ch {})", pair.pair_index, pair.left_channel)
-    } else {
-        format!(
-            "TRK {:02} (Ch {}-{})",
-            pair.pair_index, pair.left_channel, pair.right_channel
-        )
-    };
-    let name = pair
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or(default_name);
+    let name = pair_track_name(pair, !is_odd_mono);
 
     let Some(stem_filename) = pair.flac_filename.as_deref() else {
         let n = manifest.num_frames;

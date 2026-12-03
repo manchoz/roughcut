@@ -2,7 +2,7 @@
 
 use crate::ingest::flac;
 use crate::ingest::riff::RiffMetadata;
-use crate::ingest::wav::{self, decode_wav_file};
+use crate::ingest::wav::decode_wav_file;
 use crate::ingest::{
     derive_session_name, IngestError, IngestOptions, MultitrackSession, MultitrackSource,
     SessionMetadata, SessionProbe, SourceKind, StemChannels, StemTrack, TrackProbe,
@@ -32,6 +32,7 @@ impl StemDirectorySource {
         let mut max_frames = 0usize;
         let mut merged_meta = RiffMetadata::default();
         let mut tracks = Vec::with_capacity(files.len());
+        let mut next_ch_cursor = 1usize;
 
         for (idx, path) in files.iter().enumerate() {
             let track_index = idx + 1;
@@ -78,9 +79,12 @@ impl StemDirectorySource {
                         merged_meta.raw_riff_chunks = meta.raw_riff_chunks;
                     }
                     let is_stereo = hdr.num_channels >= 2;
+                    let ch_count = if is_stereo { 2 } else { 1 };
+                    let source_channels = (next_ch_cursor, next_ch_cursor + ch_count - 1);
+                    next_ch_cursor += ch_count;
                     tracks.push(TrackProbe {
                         track_index,
-                        source_channels: if is_stereo { (1, 2) } else { (1, 1) },
+                        source_channels,
                         name,
                         is_stereo,
                         is_silent: None,
@@ -106,9 +110,12 @@ impl StemDirectorySource {
                         max_frames = max_frames.max(frames as usize);
                     }
                     let is_stereo = info.channels >= 2;
+                    let ch_count = if is_stereo { 2 } else { 1 };
+                    let source_channels = (next_ch_cursor, next_ch_cursor + ch_count - 1);
+                    next_ch_cursor += ch_count;
                     tracks.push(TrackProbe {
                         track_index,
-                        source_channels: if is_stereo { (1, 2) } else { (1, 1) },
+                        source_channels,
                         name,
                         is_stereo,
                         is_silent: None,
@@ -186,78 +193,7 @@ impl MultitrackSource for StemDirectorySource {
     }
 
     fn probe(&self) -> Result<SessionMetadata, IngestError> {
-        let files = self.discover_stem_files()?;
-        let mut sample_rate = None;
-        let mut bit_depth = 24u16;
-        let mut max_frames = 0usize;
-        let mut merged_meta = RiffMetadata::default();
-
-        for path in &files {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase);
-            match ext.as_deref() {
-                Some("wav" | "rf64") => {
-                    let meta = wav::WavSource::new(path).probe()?;
-                    if let Some(expected) = sample_rate {
-                        if meta.sample_rate != expected {
-                            return Err(IngestError::SampleRateMismatch {
-                                expected,
-                                found: meta.sample_rate,
-                                path: path.clone(),
-                            });
-                        }
-                    } else {
-                        sample_rate = Some(meta.sample_rate);
-                        bit_depth = meta.bit_depth;
-                    }
-                    max_frames = max_frames.max(meta.num_frames);
-                    if merged_meta.bwf.is_none() {
-                        merged_meta.bwf = meta.bwf;
-                    }
-                    if merged_meta.bpm_acid.is_none() {
-                        merged_meta.bpm_acid = meta.bpm_acid;
-                    }
-                    if merged_meta.cue_markers.is_empty() {
-                        merged_meta.cue_markers = meta.cue_markers;
-                    }
-                    if merged_meta.raw_riff_chunks.is_empty() {
-                        merged_meta.raw_riff_chunks = meta.raw_riff_chunks;
-                    }
-                }
-                Some("flac") => {
-                    let info = flac::read_flac_streaminfo_file(path)?;
-                    if let Some(expected) = sample_rate {
-                        if info.sample_rate != expected {
-                            return Err(IngestError::SampleRateMismatch {
-                                expected,
-                                found: info.sample_rate,
-                                path: path.clone(),
-                            });
-                        }
-                    } else {
-                        sample_rate = Some(info.sample_rate);
-                        bit_depth = info.bits_per_sample;
-                    }
-                    if let Some(frames) = info.total_samples {
-                        max_frames = max_frames.max(frames as usize);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        Ok(SessionMetadata {
-            sample_rate: sample_rate.unwrap_or(48_000),
-            bit_depth,
-            num_frames: max_frames,
-            bpm_acid: merged_meta.bpm_acid,
-            bpm_detected: None,
-            bwf: merged_meta.bwf,
-            cue_markers: merged_meta.cue_markers,
-            raw_riff_chunks: merged_meta.raw_riff_chunks,
-        })
+        Ok(self.probe_session()?.metadata)
     }
 
     fn load(&self, options: &IngestOptions) -> Result<MultitrackSession, IngestError> {

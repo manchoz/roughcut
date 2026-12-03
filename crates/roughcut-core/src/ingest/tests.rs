@@ -966,6 +966,7 @@ fn probe_session_is_header_only_for_tp7_wav_and_stems() {
     fs::create_dir_all(&bundle_dir).expect("create tp7 dir");
     let manifest = serde_json::json!({
         "format_version": 1,
+        "source_filename": "studio_take.wav",
         "sample_rate": sr,
         "bit_depth": 24,
         "num_channels": 4,
@@ -987,6 +988,7 @@ fn probe_session_is_header_only_for_tp7_wav_and_stems() {
                 "pair_index": 2,
                 "left_channel": 3,
                 "right_channel": 4,
+                "name": "   \t  ",
                 "has_audio": false,
                 "is_digital_zero": true,
                 "flac_filename": null
@@ -1001,6 +1003,7 @@ fn probe_session_is_header_only_for_tp7_wav_and_stems() {
 
     let probed_active = crate::ingest::probe_session(&bundle_dir, &IngestOptions::default())
         .expect("probe tp7 active only");
+    assert_eq!(probed_active.name, "studio_take");
     assert_eq!(probed_active.metadata.bpm_acid, Some(120.0));
     assert_eq!(probed_active.tracks.len(), 1);
     assert_eq!(probed_active.tracks[0].name, "Synths");
@@ -1016,7 +1019,9 @@ fn probe_session_is_header_only_for_tp7_wav_and_stems() {
         },
     )
     .expect("probe tp7 include_silent");
+    assert_eq!(probed_all.name, "studio_take");
     assert_eq!(probed_all.tracks.len(), 2);
+    assert_eq!(probed_all.tracks[1].name, "TRK 02 (Ch 3-4)");
     assert_eq!(probed_all.tracks[1].is_silent, Some(true));
 
     // 2. Multitrack WAV header-only probe (4ch -> 2 stereo pairs or 4 mono tracks).
@@ -1051,4 +1056,36 @@ fn probe_session_is_header_only_for_tp7_wav_and_stems() {
     .expect("probe 4ch wav mono");
     assert_eq!(wav_mono.tracks.len(), 4);
     assert!(!wav_mono.tracks[0].is_stereo);
+
+    // 3. 2-file stereo stem directory probe reports sequential source_channels matching load_session.
+    let stem_dir = dir.path().join("stereo_stems");
+    fs::create_dir_all(&stem_dir).expect("create stereo stems dir");
+    let st_l = sine_wave(220.0, 0.3, sr, frames);
+    let st_r = sine_wave(330.0, 0.3, sr, frames);
+    fs::write(
+        stem_dir.join("01_drums.wav"),
+        build_wav_bytes(sr, 24, false, &[st_l.clone(), st_r.clone()], None, None, None, None),
+    )
+    .expect("write stem 1");
+    fs::write(
+        stem_dir.join("02_synths.flac"),
+        encode_flac_via_flacenc(&[st_l, st_r], sr, 24),
+    )
+    .expect("write stem 2");
+
+    let probed_stems = crate::ingest::probe_session(&stem_dir, &IngestOptions::default())
+        .expect("probe stereo stems");
+    let loaded_stems = load_session(&stem_dir, &IngestOptions::default())
+        .expect("load stereo stems");
+    assert_eq!(probed_stems.tracks.len(), 2);
+    assert_eq!(probed_stems.tracks[0].source_channels, (1, 2));
+    assert_eq!(probed_stems.tracks[1].source_channels, (3, 4));
+    assert_eq!(
+        probed_stems.tracks[0].source_channels,
+        loaded_stems.tracks[0].source_channels
+    );
+    assert_eq!(
+        probed_stems.tracks[1].source_channels,
+        loaded_stems.tracks[1].source_channels
+    );
 }
