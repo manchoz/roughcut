@@ -96,7 +96,7 @@ cargo run --release -p roughcut-ui -- path/to/session.tp7
 ```
 
 * **Open & Inspect:** Click **`OPEN SESSION`** (native macOS `NSOpenPanel` supporting `.tp7/` bundles including iCloud Drive, `.wv`, `.wav`/RF64, and stem folders), pick from **`RECENT`** cards (with live format/size/duration/sidecar metadata), or drag-and-drop onto the window or Dock icon. Click **`INFO`** in the transport footer any time to open the full session probe & Pass 1 stem readout.
-* **Audition & Shape:** Switch between the 5 mastering flavors in real time, dial **`DRIVE` / `GLUE` / `TONE` / `WIDTH`**, monitor the backlit **`GAIN REDUCTION`** VU meter, tweak per-stem **`TRIM` / `PAN` / `TAME` / `M` / `S`**, and toggle **`A/B BYPASS`** or the **`RAW`** waveform outline overlay.
+* **Audition & Shape:** Switch between the 5 mastering flavors in real time, dial **`DRIVE` / `GLUE` / `TONE` / `WIDTH`**, monitor the full-height backlit **`dB` / `GR`** VU meter (with live `CEIL`, `OUT`, `LIM`, and `300 ms` markings), tweak per-stem **`TRIM` / `PAN` / `TAME` / `M` / `S`** with inline Pass 1 telemetry, and toggle **`A/B BYPASS`** or the fixed-scale **`RAW`** waveform outline overlay.
 * **Export:** Select one or more output formats via the 5 bottom-deck pills (`WAV`, `FLAC`, `320`, `CHAT`, `AAC`) plus `MP3 Light` in the **`AUDIO`** utility menu, optionally configure silence trimming or a size cap, and click **`RENDER`**.
 
 See [`docs/USAGE.md`](docs/USAGE.md) for full CLI and Desktop GUI documentation.

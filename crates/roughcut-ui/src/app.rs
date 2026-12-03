@@ -10,10 +10,11 @@ use crate::readout::{
     format_recent_meta_summary, paint_hardware_progress_bar, recent_display_label,
     truncate_label,
 };
-use crate::state::{AppState, ExportUiState, RecentSessionMeta, SetupApplyEffect};
+use crate::state::{AppState, ExportUiState, RecentSessionMeta, SetupApplyEffect, TrackUiState};
 use crate::theme::{
-    blend_color, flavor_accent, paint_dark_anodized_panel, paint_recessed_groove_h,
-    paint_recessed_groove_v, with_alpha, AMBER_LED, BG_CHASSIS, BG_HEADER, BG_PANEL, BG_RECESS,
+    blend_color, embossed_label, flavor_accent, paint_dark_anodized_panel, paint_embossed_galley,
+    paint_embossed_text, paint_recessed_groove_h, paint_recessed_groove_v,
+    subtle_embossed_layout_job, with_alpha, AMBER_LED, BG_CHASSIS, BG_HEADER, BG_PANEL, BG_RECESS,
     BORDER_DARK, BORDER_SUBTLE, CLIP_RED, KNOB_GLUE, STEM_EDGE_ACTIVE, TEXT_ENGRAVED, TEXT_MUTED,
     TEXT_PRIMARY,
 };
@@ -33,6 +34,85 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_LOOP_SECONDS: f64 = 12.0;
 const STEMS_DEFAULT_WIDTH: f32 = 316.0;
+
+/// Deterministic geometry for a single horizontal stem strip inside `draw_stems_drawer`.
+/// Centers `[ M ]` / `[ S ]` + `PAN` visually between the stereo VU meter and the `TRIM` dial,
+/// and aligns the `TRK {:02}` / `TAME` header row on the exact vertical centerline of `[ M ]` / `[ S ]`.
+#[derive(Debug, Clone, Copy)]
+struct TrackStripLayout {
+    left_col_w: f32,
+    gap_left: f32,
+    mid_col_w: f32,
+    gap_right: f32,
+    right_col_w: f32,
+    top_row_h: f32,
+    shared_top_pad: f32,
+}
+
+impl TrackStripLayout {
+    const MID_COL_W: f32 = 52.0; // `[ M ]` (24) + 4 + `[ S ]` (24) == `RotaryKnob::pan` width (52)
+    const RIGHT_COL_W: f32 = 66.0; // `RotaryKnob::trim` width (dial left edge sits +15.9 px inside)
+    const GAP_LEFT: f32 = 18.0; // VU meter right edge -> `[ M ]` left edge
+    const GAP_RIGHT: f32 = 2.0; // `[ S ]` right edge -> `TRIM` column (2.0 + 15.9 = 17.9 px visual gap)
+    const TOP_ROW_H: f32 = 20.0; // Matches `[ M ]` / `[ S ]` button height
+    const LEFT_METER_TOP_GAP: f32 = 9.0; // Gap between `TRK {:02}` row and `32 px` VU meter slot
+    const LEFT_INFO_TOP_GAP: f32 = 9.0; // Gap between VU meter slot and quick info line
+    const LEFT_INFO_H: f32 = 14.0; // Quick track info band (`20 + 9 + 32 + 9 + 14 == 84.0`)
+    const MID_STACK_H: f32 = 84.0; // 20 (`M`/`S`) + 4 (gap) + 60 (`PAN` knob)
+
+    fn compute(content_size: egui::Vec2) -> Self {
+        let left_col_w = (content_size.x
+            - Self::GAP_LEFT
+            - Self::MID_COL_W
+            - Self::GAP_RIGHT
+            - Self::RIGHT_COL_W)
+            .max(108.0);
+        let shared_top_pad = ((content_size.y - Self::MID_STACK_H) * 0.5).max(0.0);
+        Self {
+            left_col_w,
+            gap_left: Self::GAP_LEFT,
+            mid_col_w: Self::MID_COL_W,
+            gap_right: Self::GAP_RIGHT,
+            right_col_w: Self::RIGHT_COL_W,
+            top_row_h: Self::TOP_ROW_H,
+            shared_top_pad,
+        }
+    }
+
+    #[cfg(test)]
+    fn left_stack_height() -> f32 {
+        Self::TOP_ROW_H
+            + Self::LEFT_METER_TOP_GAP
+            + crate::widgets::STEM_METER_SLOT_HEIGHT
+            + Self::LEFT_INFO_TOP_GAP
+            + Self::LEFT_INFO_H
+    }
+}
+
+/// Formats a compact, width-adaptive single-line Pass 1 telemetry readout for the space
+/// beneath each track's horizontal VU meter.
+fn format_track_quick_info(track: &TrackUiState, avail_w: f32) -> String {
+    let ch = if track.is_stereo { "ST" } else { "MONO" };
+    if track.is_silent || !track.gated_rms_dbfs.is_finite() {
+        return format!("{ch} · SILENT");
+    }
+    if avail_w >= 205.0 {
+        format!(
+            "{ch} · {:.1} dB · CF {:.1} · AUTO {:+.1}",
+            track.gated_rms_dbfs, track.crest_factor_db, track.auto_trim_db
+        )
+    } else if avail_w >= 145.0 {
+        format!(
+            "{ch} · {:.1} dB · CF {:.1}",
+            track.gated_rms_dbfs, track.crest_factor_db
+        )
+    } else {
+        format!(
+            "{ch} · {:.0} dB · CF {:.0}",
+            track.gated_rms_dbfs, track.crest_factor_db
+        )
+    }
+}
 const STEMS_MIN_WIDTH: f32 = 296.0;
 const STEMS_MAX_WIDTH: f32 = 360.0;
 const PEAK_HOLD_SECONDS: f32 = 0.45;
@@ -554,7 +634,6 @@ impl RoughCutApp {
                                     proc_wf.right_bins[start_bin..start_bin + r_avail]
                                         .copy_from_slice(&right_bins[..r_avail]);
                                 }
-                                proc_wf.recompute_peak_abs();
                                 sess.processed_waveform_ready_bins =
                                     (start_bin + count).min(max_bins);
                             }
@@ -946,7 +1025,7 @@ impl RoughCutApp {
                         ..Default::default()
                     },
                 );
-                right_ui.label(brand_job);
+                subtle_embossed_layout_job(&mut right_ui, brand_job);
 
                 // Distinct separation + vertical anodized divider between `Rough/Cut` and `ANALOG FLAVOR`.
                 let div_pad = if compact_header { 5.0 } else { 10.0 };
@@ -962,10 +1041,11 @@ impl RoughCutApp {
                 right_ui.add_space(div_pad);
 
                 if show_flavor_caption {
-                    right_ui.label(
-                        egui::RichText::new("ANALOG FLAVOR")
-                            .size(10.5)
-                            .color(TEXT_MUTED),
+                    embossed_label(
+                        &mut right_ui,
+                        "ANALOG FLAVOR",
+                        egui::FontId::new(10.5, egui::FontFamily::Proportional),
+                        TEXT_MUTED,
                     );
                     right_ui.add_space(2.0);
                 }
@@ -1334,51 +1414,53 @@ impl RoughCutApp {
                                     .max_rect(content_rect)
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                             );
-                            strip_ui.spacing_mut().item_spacing.x = 8.0;
+                            strip_ui.spacing_mut().item_spacing.x = 0.0;
 
-                            // Left column: `TRK {:02}` (16 pt) + clickable `TAME ●` over 10 px stereo meter.
-                            let mid_col_w = 56.0;
-                            let right_col_w = 66.0;
-                            let left_col_w = (content_rect.width() - mid_col_w - right_col_w - 16.0)
-                                .max(108.0);
+                            let strip_layout = TrackStripLayout::compute(content_rect.size());
+
+                            // Left column: recessed `TRK {:02}` (16 pt) + clickable `TAME ●` aligned on
+                            // the exact vertical centerline of `[ M ]` `[ S ]`, over stereo VU meter.
                             strip_ui.allocate_ui_with_layout(
-                                egui::vec2(left_col_w, content_rect.height()),
+                                egui::vec2(strip_layout.left_col_w, content_rect.height()),
                                 egui::Layout::top_down(egui::Align::Min),
                                 |ui| {
-                                    let inner_h = 56.0;
-                                    let top_pad = ((content_rect.height() - inner_h) * 0.5).max(4.0);
-                                    ui.add_space(top_pad);
-                                    ui.horizontal(|ui| {
-                                        ui.set_width(left_col_w);
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "TRK {:02}",
-                                                track.track_index
-                                            ))
-                                            .size(16.0)
-                                            .color(if muted_in_mix || track.is_silent {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add_space(strip_layout.shared_top_pad);
+
+                                    let (header_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(strip_layout.left_col_w, strip_layout.top_row_h),
+                                        egui::Sense::hover(),
+                                    );
+                                    if ui.is_rect_visible(header_rect) {
+                                        paint_embossed_text(
+                                            ui.painter(),
+                                            egui::pos2(header_rect.left(), header_rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            format!("TRK {:02}", track.track_index),
+                                            egui::FontId::new(16.0, egui::FontFamily::Proportional),
+                                            if muted_in_mix || track.is_silent {
                                                 TEXT_MUTED
                                             } else {
                                                 TEXT_PRIMARY
-                                            }),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let tame_resp = draw_tame_led_toggle(
-                                                    ui,
-                                                    track.tame,
-                                                    track.is_silent,
-                                                );
-                                                if tame_resp.clicked() && !track.is_silent {
-                                                    track.tame = !track.tame;
-                                                    mix_changed = true;
-                                                }
                                             },
                                         );
-                                    });
-                                    ui.add_space(8.0);
+                                    }
+                                    let mut tame_ui = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .max_rect(header_rect)
+                                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                                    );
+                                    let tame_resp = draw_tame_led_toggle(
+                                        &mut tame_ui,
+                                        track.tame,
+                                        track.is_silent,
+                                    );
+                                    if tame_resp.clicked() && !track.is_silent {
+                                        track.tame = !track.tame;
+                                        mix_changed = true;
+                                    }
+
+                                    ui.add_space(TrackStripLayout::LEFT_METER_TOP_GAP);
                                     draw_stem_horizontal_stereo_meter(
                                         ui,
                                         peak_l,
@@ -1388,18 +1470,66 @@ impl RoughCutApp {
                                         track.is_stereo,
                                         muted_in_mix || track.is_silent,
                                     );
+
+                                    ui.add_space(TrackStripLayout::LEFT_INFO_TOP_GAP);
+                                    let (info_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(
+                                            strip_layout.left_col_w,
+                                            TrackStripLayout::LEFT_INFO_H,
+                                        ),
+                                        egui::Sense::hover(),
+                                    );
+                                    if ui.is_rect_visible(info_rect) {
+                                        let info_text = format_track_quick_info(
+                                            track,
+                                            strip_layout.left_col_w,
+                                        );
+                                        let info_font = egui::FontId::new(
+                                            9.5,
+                                            egui::FontFamily::Monospace,
+                                        );
+                                        let info_color = if muted_in_mix || track.is_silent {
+                                            with_alpha(TEXT_MUTED, 150)
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                        let mut job = egui::text::LayoutJob::single_section(
+                                            info_text,
+                                            egui::TextFormat::simple(info_font, info_color),
+                                        );
+                                        job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                            info_rect.width(),
+                                        );
+                                        let main_galley = ui.painter().layout_job(job);
+                                        let text_y = info_rect.center().y
+                                            - main_galley.size().y * 0.5;
+                                        let base_pos = egui::pos2(info_rect.left(), text_y);
+                                        let clip = ui.painter().clip_rect().intersect(info_rect);
+                                        if clip.is_positive() {
+                                            paint_embossed_galley(
+                                                &ui.painter().with_clip_rect(clip),
+                                                base_pos,
+                                                main_galley,
+                                                1.0,
+                                                0.5,
+                                                170,
+                                                20,
+                                            );
+                                        }
+                                    }
                                 },
                             );
 
-                            // Middle column (56 px): tactile `[ M ]` `[ S ]` over centered 36 px `PAN` knob.
+                            strip_ui.add_space(strip_layout.gap_left);
+
+                            // Middle column (52 px): tactile `[ M ]` `[ S ]` over centered 36 px `PAN` knob,
+                            // visually centered between the VU meter and the `TRIM` knob dial.
                             strip_ui.allocate_ui_with_layout(
-                                egui::vec2(mid_col_w, content_rect.height()),
+                                egui::vec2(strip_layout.mid_col_w, content_rect.height()),
                                 egui::Layout::top_down(egui::Align::Center),
                                 |ui| {
-                                    let mid_h = 76.0;
-                                    let top_pad = ((content_rect.height() - mid_h) * 0.5).max(2.0);
-                                    ui.add_space(top_pad);
-                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add_space(strip_layout.shared_top_pad);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         let m_fill = if track.mute {
@@ -1416,7 +1546,7 @@ impl RoughCutApp {
                                                 },
                                             ),
                                         )
-                                        .min_size(egui::vec2(24.0, 20.0))
+                                        .min_size(egui::vec2(24.0, strip_layout.top_row_h))
                                         .fill(m_fill)
                                         .stroke(egui::Stroke::new(
                                             1.0_f32,
@@ -1446,7 +1576,7 @@ impl RoughCutApp {
                                                 },
                                             ),
                                         )
-                                        .min_size(egui::vec2(24.0, 20.0))
+                                        .min_size(egui::vec2(24.0, strip_layout.top_row_h))
                                         .fill(s_fill)
                                         .stroke(egui::Stroke::new(
                                             1.0_f32,
@@ -1470,15 +1600,18 @@ impl RoughCutApp {
                                         );
                                     });
 
+                                    ui.add_space(4.0);
                                     if RotaryKnob::pan(&mut track.pan, accent).show(ui).changed() {
                                         mix_changed = true;
                                     }
                                 },
                             );
 
+                            strip_ui.add_space(strip_layout.gap_right);
+
                             // Right column (66 px): centered 38 px `TRIM` knob with glowing arc & dB readout.
                             strip_ui.allocate_ui_with_layout(
-                                egui::vec2(right_col_w, content_rect.height()),
+                                egui::vec2(strip_layout.right_col_w, content_rect.height()),
                                 egui::Layout::top_down(egui::Align::Center),
                                 |ui| {
                                     let trim_h = 70.0;
@@ -2333,7 +2466,7 @@ impl RoughCutApp {
 
                         ui.add_space(group_gap);
 
-                        // Center group: warm backlit `GR` VU Meter (260x126) + `MON` level knob.
+                        // Center group: warm backlit `dB` VU Meter (260x136) + `MON` level knob.
                         ui.allocate_ui_with_layout(
                             egui::vec2(center_w, deck_h),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -3034,7 +3167,6 @@ mod tests {
             bins: vec![WaveformBin::default(); 16],
             left_bins: vec![WaveformBin::default(); 16],
             right_bins: vec![WaveformBin::default(); 16],
-            peak_abs: 0.1,
             total_frames: frames,
             sample_rate: sr,
         };
@@ -3371,6 +3503,211 @@ mod tests {
                 "VCA BUS ({vca_x}) overlapped PRESETS ({pre_x}) at {w}x{h} (stems_w={stems_w})"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn track_strip_layout_centers_mid_controls_and_aligns_trk_with_ms() {
+        // 1. Pure geometry check across min/default/max drawer widths:
+        //    visual gap (VU right -> M left) matches visual gap (S right -> TRIM dial left).
+        const TRIM_DIAL_LEFT_INSET: f32 = 33.0 - 38.0 * 0.45; // 15.9 px inside 66 px right_col
+        for drawer_w in [STEMS_MIN_WIDTH, STEMS_DEFAULT_WIDTH, STEMS_MAX_WIDTH] {
+            let content_w = drawer_w - 28.0;
+            let layout = TrackStripLayout::compute(egui::vec2(content_w, 84.0));
+            let visual_left_gap = layout.gap_left;
+            let visual_right_gap = layout.gap_right + TRIM_DIAL_LEFT_INSET;
+            assert!(
+                (visual_left_gap - visual_right_gap).abs() < 0.5,
+                "mid column not centered at drawer_w={drawer_w}: left={visual_left_gap}, right={visual_right_gap}"
+            );
+            assert_eq!(layout.mid_col_w, 52.0);
+            assert_eq!(layout.top_row_h, 20.0);
+        }
+        assert_eq!(
+            TrackStripLayout::left_stack_height(),
+            TrackStripLayout::MID_STACK_H,
+            "left column stack (header + meter + quick info) must match middle column height without inflating strip"
+        );
+
+        // Quick info formatting tiers: silent, narrow, default, wide.
+        let mut sample_track = TrackUiState {
+            track_index: 1,
+            name: "TRK 01".to_owned(),
+            is_stereo: true,
+            is_silent: false,
+            auto_trim_db: 2.4,
+            crest_factor_db: 12.1,
+            gated_rms_dbfs: -18.4,
+            auto_tame_recommended: false,
+            trim_db: 0.0,
+            pan: 0.0,
+            tame: false,
+            mute: false,
+            solo: false,
+        };
+        assert_eq!(format_track_quick_info(&sample_track, 120.0), "ST · -18 dB · CF 12");
+        assert_eq!(format_track_quick_info(&sample_track, 150.0), "ST · -18.4 dB · CF 12.1");
+        assert_eq!(
+            format_track_quick_info(&sample_track, 220.0),
+            "ST · -18.4 dB · CF 12.1 · AUTO +2.4"
+        );
+        sample_track.is_stereo = false;
+        sample_track.is_silent = true;
+        assert_eq!(format_track_quick_info(&sample_track, 150.0), "MONO · SILENT");
+
+        // 2. Headless rendered frame check: `TRK 01` and `M`/`S` share the exact vertical center.
+        let dir = temp_config_dir("track_strip_align");
+        let store = ConfigStore::from_dir(&dir);
+        store.init().expect("init store");
+        let hub = FileOpenHub::new_with_cli_arg(None);
+        let ctx = egui::Context::default();
+        crate::theme::apply_industrial_theme(&ctx);
+        let mut app = RoughCutApp::new(store, hub);
+        attach_dummy_session(&mut app);
+        app.state.stems_drawer_open = true;
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 820.0),
+            )),
+            ..Default::default()
+        };
+        let mut last_output = None;
+        for _ in 0..2 {
+            last_output = Some(ctx.run(input.clone(), |ctx| {
+                app.update_ui(ctx);
+            }));
+        }
+        let output = last_output.expect("frame output");
+
+        // Embossed `TRK 01` emits 3 text passes (-0.5, +1.0, 0.0); take the middle (primary) y.
+        let mut trk_ys = Vec::new();
+        let mut m_y: Option<f32> = None;
+        let mut s_y: Option<f32> = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(text_shape) = &clipped.shape {
+                if text_shape.pos.x < STEMS_DEFAULT_WIDTH && text_shape.pos.y > 60.0 {
+                    let txt = text_shape.galley.text();
+                    let bounds = text_shape.galley.rect.translate(text_shape.pos.to_vec2());
+                    if txt == "TRK 01" {
+                        trk_ys.push(bounds.center().y);
+                    } else if txt == "M" && m_y.is_none() {
+                        m_y = Some(bounds.center().y);
+                    } else if txt == "S" && s_y.is_none() {
+                        s_y = Some(bounds.center().y);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(trk_ys.len(), 3, "expected 3 recessed passes for TRK 01");
+        trk_ys.sort_by(f32::total_cmp);
+        let trk_center_y = trk_ys[1];
+        let m_center_y = m_y.expect("M button text in stems drawer");
+        let s_center_y = s_y.expect("S button text in stems drawer");
+        assert!(
+            (trk_center_y - m_center_y).abs() < 1.0,
+            "TRK 01 center_y ({trk_center_y}) should align with M ({m_center_y})"
+        );
+        assert!(
+            (trk_center_y - s_center_y).abs() < 1.0,
+            "TRK 01 center_y ({trk_center_y}) should align with S ({s_center_y})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn footer_vu_meter_symmetry_and_face_markings() {
+        let dir = temp_config_dir("footer_vu_symmetry");
+        let store = ConfigStore::from_dir(&dir);
+        store.init().expect("init store");
+        let hub = FileOpenHub::new_with_cli_arg(None);
+        let ctx = egui::Context::default();
+        crate::theme::apply_industrial_theme(&ctx);
+        let mut app = RoughCutApp::new(store, hub);
+        attach_dummy_session(&mut app);
+
+        let screen_h = 820.0_f32;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, screen_h),
+            )),
+            ..Default::default()
+        };
+
+        let mut last_output = None;
+        for _ in 0..2 {
+            last_output = Some(ctx.run(input.clone(), |ctx| {
+                app.update_ui(ctx);
+            }));
+        }
+        let output = last_output.expect("frame output");
+
+        let footer_top = screen_h - 156.0;
+        let bezel_fill = egui::Color32::from_rgb(0x13, 0x15, 0x19);
+        let mut bezel_rect_found: Option<egui::Rect> = None;
+        let mut saw_gain_reduction_caption = false;
+        let mut saw_db = false;
+        let mut saw_gr = false;
+        let mut saw_300ms = false;
+        let mut saw_lim = false;
+        let mut saw_ceil = false;
+        let mut saw_out = false;
+
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::epaint::Shape::Rect(rect_shape)
+                    if rect_shape.rect.top() > footer_top
+                        && (rect_shape.rect.width() - 260.0).abs() < 0.5
+                        && (rect_shape.rect.height() - 136.0).abs() < 0.5
+                        && rect_shape.fill == bezel_fill =>
+                {
+                    bezel_rect_found = Some(rect_shape.rect);
+                }
+                egui::epaint::Shape::Text(text_shape) if text_shape.pos.y > footer_top => {
+                    let txt = text_shape.galley.text();
+                    if txt == "GAIN REDUCTION" {
+                        saw_gain_reduction_caption = true;
+                    } else if txt == "dB" {
+                        saw_db = true;
+                    } else if txt == "GR" {
+                        saw_gr = true;
+                    } else if txt == "300 ms" {
+                        saw_300ms = true;
+                    } else if txt == "LIM" {
+                        saw_lim = true;
+                    } else if txt.starts_with("CEIL ") {
+                        saw_ceil = true;
+                    } else if txt.starts_with("OUT ") {
+                        saw_out = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let bezel_rect = bezel_rect_found.expect("full-height 260x136 VU bezel rect in footer");
+        let top_margin = bezel_rect.top() - footer_top;
+        let bottom_margin = screen_h - bezel_rect.bottom();
+        assert!(
+            (top_margin - 10.0).abs() <= 1.0 && (bottom_margin - 10.0).abs() <= 1.0,
+            "VU bezel should have symmetric ~10 px footer margins (top={top_margin}, bottom={bottom_margin})"
+        );
+
+        assert!(
+            !saw_gain_reduction_caption,
+            "did not expect external 'GAIN REDUCTION' caption beneath VU meter"
+        );
+        assert!(saw_db, "expected 'dB' unit in footer VU meter");
+        assert!(saw_gr, "expected internal 'GR' label in footer VU meter");
+        assert!(saw_300ms, "expected '300 ms' marking in footer VU meter");
+        assert!(saw_lim, "expected 'LIM' marking in footer VU meter");
+        assert!(saw_ceil, "expected 'CEIL ...' marking in footer VU meter");
+        assert!(saw_out, "expected 'OUT ...' marking in footer VU meter");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

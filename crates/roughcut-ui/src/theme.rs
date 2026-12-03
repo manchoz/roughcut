@@ -245,6 +245,85 @@ pub fn paint_inset_glass_shadow(painter: &egui::Painter, rect: egui::Rect, depth
     );
 }
 
+/// Paints raised hardware-embossed faceplate text on dark anodized panels:
+/// crisp drop shadow underneath (`+1.0 px`), subtle top catch-light (`-0.5 px`),
+/// and the primary faceplate glyph on top.
+pub fn paint_embossed_text(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    anchor: egui::Align2,
+    text: impl ToString,
+    font_id: egui::FontId,
+    color: egui::Color32,
+) -> egui::Rect {
+    let text = text.to_string();
+    painter.text(
+        pos + egui::vec2(0.0, 1.0),
+        anchor,
+        &text,
+        font_id.clone(),
+        egui::Color32::from_black_alpha(170),
+    );
+    painter.text(
+        pos + egui::vec2(0.0, -0.5),
+        anchor,
+        &text,
+        font_id.clone(),
+        egui::Color32::from_white_alpha(20),
+    );
+    painter.text(pos, anchor, text, font_id, color)
+}
+
+/// Paints an already-laid-out `Galley` with a raised hardware-emboss effect
+/// (single glyph-shaping pass; shadow and specular passes reuse the same `Arc<Galley>`).
+pub fn paint_embossed_galley(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+    y_down: f32,
+    y_up: f32,
+    shadow_alpha: u8,
+    light_alpha: u8,
+) {
+    painter.galley_with_override_text_color(
+        pos + egui::vec2(0.0, y_down),
+        galley.clone(),
+        egui::Color32::from_black_alpha(shadow_alpha),
+    );
+    painter.galley_with_override_text_color(
+        pos + egui::vec2(0.0, -y_up),
+        galley.clone(),
+        egui::Color32::from_white_alpha(light_alpha),
+    );
+    painter.galley(pos, galley, egui::Color32::TRANSPARENT);
+}
+
+/// Allocates and paints a single-line raised hardware-embossed faceplate label inside a standard `egui::Ui`.
+pub fn embossed_label(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    font_id: egui::FontId,
+    color: egui::Color32,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.into(), font_id, color);
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_embossed_galley(ui.painter(), rect.min, galley, 1.0, 0.5, 170, 20);
+    }
+    resp
+}
+
+/// Paints a pre-laid-out `LayoutJob` with a subtle raised hardware-emboss effect.
+/// Intended for multi-styled non-button faceplate marks such as the `Rough/Cut` wordmark.
+pub fn subtle_embossed_layout_job(ui: &mut egui::Ui, job: egui::text::LayoutJob) -> egui::Response {
+    let galley = ui.painter().layout_job(job);
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_embossed_galley(ui.painter(), rect.min, galley, 0.9, 0.45, 145, 16);
+    }
+    resp
+}
+
 const INTER_VARIABLE_TTF: &[u8] = include_bytes!("../../../assets/fonts/InterVariable.ttf");
 const IBM_PLEX_MONO_OTF: &[u8] = include_bytes!("../../../assets/fonts/IBMPlexMono-Regular.otf");
 

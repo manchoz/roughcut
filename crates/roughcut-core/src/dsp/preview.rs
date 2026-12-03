@@ -1467,35 +1467,6 @@ pub struct WaveformOverview {
     pub right_bins: Vec<WaveformBin>,
     pub total_frames: usize,
     pub sample_rate: u32,
-    pub peak_abs: f32,
-}
-
-impl WaveformOverview {
-    /// Computes the maximum absolute amplitude across `left_bins`/`right_bins` if non-empty,
-    /// or `bins` otherwise.
-    #[must_use]
-    pub fn compute_peak_abs(&self) -> f32 {
-        let mut max_abs = 0.0_f32;
-        let bins_iter = if self.left_bins.is_empty() && self.right_bins.is_empty() {
-            self.bins.iter().chain([].iter())
-        } else {
-            self.left_bins.iter().chain(self.right_bins.iter())
-        };
-        for bin in bins_iter {
-            if bin.max.is_finite() {
-                max_abs = max_abs.max(bin.max.abs());
-            }
-            if bin.min.is_finite() {
-                max_abs = max_abs.max(bin.min.abs());
-            }
-        }
-        max_abs
-    }
-
-    /// Recomputes and caches [`Self::peak_abs`] from the current bin buffers.
-    pub fn recompute_peak_abs(&mut self) {
-        self.peak_abs = self.compute_peak_abs();
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1569,7 +1540,6 @@ pub fn compute_raw_waveform_overview(
             right_bins: Vec::new(),
             total_frames,
             sample_rate,
-            peak_abs: 0.0,
         };
     }
 
@@ -1633,16 +1603,13 @@ pub fn compute_raw_waveform_overview(
         fill_sparse_bins(&mut right_accs);
     }
 
-    let mut overview = WaveformOverview {
+    WaveformOverview {
         bins: accs.into_iter().map(BinAcc::finish).collect(),
         left_bins: left_accs.into_iter().map(BinAcc::finish).collect(),
         right_bins: right_accs.into_iter().map(BinAcc::finish).collect(),
         total_frames,
         sample_rate,
-        peak_abs: 0.0,
-    };
-    overview.recompute_peak_abs();
-    overview
+    }
 }
 
 /// Computes the exact processed Flavor-colored waveform overview in `4096`-frame cancellable chunks.
@@ -1704,7 +1671,6 @@ pub fn compute_processed_waveform_overview_streaming(
             right_bins: Vec::new(),
             total_frames,
             sample_rate,
-            peak_abs: 0.0,
         });
     }
 
@@ -1877,15 +1843,13 @@ pub fn compute_processed_waveform_overview_streaming(
         fill_sparse_bins(&mut right_accs);
     }
 
-    let mut overview = WaveformOverview {
+    let overview = WaveformOverview {
         bins: accs.into_iter().map(BinAcc::finish).collect(),
         left_bins: left_accs.into_iter().map(BinAcc::finish).collect(),
         right_bins: right_accs.into_iter().map(BinAcc::finish).collect(),
         total_frames,
         sample_rate,
-        peak_abs: 0.0,
     };
-    overview.recompute_peak_abs();
 
     if emitted_up_to < overview.bins.len() && !cancel.load(Ordering::Relaxed) {
         on_chunk(
@@ -2320,8 +2284,6 @@ mod tests {
         assert_eq!(raw.bins.len(), 120);
         assert_eq!(raw.total_frames, session.metadata.num_frames);
         assert_eq!(raw.sample_rate, sr);
-        assert!(raw.peak_abs > 0.05);
-        assert!((raw.peak_abs - raw.compute_peak_abs()).abs() < 1e-6);
         assert!(raw
             .bins
             .iter()
@@ -2341,8 +2303,6 @@ mod tests {
         .expect("uncancelled processed overview should succeed");
         assert_eq!(processed.bins.len(), 120);
         assert_eq!(processed.total_frames, session.metadata.num_frames);
-        assert!(processed.peak_abs > 0.05 && processed.peak_abs <= 1.0);
-        assert!((processed.peak_abs - processed.compute_peak_abs()).abs() < 1e-6);
         assert!(processed
             .bins
             .iter()

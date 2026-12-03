@@ -2,9 +2,9 @@
 //! `PAN`, and `TRIM`).
 
 use crate::theme::{
-    blend_color, with_alpha, AMBER_LED, BG_RECESS, BORDER_DARK, BORDER_SUBTLE, KNOB_CAP_FILL,
-    KNOB_CAP_RING, KNOB_DRIVE, KNOB_GLUE, KNOB_TONE, KNOB_WIDTH, TEXT_ENGRAVED, TEXT_MUTED,
-    TEXT_PRIMARY,
+    blend_color, paint_embossed_text, with_alpha, AMBER_LED, BG_RECESS, BORDER_DARK, BORDER_SUBTLE,
+    KNOB_CAP_FILL, KNOB_CAP_RING, KNOB_DRIVE, KNOB_GLUE, KNOB_TONE, KNOB_WIDTH, TEXT_ENGRAVED,
+    TEXT_MUTED, TEXT_PRIMARY,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::ops::RangeInclusive;
@@ -352,9 +352,10 @@ impl<'a> RotaryKnob<'a> {
                         response.dragged(),
                     );
 
-                    // Clean uppercase engraved label centered underneath.
+                    // Embossed uppercase label centered underneath.
                     let label_pos = egui::pos2(rect.center().x, rect.bottom() - 7.0);
-                    painter.text(
+                    paint_embossed_text(
+                        painter,
                         label_pos,
                         egui::Align2::CENTER_CENTER,
                         label.to_ascii_uppercase(),
@@ -421,8 +422,9 @@ impl<'a> RotaryKnob<'a> {
                         response.dragged(),
                     );
 
-                    // Engraved `PAN` label below.
-                    painter.text(
+                    // Embossed `PAN` label below.
+                    paint_embossed_text(
+                        painter,
                         egui::pos2(rect.center().x, rect.bottom() - 6.0),
                         egui::Align2::CENTER_CENTER,
                         label.to_ascii_uppercase(),
@@ -453,9 +455,10 @@ impl<'a> RotaryKnob<'a> {
                     let label_height = if compact { 12.0 } else { 14.0 };
                     let readout_height = if compact { 12.0 } else { 14.0 };
 
-                    // Uppercase engraved label at top (`TRIM`).
+                    // Embossed uppercase label at top (`TRIM`).
                     let label_pos = egui::pos2(rect.center().x, rect.top() + label_height * 0.5);
-                    painter.text(
+                    paint_embossed_text(
+                        painter,
                         label_pos,
                         egui::Align2::CENTER_CENTER,
                         label.to_ascii_uppercase(),

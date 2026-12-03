@@ -2,13 +2,13 @@
 
 use crate::theme::{
     blend_color, paint_inset_glass_shadow, with_alpha, AMBER_LED, BG_PANEL, BG_RECESS, BG_SCOPE,
-    BORDER_DARK, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    BORDER_DARK, BORDER_SUBTLE, CLIP_RED, TEXT_MUTED, TEXT_PRIMARY,
 };
 use roughcut_core::dsp::{WaveformBin, WaveformOverview};
 use roughcut_core::ingest::CueMarker;
 
-const RIGHT_AXIS_W: f32 = 28.0;
-const TOP_MARKER_HIT_H: f32 = 16.0;
+const RIGHT_AXIS_W: f32 = 32.0;
+const TOP_MARKER_BAR_H: f32 = 14.0;
 
 /// User interaction events emitted by [`draw_waveform_overview`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,21 +57,10 @@ pub fn draw_waveform_overview(
     let total_frames = props.raw.total_frames;
     let sample_rate = props.raw.sample_rate.max(1);
 
-    let inner_rect = outer_rect.shrink(2.0);
-    let plot_rect = egui::Rect::from_min_max(
-        egui::pos2(inner_rect.left() + 2.0, inner_rect.top() + 2.0),
-        egui::pos2(
-            (inner_rect.right() - RIGHT_AXIS_W).max(inner_rect.left() + 40.0),
-            inner_rect.bottom() - 2.0,
-        ),
-    );
-    let axis_rect = egui::Rect::from_min_max(
-        egui::pos2(plot_rect.right(), inner_rect.top() + 2.0),
-        egui::pos2(inner_rect.right() - 2.0, inner_rect.bottom() - 2.0),
-    );
+    let (marker_bar_rect, plot_rect, axis_rect) = compute_scope_rects(outer_rect);
     let marker_hit_rect = egui::Rect::from_min_max(
-        plot_rect.min,
-        egui::pos2(plot_rect.right(), (plot_rect.top() + TOP_MARKER_HIT_H).min(plot_rect.bottom())),
+        egui::pos2(plot_rect.left(), marker_bar_rect.top()),
+        egui::pos2(plot_rect.right(), marker_bar_rect.bottom()),
     );
 
     if ui.is_rect_visible(outer_rect) {
@@ -90,24 +79,10 @@ pub fn draw_waveform_overview(
             egui::Stroke::new(0.8_f32, with_alpha(BORDER_SUBTLE, 150)),
         );
         paint_inset_glass_shadow(painter, outer_rect.shrink(1.5), 5.0);
-        let top_sheen_rect = egui::Rect::from_min_size(
-            outer_rect.shrink(2.0).min,
-            egui::vec2((outer_rect.width() - 4.0).max(1.0), 14.0),
-        );
-        painter.rect_filled(
-            top_sheen_rect,
-            egui::Rounding::same(2.0),
-            egui::Color32::from_white_alpha(6),
-        );
+        paint_marker_bar(painter, marker_bar_rect);
 
-        // Oscilloscope grid + L/R lane divider + right-edge dB axis labels aligned to headroom scale.
-        let peak_ceil = compute_display_peak_ceil(
-            props.raw,
-            props.processed,
-            props.bypassed,
-            props.show_raw_outline,
-        );
-        draw_stereo_scope_grid(painter, plot_rect, axis_rect, peak_ceil);
+        // Oscilloscope grid + L/R lane divider + right-edge dB axis labels aligned to fixed 0 dBFS scale.
+        draw_stereo_scope_grid(painter, plot_rect, axis_rect);
 
         // Split-stereo full-width waveform rendering:
         // - Bypassed: matte silver-grey gradient raw waveform across the entire timeline.
@@ -124,7 +99,6 @@ pub fn draw_waveform_overview(
                 painter,
                 plot_rect,
                 props.raw,
-                peak_ceil,
                 props.accent,
                 true,
             );
@@ -134,7 +108,6 @@ pub fn draw_waveform_overview(
                 painter,
                 plot_rect,
                 active_overview,
-                peak_ceil,
                 props.accent,
                 false,
             );
@@ -143,7 +116,6 @@ pub fn draw_waveform_overview(
                     painter,
                     plot_rect,
                     props.raw,
-                    peak_ceil,
                     with_alpha(egui::Color32::from_rgb(0x4A, 0x51, 0x5C), 195),
                 );
             }
@@ -163,6 +135,24 @@ pub fn draw_waveform_overview(
                 );
             }
         }
+
+        // WAV cue ticks and clickable amber ▼ peak markers seated inside `marker_bar_rect`
+        // (drawn before loop handles so [A]/[B] badges stay on top).
+        draw_cue_markers(
+            painter,
+            marker_bar_rect,
+            plot_rect,
+            total_frames,
+            props.cue_markers,
+        );
+        draw_peak_markers(
+            painter,
+            marker_bar_rect,
+            plot_rect,
+            total_frames,
+            sample_rate,
+            props.peak_timestamps_sec,
+        );
 
         // Loop shaded region & [A] / [B] boundary handles.
         if let Some((ls, le)) = props.loop_range {
@@ -185,28 +175,18 @@ pub fn draw_waveform_overview(
 
                 draw_handle_badge(
                     painter,
-                    egui::pos2(x0, plot_rect.top() + 8.0),
+                    egui::pos2(x0, marker_bar_rect.center().y),
                     "A",
                     props.accent,
                 );
                 draw_handle_badge(
                     painter,
-                    egui::pos2(x1, plot_rect.top() + 8.0),
+                    egui::pos2(x1, marker_bar_rect.center().y),
                     "B",
                     props.accent,
                 );
             }
         }
-
-        // WAV cue ticks and clickable amber ▼ peak markers pinned at top inner grid edge.
-        draw_cue_markers(painter, plot_rect, total_frames, props.cue_markers);
-        draw_peak_markers(
-            painter,
-            plot_rect,
-            total_frames,
-            sample_rate,
-            props.peak_timestamps_sec,
-        );
 
         // Full-height warm amber playhead hairline with top ▼ and bottom ▲ triangles.
         if total_frames > 0 {
@@ -461,14 +441,8 @@ pub fn draw_empty_oscilloscope_grid(
         ),
     );
     paint_inset_glass_shadow(painter, rect.shrink(1.5), 5.0);
-    painter.rect_filled(
-        egui::Rect::from_min_size(
-            rect.shrink(2.0).min,
-            egui::vec2((rect.width() - 4.0).max(1.0), 14.0),
-        ),
-        egui::Rounding::same(2.0),
-        egui::Color32::from_white_alpha(6),
-    );
+    let (marker_bar_rect, plot_rect, axis_rect) = compute_scope_rects(rect);
+    paint_marker_bar(painter, marker_bar_rect);
 
     if is_dragging_file {
         painter.rect_filled(
@@ -478,55 +452,63 @@ pub fn draw_empty_oscilloscope_grid(
         );
     }
 
-    let inner = rect.shrink(2.0);
-    let plot_rect = egui::Rect::from_min_max(
-        egui::pos2(inner.left() + 2.0, inner.top() + 2.0),
+    draw_stereo_scope_grid(painter, plot_rect, axis_rect);
+}
+
+fn compute_scope_rects(outer_rect: egui::Rect) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let inner_rect = outer_rect.shrink(2.0);
+    let marker_bar_rect = egui::Rect::from_min_max(
+        egui::pos2(inner_rect.left() + 1.0, inner_rect.top() + 1.0),
         egui::pos2(
-            (inner.right() - RIGHT_AXIS_W).max(inner.left() + 40.0),
-            inner.bottom() - 2.0,
+            inner_rect.right() - 1.0,
+            (inner_rect.top() + 1.0 + TOP_MARKER_BAR_H).min(inner_rect.bottom() - 2.0),
+        ),
+    );
+    let plot_top = (marker_bar_rect.bottom() + 1.0).min(inner_rect.bottom() - 2.0);
+    let plot_rect = egui::Rect::from_min_max(
+        egui::pos2(inner_rect.left() + 2.0, plot_top),
+        egui::pos2(
+            (inner_rect.right() - RIGHT_AXIS_W).max(inner_rect.left() + 40.0),
+            inner_rect.bottom() - 2.0,
         ),
     );
     let axis_rect = egui::Rect::from_min_max(
-        egui::pos2(plot_rect.right(), inner.top() + 2.0),
-        egui::pos2(inner.right() - 2.0, inner.bottom() - 2.0),
+        egui::pos2(plot_rect.right(), plot_top),
+        egui::pos2(inner_rect.right() - 2.0, inner_rect.bottom() - 2.0),
     );
-    draw_stereo_scope_grid(painter, plot_rect, axis_rect, 1.0);
+    (marker_bar_rect, plot_rect, axis_rect)
 }
 
-fn compute_display_peak_ceil(
-    raw: &WaveformOverview,
-    processed: Option<&WaveformOverview>,
-    bypassed: bool,
-    show_raw_outline: bool,
-) -> f32 {
-    let peak_of = |overview: &WaveformOverview| -> f32 {
-        if overview.peak_abs.is_finite() {
-            overview.peak_abs
-        } else {
-            0.0
-        }
-    };
-    let peak = if bypassed {
-        peak_of(raw)
-    } else if show_raw_outline {
-        let proc_peak = processed.map_or(0.0, peak_of);
-        peak_of(raw).max(proc_peak)
-    } else {
-        processed.map_or_else(|| peak_of(raw), peak_of)
-    };
-    peak.max(1.0).clamp(1.0, 6.0)
+fn paint_marker_bar(painter: &egui::Painter, marker_bar_rect: egui::Rect) {
+    painter.rect_filled(
+        marker_bar_rect,
+        egui::Rounding {
+            nw: 2.0,
+            ne: 2.0,
+            sw: 0.0,
+            se: 0.0,
+        },
+        egui::Color32::from_white_alpha(6),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(marker_bar_rect.left(), marker_bar_rect.bottom() + 0.5),
+            egui::pos2(marker_bar_rect.right(), marker_bar_rect.bottom() + 0.5),
+        ],
+        egui::Stroke::new(0.8_f32, with_alpha(BORDER_SUBTLE, 90)),
+    );
 }
 
-fn draw_stereo_scope_grid(
-    painter: &egui::Painter,
-    plot_rect: egui::Rect,
-    axis_rect: egui::Rect,
-    peak_ceil: f32,
-) {
+fn stereo_lane_rects(plot_rect: egui::Rect) -> (egui::Rect, egui::Rect) {
     let mid_y = plot_rect.center().y;
     let l_rect = egui::Rect::from_min_max(plot_rect.min, egui::pos2(plot_rect.right(), mid_y));
     let r_rect = egui::Rect::from_min_max(egui::pos2(plot_rect.left(), mid_y), plot_rect.max);
-    let frac_0db = (1.0 / peak_ceil.max(1.0)).clamp(0.16, 1.0);
+    (l_rect, r_rect)
+}
+
+fn draw_stereo_scope_grid(painter: &egui::Painter, plot_rect: egui::Rect, axis_rect: egui::Rect) {
+    let mid_y = plot_rect.center().y;
+    let (l_rect, r_rect) = stereo_lane_rects(plot_rect);
 
     // Vertical time division lines.
     let cols = 10usize;
@@ -545,12 +527,12 @@ fn draw_stereo_scope_grid(
         );
     }
 
-    // Horizontal division lines per stereo lane (0 dB ceiling guides + center 0-axis).
+    // Horizontal division lines per stereo lane (0 dBFS ceiling guides, -6 dBFS halves, 0-axis).
     for lane_rect in [l_rect, r_rect] {
         let cy = lane_rect.center().y;
         let half_h = (lane_rect.height() * 0.42).max(1.0);
         for sign in [-1.0_f32, 1.0_f32] {
-            let y_0db = cy + sign * frac_0db * half_h;
+            let y_0db = cy + sign * half_h;
             painter.line_segment(
                 [
                     egui::pos2(plot_rect.left(), y_0db),
@@ -560,7 +542,7 @@ fn draw_stereo_scope_grid(
             );
         }
         for frac in [-0.5_f32, 0.5_f32] {
-            let y = cy - frac * frac_0db * half_h;
+            let y = cy - frac * half_h;
             painter.line_segment(
                 [
                     egui::pos2(plot_rect.left(), y),
@@ -594,24 +576,55 @@ fn draw_stereo_scope_grid(
         egui::Stroke::new(0.6_f32, with_alpha(BORDER_SUBTLE, 85)),
     );
 
-    // Muted right-edge dB axis labels (`0`, `-12`, `-24`, `dB`) aligned to `frac_0db`.
+    // Subtle L / R lane tags at top-left of each lane inside `plot_rect`.
+    let axis_font = egui::FontId::new(8.5, egui::FontFamily::Monospace);
+    let lane_tag_col = with_alpha(TEXT_MUTED, 150);
+    painter.text(
+        egui::pos2(plot_rect.left() + 6.0, l_rect.top() + 8.0),
+        egui::Align2::LEFT_CENTER,
+        "L",
+        axis_font.clone(),
+        lane_tag_col,
+    );
+    painter.text(
+        egui::pos2(plot_rect.left() + 6.0, r_rect.top() + 8.0),
+        egui::Align2::LEFT_CENTER,
+        "R",
+        axis_font.clone(),
+        lane_tag_col,
+    );
+
+    // Symmetric right-edge dB axis labels aligned directly to the linear grid lines:
+    // ±1.0 = 0 dBFS, ±0.5 = -6 dBFS, 0.0 = -inf.
     let l_cy = l_rect.center().y;
     let l_half = (l_rect.height() * 0.42).max(1.0);
     let r_cy = r_rect.center().y;
     let r_half = (r_rect.height() * 0.42).max(1.0);
-    let axis_font = egui::FontId::new(8.5, egui::FontFamily::Monospace);
     let axis_col = with_alpha(TEXT_MUTED, 170);
     let x_lbl = axis_rect.right() - 3.0;
 
-    let ticks: &[(f32, &str)] = &[
-        (l_cy - l_half * frac_0db, "0"),
-        (l_cy, "-12"),
-        (l_cy + l_half * frac_0db * 0.80, "-24"),
-        (r_cy - r_half * frac_0db * 0.80, "0"),
-        (r_cy, "-12"),
-        (r_cy + r_half * frac_0db, "dB"),
-    ];
-    for &(y, lbl) in ticks {
+    let mut ticks: Vec<(f32, &str)> = Vec::with_capacity(10);
+    ticks.push((l_cy - l_half, "0 dB"));
+    if l_half >= 26.0 {
+        ticks.push((l_cy - l_half * 0.5, "-6"));
+    }
+    ticks.push((l_cy, "-inf"));
+    if l_half >= 26.0 {
+        ticks.push((l_cy + l_half * 0.5, "-6"));
+    }
+    ticks.push((l_cy + l_half, "0"));
+
+    ticks.push((r_cy - r_half, "0"));
+    if r_half >= 26.0 {
+        ticks.push((r_cy - r_half * 0.5, "-6"));
+    }
+    ticks.push((r_cy, "-inf"));
+    if r_half >= 26.0 {
+        ticks.push((r_cy + r_half * 0.5, "-6"));
+    }
+    ticks.push((r_cy + r_half, "0 dB"));
+
+    for (y, lbl) in ticks {
         painter.line_segment(
             [
                 egui::pos2(plot_rect.right() - 2.0, y),
@@ -663,19 +676,10 @@ fn draw_split_stereo_gradient(
     painter: &egui::Painter,
     plot_rect: egui::Rect,
     overview: &WaveformOverview,
-    peak_ceil: f32,
     accent: egui::Color32,
     bypassed: bool,
 ) {
-    let mid_y = plot_rect.center().y;
-    let l_rect = egui::Rect::from_min_max(
-        plot_rect.min,
-        egui::pos2(plot_rect.right(), (mid_y - 2.0).max(plot_rect.top() + 2.0)),
-    );
-    let r_rect = egui::Rect::from_min_max(
-        egui::pos2(plot_rect.left(), (mid_y + 2.0).min(plot_rect.bottom() - 2.0)),
-        plot_rect.max,
-    );
+    let (l_rect, r_rect) = stereo_lane_rects(plot_rect);
 
     let left_bins = if overview.left_bins.is_empty() {
         &overview.bins
@@ -688,8 +692,8 @@ fn draw_split_stereo_gradient(
         &overview.right_bins
     };
 
-    draw_lane_gradient_mesh(painter, l_rect, left_bins, peak_ceil, accent, bypassed);
-    draw_lane_gradient_mesh(painter, r_rect, right_bins, peak_ceil, accent, bypassed);
+    draw_lane_gradient_mesh(painter, l_rect, left_bins, accent, bypassed);
+    draw_lane_gradient_mesh(painter, r_rect, right_bins, accent, bypassed);
 }
 
 fn push_vertical_gradient_quad(
@@ -730,7 +734,6 @@ fn draw_lane_gradient_mesh(
     painter: &egui::Painter,
     lane_rect: egui::Rect,
     bins: &[WaveformBin],
-    peak_ceil: f32,
     accent: egui::Color32,
     bypassed: bool,
 ) {
@@ -746,7 +749,6 @@ fn draw_lane_gradient_mesh(
 
     let center_y = lane_rect.center().y;
     let half_h = (lane_rect.height() * 0.42).max(1.0);
-    let inv_ceil = 1.0 / peak_ceil.max(1.0);
     let step_x = lane_rect.width() / n as f32;
     let spike_w = (step_x * 0.92).clamp(1.0, 2.4);
 
@@ -756,22 +758,27 @@ fn draw_lane_gradient_mesh(
         let x0 = cx - spike_w * 0.5;
         let x1 = x0 + spike_w;
 
-        let pos_norm = if bin.max.is_finite() {
-            (bin.max.max(0.0) * inv_ceil).clamp(0.0, 1.0)
+        let pos_raw = if bin.max.is_finite() {
+            bin.max.max(0.0)
         } else {
             0.0
         };
-        let neg_norm = if bin.min.is_finite() {
-            ((-bin.min).max(0.0) * inv_ceil).clamp(0.0, 1.0)
+        let neg_raw = if bin.min.is_finite() {
+            (-bin.min).max(0.0)
         } else {
             0.0
         };
+        let pos_norm = pos_raw.clamp(0.0, 1.0);
+        let neg_norm = neg_raw.clamp(0.0, 1.0);
 
         let pos_h = (pos_norm * half_h).max(0.6);
         let neg_h = (neg_norm * half_h).max(0.6);
 
-        let (c_center_top, c_mid_top, c_tip_top) =
+        let (c_center_top, c_mid_top, mut c_tip_top) =
             waveform_gradient_colors(accent, bypassed, pos_norm);
+        if bypassed && pos_raw > 1.0 {
+            c_tip_top = with_alpha(CLIP_RED, 225);
+        }
         let y_mid_top = center_y - pos_h * 0.36;
         let y_top = center_y - pos_h;
         push_vertical_gradient_quad(
@@ -785,8 +792,11 @@ fn draw_lane_gradient_mesh(
         );
         push_vertical_gradient_quad(&mut mesh, x0, x1, y_mid_top, y_top, c_mid_top, c_tip_top);
 
-        let (c_center_bot, c_mid_bot, c_tip_bot) =
+        let (c_center_bot, c_mid_bot, mut c_tip_bot) =
             waveform_gradient_colors(accent, bypassed, neg_norm);
+        if bypassed && neg_raw > 1.0 {
+            c_tip_bot = with_alpha(CLIP_RED, 225);
+        }
         let y_mid_bot = center_y + neg_h * 0.36;
         let y_bot = center_y + neg_h;
         push_vertical_gradient_quad(
@@ -803,31 +813,15 @@ fn draw_lane_gradient_mesh(
 
     let clipped = painter.with_clip_rect(clip);
     clipped.add(egui::Shape::mesh(mesh));
-    clipped.line_segment(
-        [
-            egui::pos2(lane_rect.left(), center_y),
-            egui::pos2(lane_rect.right(), center_y),
-        ],
-        egui::Stroke::new(0.8_f32, with_alpha(BORDER_SUBTLE, 75)),
-    );
 }
 
 fn draw_split_stereo_outline(
     painter: &egui::Painter,
     plot_rect: egui::Rect,
     overview: &WaveformOverview,
-    peak_ceil: f32,
     stroke_color: egui::Color32,
 ) {
-    let mid_y = plot_rect.center().y;
-    let l_rect = egui::Rect::from_min_max(
-        plot_rect.min,
-        egui::pos2(plot_rect.right(), (mid_y - 2.0).max(plot_rect.top() + 2.0)),
-    );
-    let r_rect = egui::Rect::from_min_max(
-        egui::pos2(plot_rect.left(), (mid_y + 2.0).min(plot_rect.bottom() - 2.0)),
-        plot_rect.max,
-    );
+    let (l_rect, r_rect) = stereo_lane_rects(plot_rect);
 
     let left_bins = if overview.left_bins.is_empty() {
         &overview.bins
@@ -840,15 +834,14 @@ fn draw_split_stereo_outline(
         &overview.right_bins
     };
 
-    draw_lane_outline(painter, l_rect, left_bins, peak_ceil, stroke_color);
-    draw_lane_outline(painter, r_rect, right_bins, peak_ceil, stroke_color);
+    draw_lane_outline(painter, l_rect, left_bins, stroke_color);
+    draw_lane_outline(painter, r_rect, right_bins, stroke_color);
 }
 
 fn draw_lane_outline(
     painter: &egui::Painter,
     lane_rect: egui::Rect,
     bins: &[WaveformBin],
-    peak_ceil: f32,
     stroke_color: egui::Color32,
 ) {
     let n = bins.len();
@@ -863,13 +856,14 @@ fn draw_lane_outline(
 
     let center_y = lane_rect.center().y;
     let half_h = (lane_rect.height() * 0.42).max(1.0);
-    let inv_ceil = 1.0 / peak_ceil.max(1.0);
 
     let target_pts = (lane_rect.width() / 2.0)
         .round()
         .clamp(16.0, n as f32) as usize;
     let mut upper = Vec::with_capacity(target_pts);
     let mut lower = Vec::with_capacity(target_pts);
+    let mut upper_clip_xs = Vec::new();
+    let mut lower_clip_xs = Vec::new();
 
     for pt in 0..target_pts {
         let start_idx = (pt * n) / target_pts;
@@ -885,16 +879,45 @@ fn draw_lane_outline(
             }
         }
         let x = lane_rect.left() + ((pt as f32 + 0.5) / target_pts as f32) * lane_rect.width();
-        let pos_norm = (bucket_max * inv_ceil).clamp(0.0, 1.0);
-        let neg_norm = (bucket_min * inv_ceil).clamp(0.0, 1.0);
+        let pos_norm = bucket_max.clamp(0.0, 1.0);
+        let neg_norm = bucket_min.clamp(0.0, 1.0);
         upper.push(egui::pos2(x, center_y - pos_norm * half_h));
         lower.push(egui::pos2(x, center_y + neg_norm * half_h));
+        if bucket_max > 1.0 {
+            upper_clip_xs.push(x);
+        }
+        if bucket_min > 1.0 {
+            lower_clip_xs.push(x);
+        }
     }
 
     let clipped = painter.with_clip_rect(clip);
     let stroke = egui::Stroke::new(1.0_f32, stroke_color);
     clipped.add(egui::Shape::line(upper, stroke));
     clipped.add(egui::Shape::line(lower, stroke));
+
+    if !upper_clip_xs.is_empty() || !lower_clip_xs.is_empty() {
+        let cap_half_w = ((lane_rect.width() / target_pts as f32) * 0.55).max(1.2);
+        let clip_stroke = egui::Stroke::new(1.4_f32, with_alpha(CLIP_RED, 195));
+        for x in upper_clip_xs {
+            clipped.line_segment(
+                [
+                    egui::pos2(x - cap_half_w, center_y - half_h),
+                    egui::pos2(x + cap_half_w, center_y - half_h),
+                ],
+                clip_stroke,
+            );
+        }
+        for x in lower_clip_xs {
+            clipped.line_segment(
+                [
+                    egui::pos2(x - cap_half_w, center_y + half_h),
+                    egui::pos2(x + cap_half_w, center_y + half_h),
+                ],
+                clip_stroke,
+            );
+        }
+    }
 }
 
 fn draw_handle_badge(painter: &egui::Painter, pos: egui::Pos2, text: &str, accent: egui::Color32) {
@@ -911,6 +934,7 @@ fn draw_handle_badge(painter: &egui::Painter, pos: egui::Pos2, text: &str, accen
 
 fn draw_cue_markers(
     painter: &egui::Painter,
+    marker_bar_rect: egui::Rect,
     plot_rect: egui::Rect,
     total_frames: usize,
     cues: &[CueMarker],
@@ -918,6 +942,7 @@ fn draw_cue_markers(
     if total_frames == 0 {
         return;
     }
+    let tri_top_y = (marker_bar_rect.center().y - 2.25).max(marker_bar_rect.top() + 1.0);
     for cue in cues {
         let frame = (cue.sample_offset as usize).min(total_frames);
         let x = frame_to_x(frame, total_frames, plot_rect);
@@ -930,7 +955,7 @@ fn draw_cue_markers(
         );
         draw_down_triangle(
             painter,
-            egui::pos2(x, plot_rect.top() + 1.0),
+            egui::pos2(x, tri_top_y),
             3.2,
             4.5,
             with_alpha(TEXT_MUTED, 190),
@@ -940,6 +965,7 @@ fn draw_cue_markers(
 
 fn draw_peak_markers(
     painter: &egui::Painter,
+    marker_bar_rect: egui::Rect,
     plot_rect: egui::Rect,
     total_frames: usize,
     sample_rate: u32,
@@ -948,20 +974,21 @@ fn draw_peak_markers(
     if total_frames == 0 {
         return;
     }
+    let tri_top_y = (marker_bar_rect.center().y - 2.9).max(marker_bar_rect.top() + 1.0);
     for &sec in peak_secs.iter().take(3) {
         let frame = ((sec * f64::from(sample_rate)).round().max(0.0) as usize)
             .min(total_frames.saturating_sub(1));
         let x = frame_to_x(frame, total_frames, plot_rect);
         painter.line_segment(
             [
-                egui::pos2(x, plot_rect.top() + 6.0),
+                egui::pos2(x, plot_rect.top()),
                 egui::pos2(x, plot_rect.bottom()),
             ],
             egui::Stroke::new(0.8_f32, with_alpha(AMBER_LED, 70)),
         );
         draw_down_triangle(
             painter,
-            egui::pos2(x, plot_rect.top() + 1.0),
+            egui::pos2(x, tri_top_y),
             4.2,
             5.8,
             AMBER_LED,
@@ -1103,55 +1130,170 @@ mod tests {
     use roughcut_core::config::FlavorEngine;
 
     #[test]
-    fn display_peak_ceil_scales_unclipped_multitrack_overs() {
-        let quiet = WaveformOverview {
-            bins: vec![WaveformBin {
-                min: -0.6,
-                max: 0.55,
-                rms: 0.25,
-            }],
-            left_bins: Vec::new(),
-            right_bins: Vec::new(),
-            total_frames: 1024,
-            sample_rate: 48_000,
-            peak_abs: 0.6,
-        };
-        assert!((compute_display_peak_ceil(&quiet, None, false, true) - 1.0).abs() < 1e-6);
-
+    fn waveform_axis_labels_are_symmetric_and_raw_toggle_never_rescales() {
         let hot_raw = WaveformOverview {
-            bins: Vec::new(),
-            left_bins: vec![WaveformBin {
-                min: -1.85,
-                max: 1.40,
-                rms: 0.65,
-            }],
-            right_bins: vec![WaveformBin {
-                min: -0.9,
-                max: 1.20,
-                rms: 0.5,
-            }],
+            bins: vec![
+                WaveformBin {
+                    min: -1.85,
+                    max: 1.40,
+                    rms: 0.65,
+                };
+                16
+            ],
+            left_bins: vec![
+                WaveformBin {
+                    min: -1.85,
+                    max: 1.40,
+                    rms: 0.65,
+                };
+                16
+            ],
+            right_bins: vec![
+                WaveformBin {
+                    min: -0.90,
+                    max: 1.20,
+                    rms: 0.50,
+                };
+                16
+            ],
             total_frames: 1024,
             sample_rate: 48_000,
-            peak_abs: 1.85,
         };
-        assert!((compute_display_peak_ceil(&hot_raw, Some(&quiet), false, true) - 1.85).abs() < 1e-6);
-        assert!(
-            (compute_display_peak_ceil(&hot_raw, Some(&quiet), false, false) - 1.0).abs() < 1e-6
-        );
+        let proc_wf = WaveformOverview {
+            bins: vec![
+                WaveformBin {
+                    min: -0.80,
+                    max: 0.85,
+                    rms: 0.35,
+                };
+                16
+            ],
+            left_bins: vec![
+                WaveformBin {
+                    min: -0.80,
+                    max: 0.85,
+                    rms: 0.35,
+                };
+                16
+            ],
+            right_bins: vec![
+                WaveformBin {
+                    min: -0.75,
+                    max: 0.80,
+                    rms: 0.30,
+                };
+                16
+            ],
+            total_frames: 1024,
+            sample_rate: 48_000,
+        };
 
-        let extreme = WaveformOverview {
-            bins: vec![WaveformBin {
-                min: -20.0,
-                max: 12.0,
-                rms: 4.0,
-            }],
-            left_bins: Vec::new(),
-            right_bins: Vec::new(),
-            total_frames: 1024,
-            sample_rate: 48_000,
-            peak_abs: 20.0,
+        let ctx = egui::Context::default();
+        crate::theme::apply_industrial_theme(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 260.0),
+            )),
+            ..Default::default()
         };
-        assert!((compute_display_peak_ceil(&extreme, None, true, true) - 6.0).abs() < 1e-6);
+
+        let render_and_collect = |show_raw_outline: bool, bypassed: bool| {
+            let output = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = draw_waveform_overview(
+                        ui,
+                        WaveformViewProps {
+                            raw: &hot_raw,
+                            processed: Some(&proc_wf),
+                            processed_updating: false,
+                            processed_sweep_fraction: None,
+                            playhead_frame: 0,
+                            loop_range: None,
+                            peak_timestamps_sec: &[],
+                            cue_markers: &[],
+                            accent: flavor_accent(FlavorEngine::Swiss71),
+                            bypassed,
+                            show_raw_outline,
+                        },
+                    );
+                });
+            });
+
+            let mut zero_db_ys = Vec::new();
+            let mut zero_db_tops = Vec::new();
+            let mut neg6_ys = Vec::new();
+            let mut inf_ys = Vec::new();
+            let mut zero_ys = Vec::new();
+            let mut l_top: Option<f32> = None;
+            let mut saw_r = false;
+            let mut marker_bar_bottom: Option<f32> = None;
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::epaint::Shape::Rect(r)
+                        if r.fill == egui::Color32::from_white_alpha(6)
+                            && (r.rect.height() - TOP_MARKER_BAR_H).abs() < 0.5 =>
+                    {
+                        marker_bar_bottom = Some(r.rect.bottom());
+                    }
+                    egui::epaint::Shape::Text(t) => {
+                        let txt = t.galley.text();
+                        let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                        match txt {
+                            "0 dB" => {
+                                zero_db_ys.push(t.pos.y);
+                                zero_db_tops.push(bounds.min.y);
+                            }
+                            "-6" => neg6_ys.push(t.pos.y),
+                            "-inf" => inf_ys.push(t.pos.y),
+                            "0" => zero_ys.push(t.pos.y),
+                            "L" => l_top = Some(bounds.min.y),
+                            "R" => saw_r = true,
+                            "-12" | "-24" | "dB" => panic!("unexpected legacy axis label '{txt}'"),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(zero_db_ys.len(), 2, "expected 2 '0 dB' labels");
+            assert_eq!(neg6_ys.len(), 4, "expected 4 '-6' labels");
+            assert_eq!(inf_ys.len(), 2, "expected 2 '-inf' labels");
+            assert_eq!(zero_ys.len(), 2, "expected 2 '0' labels");
+            assert!(l_top.is_some() && saw_r, "expected L and R lane tags");
+            let bar_bot = marker_bar_bottom.expect("dedicated top marker bar rect");
+            let l_min_y = l_top.expect("L label bounds");
+            zero_db_tops.sort_by(f32::total_cmp);
+            assert!(
+                l_min_y > bar_bot,
+                "L label top ({l_min_y}) must sit strictly below marker bar bottom ({bar_bot})"
+            );
+            assert!(
+                zero_db_tops[0] > bar_bot,
+                "top 0 dB label ({}) must sit strictly below marker bar bottom ({bar_bot})",
+                zero_db_tops[0]
+            );
+            zero_db_ys.sort_by(f32::total_cmp);
+            inf_ys.sort_by(f32::total_cmp);
+            (zero_db_ys, inf_ys)
+        };
+
+        let (z_no_raw, i_no_raw) = render_and_collect(false, false);
+        let (z_with_raw, i_with_raw) = render_and_collect(true, false);
+        let (z_bypass, i_bypass) = render_and_collect(true, true);
+
+        for k in 0..2 {
+            assert!(
+                (z_no_raw[k] - z_with_raw[k]).abs() < 0.01
+                    && (z_no_raw[k] - z_bypass[k]).abs() < 0.01,
+                "0 dB tick shifted across RAW/bypass toggle"
+            );
+            assert!(
+                (i_no_raw[k] - i_with_raw[k]).abs() < 0.01
+                    && (i_no_raw[k] - i_bypass[k]).abs() < 0.01,
+                "-inf tick shifted across RAW/bypass toggle"
+            );
+        }
     }
 
     #[test]

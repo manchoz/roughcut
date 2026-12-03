@@ -2,8 +2,8 @@
 
 use crate::theme::{
     blend_color, with_alpha, AMBER_LED, BORDER_DARK, BORDER_SUBTLE, CLIP_RED, METER_AMBER,
-    METER_GREEN, METER_TRACK, METER_YELLOW_GREEN, TEXT_ENGRAVED, TEXT_MUTED, VU_CREAM_CENTER,
-    VU_CREAM_EDGE, VU_CREAM_MID, VU_NEEDLE, VU_SCALE_RED,
+    METER_GREEN, METER_TRACK, METER_YELLOW_GREEN, TEXT_MUTED, VU_CREAM_CENTER, VU_CREAM_EDGE,
+    VU_CREAM_MID, VU_NEEDLE, VU_SCALE_RED,
 };
 
 const MAX_VU_GR_DB: f32 = 12.0;
@@ -24,16 +24,16 @@ pub struct VuMeterInput {
 }
 
 /// Renders the warm incandescent backlit cream analog Gain Reduction VU meter (`0..12 dB GR`)
-/// with a discrete corner limiter ceiling LED, hover telemetry tooltip, and engraved
-/// `GAIN REDUCTION` faceplate caption underneath.
+/// spanning the full console deck height with a discrete corner limiter ceiling LED and hover
+/// telemetry tooltip.
 pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
-    let total_size = egui::vec2(260.0, 126.0);
+    let total_size = egui::vec2(260.0, 136.0);
     let (rect, response) = ui.allocate_exact_size(total_size, egui::Sense::hover());
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
 
-        let bezel_rect = egui::Rect::from_min_size(rect.min, egui::vec2(260.0, 100.0));
+        let bezel_rect = rect;
         let glass_rect = bezel_rect.shrink(6.0);
 
         // Soft cast drop shadow beneath the analog VU bezel.
@@ -74,8 +74,8 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
 
         // Curved analog scale geometry anchored below the lower bezel; numerals sit cleanly
         // outside/above the tick ring so the resting needle at 0 dB never obscures the `0` numeral.
-        let pivot = egui::pos2(glass_rect.center().x, glass_rect.bottom() + 34.0);
-        let scale_radius = glass_rect.height() + 7.0;
+        let pivot = egui::pos2(glass_rect.center().x, glass_rect.bottom() + 44.0);
+        let scale_radius = glass_rect.height() + 10.0;
         let split_angle = gr_to_angle(5.0);
 
         let ink_dark = if input.bypassed {
@@ -149,13 +149,50 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
             }
         }
 
-        // Crisp dark centered `GR` text.
+        // Crisp dark centered `dB` measurement unit with small `GR` legend directly below.
         painter.text(
-            egui::pos2(glass_rect.center().x, glass_rect.bottom() - 17.0),
+            egui::pos2(glass_rect.center().x, glass_rect.bottom() - 34.0),
+            egui::Align2::CENTER_CENTER,
+            "dB",
+            egui::FontId::new(15.5, egui::FontFamily::Proportional),
+            ink_dark,
+        );
+        painter.text(
+            egui::pos2(glass_rect.center().x, glass_rect.bottom() - 20.0),
             egui::Align2::CENTER_CENTER,
             "GR",
-            egui::FontId::new(14.5, egui::FontFamily::Proportional),
-            ink_dark,
+            egui::FontId::new(9.0, egui::FontFamily::Proportional),
+            with_alpha(ink_dark, 185),
+        );
+
+        // Technical silkscreened dial-plate markings: ballistics (top-left), active True-Peak
+        // ceiling (bottom-left), and live stereo output peak / bypass status (bottom-right).
+        let micro_mono = egui::FontId::new(7.5, egui::FontFamily::Monospace);
+        painter.text(
+            egui::pos2(glass_rect.left() + 7.0, glass_rect.top() + 8.5),
+            egui::Align2::LEFT_CENTER,
+            "300 ms",
+            micro_mono.clone(),
+            with_alpha(ink_dark, 155),
+        );
+        painter.text(
+            egui::pos2(glass_rect.left() + 7.0, glass_rect.bottom() - 6.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("CEIL {:.1} dBTP", input.ceiling_dbtp),
+            micro_mono.clone(),
+            with_alpha(ink_dark, 180),
+        );
+        let (out_peak_label, out_peak_hot) = format_vu_out_peak_label(&input);
+        painter.text(
+            egui::pos2(glass_rect.right() - 7.0, glass_rect.bottom() - 6.0),
+            egui::Align2::RIGHT_BOTTOM,
+            out_peak_label,
+            micro_mono,
+            if out_peak_hot {
+                ink_red
+            } else {
+                with_alpha(ink_dark, 180)
+            },
         );
 
         // Razor-sharp dark analog needle with soft offset cast shadow, clipped to glass window.
@@ -218,10 +255,21 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
             );
         }
 
-        // Discrete tiny limiter LED dot tucked neatly in the top-right bezel corner.
+        // Discrete corner limiter LED dot + `LIM` silkscreen legend tucked in the top-right corner.
         let lim_active =
             !input.bypassed && input.limiter_gr_db.is_finite() && input.limiter_gr_db > 0.05;
-        let led_center = egui::pos2(bezel_rect.right() - 10.5, bezel_rect.top() + 10.5);
+        let led_center = egui::pos2(glass_rect.right() - 8.5, glass_rect.top() + 8.5);
+        painter.text(
+            egui::pos2(led_center.x - 6.5, led_center.y),
+            egui::Align2::RIGHT_CENTER,
+            "LIM",
+            egui::FontId::new(7.5, egui::FontFamily::Proportional),
+            if lim_active {
+                ink_red
+            } else {
+                with_alpha(ink_dark, 165)
+            },
+        );
         let led_color = if lim_active {
             if input.limiter_gr_db > 2.0 {
                 CLIP_RED
@@ -239,15 +287,6 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
             led_center,
             2.5,
             egui::Stroke::new(0.8_f32, BORDER_DARK),
-        );
-
-        // Engraved `GAIN REDUCTION` label centered cleanly beneath the meter bezel.
-        painter.text(
-            egui::pos2(rect.center().x, rect.bottom() - 9.0),
-            egui::Align2::CENTER_CENTER,
-            "GAIN REDUCTION",
-            egui::FontId::new(10.0, egui::FontFamily::Proportional),
-            TEXT_ENGRAVED,
         );
     }
 
@@ -274,8 +313,15 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
     response.on_hover_text(tip);
 }
 
-/// Renders recessed dual horizontal green-to-amber stereo level troughs (or a single trough for
-/// mono stems) with bright crisp vertical peak-hold tick marks.
+/// Fixed vertical slot height for horizontal stem meters (`14 + 4 + 14 = 32 px` stereo;
+/// `20 px` bar vertically centered for mono so rows stay aligned across mixed sessions).
+pub const STEM_METER_SLOT_HEIGHT: f32 = 32.0;
+const STEREO_BAR_H: f32 = 14.0;
+const STEREO_BAR_GAP: f32 = 4.0;
+const MONO_BAR_H: f32 = 20.0;
+
+/// Renders recessed dual horizontal green-to-amber stereo level troughs (`14 px` L / `4 px` gap /
+/// `14 px` R, or a centered `20 px` mono trough) with bright crisp vertical peak-hold tick marks.
 pub fn draw_stem_horizontal_stereo_meter(
     ui: &mut egui::Ui,
     peak_l: f32,
@@ -286,8 +332,10 @@ pub fn draw_stem_horizontal_stereo_meter(
     muted: bool,
 ) {
     let width = ui.available_width().max(40.0);
-    let height = if is_stereo { 24.0 } else { 14.0 };
-    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let (rect, _resp) = ui.allocate_exact_size(
+        egui::vec2(width, STEM_METER_SLOT_HEIGHT),
+        egui::Sense::hover(),
+    );
 
     if !ui.is_rect_visible(rect) {
         return;
@@ -295,17 +343,22 @@ pub fn draw_stem_horizontal_stereo_meter(
 
     let painter = ui.painter();
     if is_stereo {
-        let top_rect = egui::Rect::from_min_size(rect.min, egui::vec2(width, 10.0));
+        let top_rect = egui::Rect::from_min_size(rect.min, egui::vec2(width, STEREO_BAR_H));
         let bot_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.left(), rect.top() + 14.0),
-            egui::vec2(width, 10.0),
+            egui::pos2(rect.left(), rect.top() + STEREO_BAR_H + STEREO_BAR_GAP),
+            egui::vec2(width, STEREO_BAR_H),
         );
         draw_horizontal_meter_trough(painter, top_rect, peak_l, hold_l, muted);
         draw_horizontal_meter_trough(painter, bot_rect, peak_r, hold_r, muted);
     } else {
+        let mono_top = rect.top() + (STEM_METER_SLOT_HEIGHT - MONO_BAR_H) * 0.5;
+        let mono_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), mono_top),
+            egui::vec2(width, MONO_BAR_H),
+        );
         let mono_peak = peak_l.max(peak_r);
         let mono_hold = hold_l.max(hold_r);
-        draw_horizontal_meter_trough(painter, rect, mono_peak, mono_hold, muted);
+        draw_horizontal_meter_trough(painter, mono_rect, mono_peak, mono_hold, muted);
     }
 }
 
@@ -598,6 +651,20 @@ fn paint_vu_backlight_mesh(painter: &egui::Painter, glass_rect: egui::Rect, bypa
     painter.add(egui::Shape::mesh(mesh));
 }
 
+fn format_vu_out_peak_label(input: &VuMeterInput) -> (String, bool) {
+    if input.bypassed {
+        return ("BYPASS".to_owned(), false);
+    }
+    let peak_lin = input.out_peak_l.max(input.out_peak_r);
+    if !peak_lin.is_finite() || peak_lin <= 1e-5 {
+        return ("OUT  -inf dB".to_owned(), false);
+    }
+    let raw_db = (20.0 * peak_lin.log10()).clamp(-99.9, 99.9);
+    let db = if raw_db.abs() < 0.05 { 0.0 } else { raw_db };
+    let hot = raw_db >= input.ceiling_dbtp - 0.3;
+    (format!("OUT {db:+5.1} dB"), hot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +720,66 @@ mod tests {
                 "expected smooth per-step gradient across mesh grid, got max_step={max_step} (bypassed={bypassed})"
             );
         }
+    }
+
+    #[test]
+    fn vu_out_peak_label_formatting() {
+        let base = VuMeterInput {
+            vu_gr_db: 2.0,
+            limiter_gr_db: 0.0,
+            out_peak_l: 0.0,
+            out_peak_r: 0.0,
+            ceiling_dbtp: -1.0,
+            accent: AMBER_LED,
+            bypassed: false,
+        };
+        let (lbl_inf, hot_inf) = format_vu_out_peak_label(&base);
+        assert_eq!(lbl_inf, "OUT  -inf dB");
+        assert!(!hot_inf);
+        assert_eq!(lbl_inf.len(), 12);
+
+        assert_eq!(
+            format_vu_out_peak_label(&VuMeterInput {
+                bypassed: true,
+                out_peak_l: 0.9,
+                ..base
+            }),
+            ("BYPASS".to_owned(), false)
+        );
+        let (lbl_mid, hot_mid) = format_vu_out_peak_label(&VuMeterInput {
+            out_peak_l: 0.5,
+            out_peak_r: 0.25,
+            ..base
+        });
+        assert_eq!(lbl_mid, "OUT  -6.0 dB");
+        assert!(!hot_mid);
+        assert_eq!(lbl_mid.len(), 12);
+
+        let (lbl_two_digit, hot_two_digit) = format_vu_out_peak_label(&VuMeterInput {
+            out_peak_l: 0.25,
+            out_peak_r: 0.1,
+            ..base
+        });
+        assert_eq!(lbl_two_digit, "OUT -12.0 dB");
+        assert!(!hot_two_digit);
+        assert_eq!(lbl_two_digit.len(), 12);
+
+        let (lbl_hot, hot_flag) = format_vu_out_peak_label(&VuMeterInput {
+            out_peak_l: 0.9,
+            out_peak_r: 0.8,
+            ..base
+        });
+        assert_eq!(lbl_hot, "OUT  -0.9 dB");
+        assert!(hot_flag);
+        assert_eq!(lbl_hot.len(), 12);
+
+        let (lbl_zero, hot_zero) = format_vu_out_peak_label(&VuMeterInput {
+            out_peak_l: 0.998,
+            out_peak_r: 0.5,
+            ..base
+        });
+        assert_eq!(lbl_zero, "OUT  +0.0 dB");
+        assert!(hot_zero);
+        assert_eq!(lbl_zero.len(), 12);
     }
 }

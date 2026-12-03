@@ -875,7 +875,6 @@ mod tests {
             right_bins: vec![WaveformBin::default(); 4],
             total_frames: 1024,
             sample_rate: 48_000,
-            peak_abs: 0.0,
         };
         state.load_session_bundle(
             session,
@@ -914,7 +913,6 @@ mod tests {
             right_bins: vec![WaveformBin::default(); 4],
             total_frames: 1024,
             sample_rate: 48_000,
-            peak_abs: 0.0,
         };
         state.load_session_bundle(
             session,
@@ -976,7 +974,6 @@ mod tests {
             right_bins: vec![WaveformBin::default(); 4],
             total_frames: 1024,
             sample_rate: 48_000,
-            peak_abs: 0.0,
         };
         state.load_session_bundle(
             session,
@@ -1058,7 +1055,6 @@ mod tests {
             right_bins: vec![WaveformBin::default(); 4],
             total_frames: 1024,
             sample_rate: 48_000,
-            peak_abs: 0.0,
         };
         state.load_session_bundle(
             session,
