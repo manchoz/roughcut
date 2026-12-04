@@ -279,7 +279,7 @@ fn read_toml_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Con
     };
     let parsed = toml::from_str::<T>(&raw).map_err(|source| ConfigError::TomlDeserialize {
         path: Some(path.to_path_buf()),
-        source,
+        source: Box::new(source),
     })?;
     Ok(Some(parsed))
 }

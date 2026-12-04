@@ -22,7 +22,7 @@ pub enum ConfigError {
     },
     TomlDeserialize {
         path: Option<PathBuf>,
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     TomlSerialize(toml::ser::Error),
     NoConfigDir,
@@ -88,7 +88,7 @@ impl Error for ConfigError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::TomlDeserialize { source, .. } => Some(source),
+            Self::TomlDeserialize { source, .. } => Some(source.as_ref()),
             Self::TomlSerialize(source) => Some(source),
             _ => None,
         }
