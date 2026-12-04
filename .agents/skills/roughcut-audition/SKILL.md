@@ -65,6 +65,14 @@ cargo run --release -p roughcut-core --example audition_flavors -- --max-seconds
 cargo run --release -p roughcut-ui -- "<INPUT_PATH>"
 ```
 
+## 3c. Package & Verify macOS `RoughCut.app` + `.dmg`
+```bash
+./scripts/package-macos.sh --dmg
+plutil -lint dist/RoughCut.app/Contents/Info.plist
+codesign --verify --deep --strict dist/RoughCut.app
+```
+(If `hdiutil create` fails inside the macOS sandbox with `Device not configured`, re-run `./scripts/package-macos.sh --dmg --no-build` outside the sandbox.)
+
 ## 4. Verify Workspace, Cargo Feature Matrix & Trademark Hygiene
 ```bash
 cargo check --workspace \

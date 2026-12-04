@@ -37,11 +37,15 @@ Turn raw field recordings, hardware jam stems, and portable multitrack archives 
 
 ```text
 roughcut/
+├── .github/workflows/          # Cross-platform CI (`ci.yml`) & tag-triggered release builds (`release.yml`)
 ├── Cargo.toml                  # Workspace root (MPL-2.0)
 ├── LICENSE                     # Mozilla Public License 2.0
 ├── AGENTS.md                   # Implementation contract & real-time safety guardrails
+├── scripts/
+│   └── package-macos.sh        # Builds, ad-hoc signs, and packages `RoughCut.app` & `.dmg`
 ├── assets/
-│   └── icon/                   # Master 1024x1024 icon & OS bundle assets
+│   ├── icon/                   # Master 1024x1024 icon, `.icns`, `.ico`, and 256/512 PNGs
+│   └── linux/                  # Freedesktop `roughcut.desktop` launcher entry
 ├── docs/
 │   ├── USAGE.md                # CLI & Desktop GUI usage guide, recipes & flag reference
 │   ├── SPECS.md                # Frozen architectural & behavioral contract (v0.3.0)
@@ -100,6 +104,13 @@ cargo run --release -p roughcut-ui -- path/to/session.tp7
 * **Export:** Select one or more output formats via the 5 bottom-deck pills (`WAV`, `FLAC`, `320`, `CHAT`, `AAC`) plus `MP3 Light` in the **`AUDIO`** utility menu, optionally configure silence trimming or a size cap, and click **`RENDER`**.
 
 See [`docs/USAGE.md`](docs/USAGE.md) for full CLI and Desktop GUI documentation.
+
+### Native Desktop Packaging & Installation
+
+* **macOS (`RoughCut.app` & `.dmg`):** Run `./scripts/package-macos.sh --dmg` (pass `--no-build` to reuse an existing release build) to build `roughcut-ui`, ad-hoc sign `dist/RoughCut.app`, and create `dist/RoughCut-<version>-macos-<arch>.dmg` with Finder/Dock document registration for `.tp7/` bundles, `.wv`, `.wav`/RF64, and stem folders. Drag `RoughCut.app` into `/Applications`.
+* **Linux (`.desktop` & Icons):** Install `roughcut-ui` and `roughcut` into `~/.local/bin` (or `/usr/local/bin`), copy [`assets/linux/roughcut.desktop`](assets/linux/roughcut.desktop) to `~/.local/share/applications/`, and copy `assets/icon/roughcut-256.png` and `roughcut-512.png` to `~/.local/share/icons/hicolor/{256x256,512x512}/apps/roughcut.png`.
+* **Windows:** Release builds (`cargo build --release -p roughcut-ui`) embed `assets/icon/roughcut.ico` into `roughcut-ui.exe` and suppress the background console window.
+* **Automated Releases:** Pushing a `vX.Y.Z` tag (matching `[workspace.package] version` in `Cargo.toml`) triggers `.github/workflows/release.yml` to publish macOS `.dmg` + CLI `.tar.gz`, Linux `.tar.gz`, and Windows `.zip` archives.
 
 ---
 

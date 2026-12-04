@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: Package macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build RoughCut.app, DMG, and CLI archive
+        shell: bash
+        run: |
+          VERSION="$(python3 -c '
+          import re, pathlib
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r"^version\s*=\s*\"([^\"]+)\"", text, re.MULTILINE)
+          if not m:
+              raise SystemExit("failed to parse workspace version from Cargo.toml")
+          print(m.group(1))
+          ')"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "v${VERSION}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "error: tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${VERSION}" >&2
+            exit 1
+          fi
+          ARCH="$(uname -m)"
+          ./scripts/package-macos.sh --dmg
+          cargo build --release -p roughcut-cli
+          STAGE_DIR="dist/roughcut-cli-${VERSION}-macos-${ARCH}"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          cp target/release/roughcut LICENSE "$STAGE_DIR/"
+          tar -czf "dist/roughcut-cli-${VERSION}-macos-${ARCH}.tar.gz" -C dist "roughcut-cli-${VERSION}-macos-${ARCH}"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/RoughCut-*-macos-*.dmg
+            dist/roughcut-cli-*-macos-*.tar.gz
+
+  build-linux:
+    name: Package Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Build release binaries & package tar.gz
+        run: |
+          VERSION="$(python3 -c '
+          import re, pathlib
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r"^version\s*=\s*\"([^\"]+)\"", text, re.MULTILINE)
+          if not m:
+              raise SystemExit("failed to parse workspace version from Cargo.toml")
+          print(m.group(1))
+          ')"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "v${VERSION}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "error: tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${VERSION}" >&2
+            exit 1
+          fi
+          cargo build --release -p roughcut-ui -p roughcut-cli
+          STAGE_DIR="dist/roughcut-${VERSION}-linux-x86_64"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          cp target/release/roughcut-ui target/release/roughcut "$STAGE_DIR/"
+          cp assets/linux/roughcut.desktop "$STAGE_DIR/"
+          cp assets/icon/roughcut-256.png assets/icon/roughcut-512.png "$STAGE_DIR/"
+          cp LICENSE "$STAGE_DIR/"
+          tar -czf "dist/roughcut-${VERSION}-linux-x86_64.tar.gz" -C dist "roughcut-${VERSION}-linux-x86_64"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/roughcut-*-linux-x86_64.tar.gz
+
+  build-windows:
+    name: Package Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries & package zip
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          $match = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $match.Success) {
+            throw "failed to parse workspace version from Cargo.toml"
+          }
+          $version = $match.Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version v$version"
+          }
+          cargo build --release -p roughcut-ui -p roughcut-cli
+          $stageDir = "dist/roughcut-$version-windows-x86_64"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDir
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item target/release/roughcut-ui.exe, target/release/roughcut.exe, LICENSE $stageDir/
+          Compress-Archive -Path $stageDir -DestinationPath "dist/roughcut-$version-windows-x86_64.zip" -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/roughcut-*-windows-x86_64.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*
+          generate_release_notes: true

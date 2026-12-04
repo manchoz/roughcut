@@ -40,6 +40,7 @@ fn main() -> ExitCode {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("roughcut-ui")
             .with_inner_size([window_w, window_h])
             .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
             .with_icon(Arc::new(window_icon)),

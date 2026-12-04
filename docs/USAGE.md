@@ -243,3 +243,40 @@ cargo run --release -p roughcut-ui -- path/to/session.tp7
 | `L` | Toggle loop playback |
 | `1` – `5` | Switch mastering flavor (`SWISS 71` → `VCA BUS`) |
 | `Esc` | Close `SESSION INFO` overlay |
+
+---
+
+## 8. Native Desktop Packaging & Installation
+
+### macOS (`RoughCut.app` & `.dmg`)
+
+Build and ad-hoc sign the standalone macOS application bundle and compressed `.dmg` installer:
+
+```bash
+# Builds roughcut-ui in release mode, assembles & signs dist/RoughCut.app, and creates dist/RoughCut-<version>-macos-<arch>.dmg
+./scripts/package-macos.sh --dmg
+
+# Reuse an already-built target/release/roughcut-ui binary
+./scripts/package-macos.sh --dmg --no-build
+```
+
+Drag `RoughCut.app` into `/Applications`. The bundle registers `CFBundleDocumentTypes` and `UTImportedTypeDeclarations` for `.tp7/` packages (`LSTypeIsPackage`), `.wv`, `.wav`/RF64, and folders, so double-clicking or dropping sessions onto the Dock icon opens them directly in Rough/Cut.
+
+### Linux (Freedesktop `.desktop` & Icons)
+
+```bash
+cargo build --release -p roughcut-ui -p roughcut-cli
+install -Dm755 target/release/roughcut-ui ~/.local/bin/roughcut-ui
+install -Dm755 target/release/roughcut ~/.local/bin/roughcut
+install -Dm644 assets/linux/roughcut.desktop ~/.local/share/applications/roughcut.desktop
+install -Dm644 assets/icon/roughcut-256.png ~/.local/share/icons/hicolor/256x256/apps/roughcut.png
+install -Dm644 assets/icon/roughcut-512.png ~/.local/share/icons/hicolor/512x512/apps/roughcut.png
+```
+
+### Windows
+
+Release builds (`cargo build --release -p roughcut-ui -p roughcut-cli`) produce standalone `roughcut-ui.exe` (with `assets/icon/roughcut.ico` embedded via `winres` and console window suppressed) and `roughcut.exe` in `target/release/`.
+
+### Tagging & Automated Releases
+
+Pushing a version tag `vX.Y.Z` runs `.github/workflows/release.yml` to build and attach macOS (`.dmg` + CLI `.tar.gz`), Linux (`.tar.gz`), and Windows (`.zip`) artifacts to a GitHub Release. Update `[workspace.package] version` in the root `Cargo.toml` to `X.Y.Z` before tagging—the release workflow fails fast if the tag does not match `Cargo.toml`.

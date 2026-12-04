@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rough/Cut
+GenericName=Multitrack Audio Finalizer
+Comment=Pure-Rust multitrack finalizer & analog bus processor
+Exec=roughcut-ui %f
+Icon=roughcut
+Terminal=false
+Categories=AudioVideo;Audio;AudioVideoEditing;
+MimeType=audio/x-wav;audio/wav;audio/x-flac;audio/x-wavpack;inode/directory;
+StartupWMClass=roughcut-ui
