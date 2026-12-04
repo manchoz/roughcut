@@ -258,7 +258,6 @@ end run";
     }
 }
 
-#[cfg(not(target_os = "windows"))]
 fn run_status(mut cmd: Command, tool_name: &str) -> Result<(), String> {
     let output = cmd
         .output()
