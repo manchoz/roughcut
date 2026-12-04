@@ -33,7 +33,7 @@ pub struct AudioOutputDeviceInfo {
 
 /// Real-time audio engine owning the `cpal` host, output stream, and lock-free IPC channels.
 pub struct AudioEngine {
-    host: cpal::Host,
+    host: Option<cpal::Host>,
     stream: Option<Stream>,
     selected_device_name: Option<String>,
     active_device_name: Option<String>,
@@ -53,7 +53,7 @@ impl AudioEngine {
     /// Headless or CI environments without audio hardware succeed cleanly with `last_error` set.
     #[must_use]
     pub fn new() -> Self {
-        let host = cpal::default_host();
+        let host = Some(cpal::default_host());
         let shared = Arc::new(AudioSharedParams::new());
         let telemetry = Arc::new(AudioTelemetry::new());
         let (cmd_tx, _cmd_rx) = RingBuffer::new(CMD_RING_CAPACITY);
@@ -80,6 +80,31 @@ impl AudioEngine {
         }
 
         engine
+    }
+
+    /// Creates a headless audio engine without touching OS audio drivers (used by UI unit tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn new_headless() -> Self {
+        let shared = Arc::new(AudioSharedParams::new());
+        let telemetry = Arc::new(AudioTelemetry::new());
+        let (cmd_tx, _cmd_rx) = RingBuffer::new(CMD_RING_CAPACITY);
+        let (_retired_tx, retired_rx) = RingBuffer::new(RETIRE_RING_CAPACITY);
+
+        Self {
+            host: None,
+            stream: None,
+            selected_device_name: None,
+            active_device_name: None,
+            device_sr: 0,
+            session_sr: 0,
+            shared,
+            telemetry,
+            cmd_tx,
+            retired_rx,
+            last_error: Some("headless test audio engine".to_owned()),
+            last_loop: None,
+        }
     }
 
     /// Returns the shared lock-free parameter block read by the audio callback.
@@ -115,13 +140,15 @@ impl AudioEngine {
     /// Lists available audio output devices, placing the system default first.
     #[must_use]
     pub fn list_output_devices(&self) -> Vec<AudioOutputDeviceInfo> {
-        let default_name = self
-            .host
+        let Some(host) = self.host.as_ref() else {
+            return Vec::new();
+        };
+        let default_name = host
             .default_output_device()
             .and_then(|dev| dev.name().ok());
 
         let mut devices = Vec::new();
-        if let Ok(iter) = self.host.output_devices() {
+        if let Ok(iter) = host.output_devices() {
             for dev in iter {
                 if let Ok(name) = dev.name() {
                     let is_default = default_name.as_deref() == Some(name.as_str());
@@ -325,9 +352,12 @@ impl AudioEngine {
     }
 
     fn resolve_target_device(&self) -> Result<(cpal::Device, String), String> {
+        let host = self
+            .host
+            .as_ref()
+            .ok_or_else(|| "audio host unavailable in headless mode".to_owned())?;
         if let Some(wanted) = self.selected_device_name.as_deref() {
-            let devices = self
-                .host
+            let devices = host
                 .output_devices()
                 .map_err(|e| format!("failed to enumerate audio output devices: {e}"))?;
             for dev in devices {
@@ -340,8 +370,7 @@ impl AudioEngine {
             return Err(format!("audio output device '{wanted}' not found"));
         }
 
-        let dev = self
-            .host
+        let dev = host
             .default_output_device()
             .ok_or_else(|| "no default audio output device available".to_owned())?;
         let name = dev

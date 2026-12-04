@@ -146,8 +146,21 @@ impl RoughCutApp {
     /// Creates a new [`RoughCutApp`] wired to `store` and `file_open_hub`.
     #[must_use]
     pub fn new(store: ConfigStore, file_open_hub: FileOpenHub) -> Self {
+        Self::new_with_audio_engine(store, file_open_hub, AudioEngine::new())
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn new_for_test(store: ConfigStore, file_open_hub: FileOpenHub) -> Self {
+        Self::new_with_audio_engine(store, file_open_hub, AudioEngine::new_headless())
+    }
+
+    fn new_with_audio_engine(
+        store: ConfigStore,
+        file_open_hub: FileOpenHub,
+        audio_engine: AudioEngine,
+    ) -> Self {
         let state = AppState::new(store);
-        let audio_engine = AudioEngine::new();
         {
             let shared = audio_engine.shared();
             shared.set_flavor(state.flavor_engine);
@@ -3191,7 +3204,7 @@ mod tests {
         store.init().expect("init store");
         let hub = FileOpenHub::new_with_cli_arg(None);
 
-        let mut app = RoughCutApp::new(store, hub);
+        let mut app = RoughCutApp::new_for_test(store, hub);
         app.state.macros = MacroSettings {
             drive: 0.85,
             glue: 0.65,
@@ -3222,7 +3235,7 @@ mod tests {
         store.init().expect("init store");
         let hub = FileOpenHub::new_with_cli_arg(None);
 
-        let mut app = RoughCutApp::new(store, hub);
+        let mut app = RoughCutApp::new_for_test(store, hub);
         let ctx = egui::Context::default();
         crate::theme::apply_industrial_theme(&ctx);
 
@@ -3278,7 +3291,7 @@ mod tests {
         store.init().expect("init store");
         let hub = FileOpenHub::new_with_cli_arg(None);
 
-        let mut app = RoughCutApp::new(store, hub);
+        let mut app = RoughCutApp::new_for_test(store, hub);
         attach_dummy_session(&mut app);
 
         let mut tel = TelemetrySnapshot::default();
@@ -3336,7 +3349,7 @@ mod tests {
         store.init().expect("init store");
         let hub = FileOpenHub::new_with_cli_arg(None);
 
-        let mut app = RoughCutApp::new(store, hub);
+        let mut app = RoughCutApp::new_for_test(store, hub);
         attach_dummy_session(&mut app);
         app.state.stems_drawer_open = true;
 
@@ -3449,7 +3462,7 @@ mod tests {
         store.init().expect("init store");
         let hub = FileOpenHub::new_with_cli_arg(None);
 
-        let mut app = RoughCutApp::new(store, hub);
+        let mut app = RoughCutApp::new_for_test(store, hub);
         attach_dummy_session(&mut app);
         app.state.stems_drawer_open = true;
 
@@ -3563,7 +3576,7 @@ mod tests {
         let hub = FileOpenHub::new_with_cli_arg(None);
         let ctx = egui::Context::default();
         crate::theme::apply_industrial_theme(&ctx);
-        let mut app = RoughCutApp::new(store, hub);
+        let mut app = RoughCutApp::new_for_test(store, hub);
         attach_dummy_session(&mut app);
         app.state.stems_drawer_open = true;
 
@@ -3627,7 +3640,7 @@ mod tests {
         let hub = FileOpenHub::new_with_cli_arg(None);
         let ctx = egui::Context::default();
         crate::theme::apply_industrial_theme(&ctx);
-        let mut app = RoughCutApp::new(store, hub);
+        let mut app = RoughCutApp::new_for_test(store, hub);
         attach_dummy_session(&mut app);
 
         let screen_h = 820.0_f32;
