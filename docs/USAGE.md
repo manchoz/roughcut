@@ -287,4 +287,4 @@ Prebuilt `roughcut-<version>-windows-x86_64.zip` and `roughcut-<version>-windows
 
 ### Tagging & Automated Releases
 
-Pushing a version tag `vX.Y.Z` runs `.github/workflows/release.yml` to build and attach macOS (`.dmg` + CLI `.tar.gz`), Linux (`.tar.gz`), and Windows (`.zip`) artifacts to a GitHub Release. Update `[workspace.package] version` in the root `Cargo.toml` to `X.Y.Z` before tagging—the release workflow fails fast if the tag does not match `Cargo.toml`.
+Pushing a version tag `vX.Y.Z` runs `.github/workflows/release.yml` to build and attach macOS (`.dmg` + CLI `.tar.gz`), Linux/Debian (`.deb` + portable `.tar.gz` for `amd64`/`x86_64` and `arm64`/`aarch64`), Windows (`.zip` for `x86_64` and `arm64`), and `SHA256SUMS.txt` to a GitHub Release. Update `[workspace.package] version` in the root `Cargo.toml` to `X.Y.Z` before tagging—the release workflow fails fast if the tag does not match `Cargo.toml`.

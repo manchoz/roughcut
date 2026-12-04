@@ -111,7 +111,7 @@ See [`docs/USAGE.md`](docs/USAGE.md) for full CLI and Desktop GUI documentation.
 * **macOS (`RoughCut.app` & `.dmg`):** Run `./scripts/package-macos.sh --dmg` (pass `--no-build` to reuse an existing release build) to build `roughcut-ui`, ad-hoc sign `dist/RoughCut.app`, and create `dist/RoughCut-<version>-macos-<arch>.dmg` with Finder/Dock document registration for `.tp7/` bundles, `.wv`, `.wav`/RF64, and stem folders. Drag `RoughCut.app` into `/Applications`.
 * **Linux / Debian (`.deb` & Portable `.tar.gz`):** On Debian 12+, Debian 13, Raspberry Pi OS (64-bit), or Ubuntu 22.04+, install the release `.deb` (`sudo apt install ./roughcut_<version>_<amd64|arm64>.deb`), or extract `roughcut-<version>-linux-<arch>.tar.gz` and run `./install.sh`. To build locally, run `./scripts/package-linux.sh --all`.
 * **Windows (`x86_64` & `arm64`):** Release builds (`cargo build --release -p roughcut-ui`) embed `assets/icon/roughcut.ico` into `roughcut-ui.exe` and suppress the background console window. Prebuilt `roughcut-<version>-windows-<x86_64|arm64>.zip` archives are published on each GitHub Release.
-* **Automated Releases:** Pushing a `vX.Y.Z` tag (matching `[workspace.package] version` in `Cargo.toml`) triggers `.github/workflows/release.yml` to publish macOS `.dmg` + CLI `.tar.gz`, Linux `.tar.gz`, and Windows `.zip` archives.
+* **Automated Releases:** Pushing a `vX.Y.Z` tag (matching `[workspace.package] version` in `Cargo.toml`) triggers `.github/workflows/release.yml` to publish macOS (`.dmg` + CLI `.tar.gz`), Linux/Debian (`.deb` + portable `.tar.gz` for `amd64`/`x86_64` and `arm64`/`aarch64`), Windows (`.zip` for `x86_64` and `arm64`), and `SHA256SUMS.txt`.
 
 ---
 
