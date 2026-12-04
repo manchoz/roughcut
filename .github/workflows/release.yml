@@ -106,8 +106,16 @@ jobs:
             dist/roughcut-*-linux-${{ matrix.arch }}.tar.gz
 
   build-windows:
-    name: Package Windows
-    runs-on: windows-latest
+    name: Package Windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x86_64
+          - os: windows-11-arm
+            arch: arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -129,18 +137,19 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$version" -ne $env:GITHUB_REF_NAME) {
             throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version v$version"
           }
+          $arch = "${{ matrix.arch }}"
           cargo build --release -p roughcut-ui -p roughcut-cli
-          $stageDir = "dist/roughcut-$version-windows-x86_64"
+          $stageDir = "dist/roughcut-$version-windows-$arch"
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stageDir
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item target/release/roughcut-ui.exe, target/release/roughcut.exe, LICENSE $stageDir/
-          Compress-Archive -Path $stageDir -DestinationPath "dist/roughcut-$version-windows-x86_64.zip" -Force
+          Compress-Archive -Path $stageDir -DestinationPath "dist/roughcut-$version-windows-$arch.zip" -Force
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-windows
-          path: dist/roughcut-*-windows-x86_64.zip
+          name: release-windows-${{ matrix.arch }}
+          path: dist/roughcut-*-windows-${{ matrix.arch }}.zip
 
   publish-release:
     name: Publish GitHub Release

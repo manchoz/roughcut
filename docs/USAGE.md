@@ -281,9 +281,9 @@ Release builds target `x86_64` (`amd64`) and `aarch64` (`arm64`) on `ubuntu-22.0
   ./scripts/package-linux.sh --all   # builds both .deb and .tar.gz (or --deb / --tarball / --no-build)
   ```
 
-### Windows
+### Windows (`x86_64` & `arm64`)
 
-Release builds (`cargo build --release -p roughcut-ui -p roughcut-cli`) produce standalone `roughcut-ui.exe` (with `assets/icon/roughcut.ico` embedded via `winres` and console window suppressed) and `roughcut.exe` in `target/release/`.
+Prebuilt `roughcut-<version>-windows-x86_64.zip` and `roughcut-<version>-windows-arm64.zip` archives are attached to each GitHub Release. Local release builds (`cargo build --release -p roughcut-ui -p roughcut-cli`) produce standalone `roughcut-ui.exe` (with `assets/icon/roughcut.ico` embedded via `winres` and console window suppressed) and `roughcut.exe` in `target/release/`.
 
 ### Tagging & Automated Releases
 
