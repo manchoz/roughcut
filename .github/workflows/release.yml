@@ -56,6 +56,8 @@ jobs:
 
   build-linux:
     name: Package Linux
+    # Temporarily disabled for macOS-only v0.1.0 release
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -103,6 +105,8 @@ jobs:
 
   build-windows:
     name: Package Windows
+    # Temporarily disabled for macOS-only v0.1.0 release
+    if: false
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -141,7 +145,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-macos, build-linux, build-windows]
+    needs: [build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -151,6 +155,10 @@ jobs:
         with:
           path: release-artifacts
           merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-artifacts
+        run: sha256sum * > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
