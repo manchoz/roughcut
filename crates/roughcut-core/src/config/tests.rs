@@ -345,6 +345,11 @@ fn config_store_resolution_precedence_and_init() {
     assert_ne!(resolved_empty_env.root_dir(), Path::new(""));
 
     let resolved_os = ConfigStore::resolve_with_env(None, None).expect("os default resolves");
+    #[cfg(target_os = "windows")]
+    assert!(resolved_os
+        .root_dir()
+        .ends_with(Path::new("roughcut").join("config")));
+    #[cfg(not(target_os = "windows"))]
     assert!(resolved_os.root_dir().ends_with("roughcut"));
 
     let tmp = TempTestDir::new("store-init");
