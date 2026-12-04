@@ -262,16 +262,24 @@ Build and ad-hoc sign the standalone macOS application bundle and compressed `.d
 
 Drag `RoughCut.app` into `/Applications`. The bundle registers `CFBundleDocumentTypes` and `UTImportedTypeDeclarations` for `.tp7/` packages (`LSTypeIsPackage`), `.wv`, `.wav`/RF64, and folders, so double-clicking or dropping sessions onto the Dock icon opens them directly in Rough/Cut.
 
-### Linux (Freedesktop `.desktop` & Icons)
+### Linux & Debian (`.deb` & Portable `.tar.gz`)
 
-```bash
-cargo build --release -p roughcut-ui -p roughcut-cli
-install -Dm755 target/release/roughcut-ui ~/.local/bin/roughcut-ui
-install -Dm755 target/release/roughcut ~/.local/bin/roughcut
-install -Dm644 assets/linux/roughcut.desktop ~/.local/share/applications/roughcut.desktop
-install -Dm644 assets/icon/roughcut-256.png ~/.local/share/icons/hicolor/256x256/apps/roughcut.png
-install -Dm644 assets/icon/roughcut-512.png ~/.local/share/icons/hicolor/512x512/apps/roughcut.png
-```
+Release builds target `x86_64` (`amd64`) and `aarch64` (`arm64`) on `ubuntu-22.04` (glibc 2.35) for compatibility across Debian 12 (Bookworm), Debian 13 (Trixie), Raspberry Pi OS (64-bit), Ubuntu 22.04+, Fedora, and Arch.
+
+* **Debian / Ubuntu (`.deb`):**
+  ```bash
+  sudo apt install ./roughcut_<version>_<amd64|arm64>.deb
+  ```
+* **Portable `.tar.gz` (Fedora, Arch, or user-local `~/.local`):**
+  ```bash
+  tar -xzf roughcut-<version>-linux-<arch>.tar.gz
+  cd roughcut-<version>-linux-<arch>
+  ./install.sh     # installs into ~/.local (uninstall with ./uninstall.sh)
+  ```
+* **Build locally:**
+  ```bash
+  ./scripts/package-linux.sh --all   # builds both .deb and .tar.gz (or --deb / --tarball / --no-build)
+  ```
 
 ### Windows
 

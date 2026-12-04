@@ -42,6 +42,7 @@ roughcut/
 ├── LICENSE                     # Mozilla Public License 2.0
 ├── AGENTS.md                   # Implementation contract & real-time safety guardrails
 ├── scripts/
+│   ├── package-linux.sh        # Builds `.deb` & portable `.tar.gz` (`amd64` / `arm64`)
 │   └── package-macos.sh        # Builds, ad-hoc signs, and packages `RoughCut.app` & `.dmg`
 ├── assets/
 │   ├── icon/                   # Master 1024x1024 icon, `.icns`, `.ico`, and 256/512 PNGs
@@ -108,7 +109,7 @@ See [`docs/USAGE.md`](docs/USAGE.md) for full CLI and Desktop GUI documentation.
 ### Native Desktop Packaging & Installation
 
 * **macOS (`RoughCut.app` & `.dmg`):** Run `./scripts/package-macos.sh --dmg` (pass `--no-build` to reuse an existing release build) to build `roughcut-ui`, ad-hoc sign `dist/RoughCut.app`, and create `dist/RoughCut-<version>-macos-<arch>.dmg` with Finder/Dock document registration for `.tp7/` bundles, `.wv`, `.wav`/RF64, and stem folders. Drag `RoughCut.app` into `/Applications`.
-* **Linux (`.desktop` & Icons):** Install `roughcut-ui` and `roughcut` into `~/.local/bin` (or `/usr/local/bin`), copy [`assets/linux/roughcut.desktop`](assets/linux/roughcut.desktop) to `~/.local/share/applications/`, and copy `assets/icon/roughcut-256.png` and `roughcut-512.png` to `~/.local/share/icons/hicolor/{256x256,512x512}/apps/roughcut.png`.
+* **Linux / Debian (`.deb` & Portable `.tar.gz`):** On Debian 12+, Debian 13, Raspberry Pi OS (64-bit), or Ubuntu 22.04+, install the release `.deb` (`sudo apt install ./roughcut_<version>_<amd64|arm64>.deb`), or extract `roughcut-<version>-linux-<arch>.tar.gz` and run `./install.sh`. To build locally, run `./scripts/package-linux.sh --all`.
 * **Windows:** Release builds (`cargo build --release -p roughcut-ui`) embed `assets/icon/roughcut.ico` into `roughcut-ui.exe` and suppress the background console window.
 * **Automated Releases:** Pushing a `vX.Y.Z` tag (matching `[workspace.package] version` in `Cargo.toml`) triggers `.github/workflows/release.yml` to publish macOS `.dmg` + CLI `.tar.gz`, Linux `.tar.gz`, and Windows `.zip` archives.
 
