@@ -1,25 +1,62 @@
 # AGENTS.md — Rough/Cut (`roughcut` / `RC`) Implementation Contract
 
-## 1. Source-of-Truth Documentation
+## 1. Operational & Token-Efficiency Rules
 
-Before writing or modifying code, consult the frozen specification baseline in `docs/`:
+### Scope & File Reading Discipline
+- **Search before reading:** Locate symbols/patterns first via `rg -n` or `ast-grep -l rust -p '<pattern>'` (never `sg`) before opening files.
+- **Targeted & line-range reads:** Read ONLY files explicitly referenced in the prompt, compiler error, or matching module. For files > 250 lines, inspect targeted line ranges around target symbols instead of dumping the full file.
+- **Plan before editing:** For multi-file changes, output a 3-bullet action plan first. Never reformat or rewrite untouched functions outside the target diff.
 
-- `docs/SPECS.md` (v0.3.0): Architecture, workspace layout, I/O, export profiles, UI layout, and OS packaging.
-- `docs/FEASIBILITY.md`: Approved Rust crates, edge-case resolutions (`.tp7/` 32-bit FLAC, `.wav.xz`, RIFF offset shifts), and real-time budget.
-- `docs/DSP_MATH.md`: Closed-form equations, filter coefficients, and macro mappings. Never invent arbitrary DSP constants.
+### Lazy-Loaded Context & Skills (Progressive Disclosure)
+Do NOT preload `docs/*` or `.agents/skills/*/SKILL.md` at session start. Load a file ONLY when the task touches its trigger:
+
+| File / Skill Path | Load Trigger (Read ONLY when...) |
+|---|---|
+| `docs/SPECS.md` | Adding crates/modules, changing workspace boundaries, I/O profiles, UI layout, or OS packaging. |
+| `docs/FEASIBILITY.md` | Touching `.tp7/` 32-bit FLAC, `.wav.xz`, RIFF offset shifts, crate choices, or real-time budgets. |
+| `docs/DSP_MATH.md` | Implementing or tuning DSP equations, filter coefficients, or macro mappings (never invent DSP constants). |
+| `.agents/skills/<domain>/SKILL.md` | Executing domain-specific workflows (e.g., release packaging, icon generation, profiling). |
+
+- **Section-level reads:** When a spec exceeds 150 lines, run `rg -n "^## "` first and read only the matching section.
+
+### Silent Build, Test & Verification Discipline
+Use quiet/short commands during inner edit loops; run the full verification loop only before finishing a milestone:
+- **Fast Check:** `cargo check --workspace --message-format=short --quiet`
+- **Targeted Test:** `cargo test -p <crate> <test_name> -- --quiet`
+- **Log truncation:** Pipe verbose outputs through `| tail -n 30` so compiler warnings or long backtraces do not flood the context window.
+
+### Loop & Retry Circuit Breaker
+- **Max 2 auto-fix retries:** If `cargo check`, `clippy`, or `cargo test` fails after applying a fix, attempt at most **2** corrective iterations.
+- **Stop & report:** If the error persists after the 2nd attempt, STOP immediately, output the exact error (max 15 lines), and ask for guidance.
+
+### Communication Style
+- Be terse. Skip filler and recaps; report completion with modified files, verification commands run, and pass/fail status.
+
+### Post-Implementation `/learn` & Documentation Hygiene
+When executing `/learn` or updating docs at task completion, obey strict token-budget routing:
+- **Keep `AGENTS.md` under 180 lines (budget cap):** Only add cross-cutting invariants or recurring failure traps. Compress or merge with existing bullets instead of appending indefinitely.
+- **Route deep details out of `AGENTS.md`:**
+  - Byte layouts, protocol specs, DSP math, or platform quirks -> `.agents/skills/<domain>/SKILL.md` or `docs/*.md` (add at most a 1-line trigger row in `AGENTS.md` if a new doc/skill is created).
+  - User-facing CLI flags, workflows, and prerequisites -> `README.md` (never internal widget names, pixel sizes, or test workarounds).
+  - Module topology and internal UI/architecture details -> `ARCHITECTURE.md`.
+- **Delta-only updates:** Inspect `git diff --stat` first and update only the sections affected by the current implementation. Never rewrite unrelated docs.
+
+---
 
 ## 2. Hard Architectural & Hygiene Rules
 
-- **License Standard (`MPL-2.0`):** Set `license = "MPL-2.0"` in `[workspace.package]` in the root `Cargo.toml` and inherit `license.workspace = true` across all workspace crates (`roughcut-core`, `roughcut-cli`, `roughcut-ui`). Keep `mp3lame-encoder` and `id3` behind the default-on `mp3` Cargo feature in `roughcut-core` (`#[cfg(feature = "mp3")]` on MP3/ID3 tests too) for clean LGPL-2.0+ compliance.
+- **License Standard (`MPL-2.0`):** Set `license = "MPL-2.0"` in `[workspace.package]` in root `Cargo.toml` and inherit `license.workspace = true` across all workspace crates (`roughcut-core`, `roughcut-cli`, `roughcut-ui`). Keep `mp3lame-encoder` and `id3` behind the default-on `mp3` Cargo feature in `roughcut-core` (`#[cfg(feature = "mp3")]` on MP3/ID3 tests too) for LGPL-2.0+ compliance.
 - **Crate Isolation:** `roughcut-core` MUST NEVER depend on `egui`, `eframe`, `wgpu`, `cpal`, `rfd`, or any windowing/OS audio crate.
 - **Trademark Hygiene:** Zero third-party commercial brand names (Nagra, Neve, API, SSL, etc.) in code identifiers, UI labels, CLI flags, preset IDs, or metadata tags. Use `swiss-71`, `tube-60`, `brit-70`, `us-2520`, `vca-bus`.
 - **Precision Policy:** Audio sample buffers are `f32`; all IIR/SVF filter state registers (`s1`, `s2`), DC blockers, and envelope accumulators MUST use `f64` with subnormal flushing (`|s| < 1e-30 -> 0.0`).
 - **Zero Temp Files:** Ingest (`.tp7/`, `.wv`, `.wav`) and export pipelines MUST stream/demux in memory without writing temporary `.wav` files to disk.
 
+---
+
 ## 3. Critical Implementation Guardrails
 
 1. **WavPack Build Resilience (`roughcut-core/build.rs`):**
-   - Compile vendored BSD-3-Clause `libwavpack` C sources (`crates/roughcut-core/vendor/wavpack/`) via `cc` only when the directory exists or feature `bundled-wavpack` is enabled; gracefully fall back to the `wvunpack -q -r -o -` streaming pipe (`-raw` fails at runtime) so `cargo check` never fails if vendor C files are absent.
+   - Compile vendored BSD-3-Clause `libwavpack` C sources (`crates/roughcut-core/vendor/wavpack/`) via `cc` only when the directory exists or feature `bundled-wavpack` is enabled; gracefully fall back to `wvunpack -q -r -o -` streaming pipe (`-raw` fails at runtime) so `cargo check` never fails if vendor C files are absent.
    - Stream WavPack sub-block headers and `SeekFrom::Current` past large audio sub-blocks (`0x0A`) instead of truncating reads at a fixed cap; do not gate on bit `0x20` (`ID_OPTIONAL_DATA`), since `ID_CHANNEL_INFO` (`0x0D`) omits it.
 2. **`tube-60` Vari-Mu Feedback Loop (`DSP_MATH.md` §3.2):**
    - Implement the feedback sidechain detector with a strict **1-sample unit delay ($z^{-1}$)** (`y_prev`) to avoid algebraic loops, flush subnormals, and clamp maximum gain reduction to `18.0 dB`.
@@ -53,13 +90,14 @@ Before writing or modifying code, consult the frozen specification baseline in `
    - **Instrument stability & truthfulness:** Lock right-aligned live monospace telemetry (e.g., VU `OUT {db:+5.1} dB` / `OUT  -inf dB`) to fixed character widths and snap `|db| < 0.05 -> 0.0` so labels never jump or flicker `-0.0`/`+0.0`; plot linear bipolar waveforms against a fixed `0 dBFS` scale with exact symmetric grid labels (`0 dB` at `±1.0`, `-6` at `±0.5`, `-inf` at `0.0`), sharing one `stereo_lane_rects`/`compute_scope_rects` helper across grid, fills, outlines, and empty states so waveforms never drift off their ticks or draw duplicate centerlines; never rescale on `RAW`/`A/B BYPASS` (highlight raw overs at `0 dBFS` in `CLIP_RED`, and delete dead cached peak fields when removing auto-scale); place marker/ruler bands strictly above `plot_rect`/`axis_rect` and draw background `PK`/`CUE` markers before `[A]`/`[B]` loop handles.
    - **Faceplate typography & visual alignment:** On dark anodized panels, style non-button faceplate labels with raised embossing (`paint_embossed_text` / single-pass `paint_embossed_galley` via `Painter::galley_with_override_text_color` on one `Arc<Galley>`) rather than recessed/debossed text or repeated 3× `LayoutJob` shaping, leaving buttons and glass/screen readouts un-embossed. Center adjacent hardware columns by visual widget bounds (accounting for knob dial insets) and verify layout invariants with headless `egui::Context` shape-bounds tests.
 
+---
+
 ## 4. Verification Loop (Mandatory Per Milestone)
 
 Every milestone must pass before moving on:
 
-1. `cargo check --workspace`
+1. `cargo check --workspace --message-format=short --quiet`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace`
-4. `cargo check -p roughcut-core --no-default-features && cargo check -p roughcut-core --features native-lzma`
+3. `cargo test --workspace -- --quiet`
+4. `cargo check -p roughcut-core --no-default-features --quiet && cargo check -p roughcut-core --features native-lzma --quiet`
 5. `! rg -i '\b(nagra|neve|ssl|api)\b' crates/`
-
