@@ -141,10 +141,20 @@ WavPack archives created by `backup.py:215` (`wavpack -y -q -h -x1 <src.wav> -o 
 2. **Tier 1 (Default Build): Static `libwavpack` FFI In-Memory Unpacker:**
    * Compiles the minimal decoder subset of `libwavpack` (`unpack*.c`, `read_words.c`, `metadata.c`, `common_utils.c`, `open_utils.c`, `decorr_utils.c`) via `cc::Build` in `roughcut-core/build.rs`.
    * Streams 65,536-frame chunks via `WavpackUnpackSamples(ctx, i32_buf.as_mut_ptr(), 65536)` and de-interleaves directly into per-channel `Vec<f32>` buffers (interpreting the `i32` bit pattern as `f32::from_bits(v as u32)` when `MODE_FLOAT` is set, or scaling by $2^{-(b-1)}$ for integer PCM).
-3. **Tier 2 (Pure-Rust Cargo Feature Fallback): `wvunpack -q -raw -o -` Streaming Pipe:**
-   * If compiled without the `bundled-wavpack` feature, `roughcut-core` locates `wvunpack` (`PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`) and spawns:
-     `wvunpack -q -raw -o - <input.wv>`
-   * Because `-raw` suppresses the 4 GB-limited WAV header and streams raw little-endian interleaved frames directly to `stdout`, `roughcut-core` reads the child's `ChildStdout` via a 256 KB ring buffer and de-interleaves directly into per-channel `Vec<f32>` buffers in memory—**strictly zero temporary files on disk**.
+3. **Tier 2 (Pure-Rust Cargo Feature Fallback): `wvunpack -q -r -o -` Streaming Pipe:**
+   * If compiled without the `bundled-wavpack` feature (no `libwavpack` vendoring required for `PLAYER` mode), `roughcut-core` locates `wvunpack` (`PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`) and spawns:
+     `wvunpack -q -r -o - <input.wv>`
+   * Because `-r` suppresses the 4 GB-limited WAV header and streams raw little-endian interleaved frames directly to `stdout`, `roughcut-core` reads the child's `ChildStdout` via a 256 KB ring buffer and de-interleaves directly into per-channel `Vec<f32>` buffers in memory—**strictly zero temporary files on disk**.
+
+### 2.5 Chunked Streaming Ingest API (`roughcut-core::ingest`)
+
+To support `< 250 ms` startup in `roughcut-ui` and `> 15 min` streaming playback/export without full-session RAM decode, `roughcut-core::ingest` exposes a pure-Rust chunked reader (`MultitrackChunkReader` / `open_stream(...)`) yielding fixed-frame per-track `f32` chunks alongside `SessionProbe`:
+
+* **Direct-Seek Formats (`.wav`/RF64, stem-dir `.wav`/`.flac`, `.tp7/` `.flac`):** Support immediate `seek_frame(frame)` on the Disk Streamer thread, enabling unrestricted timeline scrubbing even before Pass 1 waveform scanning finishes.
+* **Sequential Formats (`.tp7/` `.wav.xz`, Tier 2 `.wv` `wvunpack -q -r -o -` pipe):**
+  * During progressive startup for `≤ 15 min` sessions, UI scrubbing is clamped to the decoded buffer watermark until background RAM promotion completes.
+  * For `> 15 min` streaming-only sessions, backward seeks and loop wraps are handled on the Disk Streamer thread by restarting the stream/pipe and fast-skipping decoded bytes in `64 KB` chunks to the target frame (preserving `L` loop and `←` rewind).
+* **Long-Session Offline Export (`> 15 min`):** Streams multitrack chunks through Pass 1 and Pass 2 while buffering only the rendered stereo `f32` master (~11.5 MB/min at 48 kHz) for LUFS normalization, `--trim-silence`, True-Peak limiting, cover art, and multi-target encoding.
 
 ---
 
@@ -276,9 +286,15 @@ $$
 6 \times 2 \times (10 \times 60 \times 48000) \times 4\text{ bytes} = 1382.4\text{ MB} \approx 1.35\text{ GB RAM}
 $$
 
-* For sessions ≤ 15 minutes (≤ 2 GB unfolded), all active stems are decoded once during Pass 1 into an immutable `Arc<SessionAudioSlab>` in RAM, giving instantaneous zero-latency scrubbing and loop jumping across the timeline.
-* For marathon jams > 15 minutes, a dedicated background **Disk Streamer Thread** pre-fetches 4-second windows ahead of the playhead into pre-allocated `rtrb::Producer<f32>` SPSC ring buffers (capacity 8 seconds per active stem), while the `cpal` callback pops from `rtrb::Consumer<f32>` wait-free.
-* **Level-Matched `A/B BYPASS`:** The callback maintains a running short-term power tracker (400 ms one-pole EMA on $L^2 + R^2$) for both the dry pre-conditioned sum and the wet post-Flavor output, computing a smoothed match gain $G_{\text{AB}} = \sqrt{P_{\text{wet}} / \max(P_{\text{dry}}, 10^{-10})}$ so toggling `A/B BYPASS` compares harmonic/dynamic character at identical perceived loudness without clicks (15 ms equal-power crossfade).
+* **Unified `rtrb` Streaming Startup & Zero-Deallocation RAM Promotion:**
+  * Every session opens through the **Disk Streamer Thread + `rtrb::Producer/Consumer<f32>`** path, pre-filling `~0.5–1.0 s` into pre-allocated SPSC ring buffers and settling into **`Paused (Ready)`** in `< 250 ms` without blocking on Pass 1.
+  * For sessions `≤ 15 min` (≤ 2 GB unfolded), a background worker completes decoding into an immutable `Arc<MultitrackSession>` and sends a promotion command over `cmd_tx` (`rtrb`); the `cpal` callback switches atomically at a buffer boundary and returns the retired streaming slot over `retired_tx` so `Drop`/`free` never executes on the real-time audio thread.
+  * For marathon jams `> 15 min`, the Disk Streamer Thread continues pre-fetching ahead of the playhead into `rtrb::Producer<f32>` (capacity ~8 s per active stem) while the `cpal` callback pops from `rtrb::Consumer<f32>` wait-free.
+* **`PLAYER` ↔ `MASTER` `ModeCrossfader` & Filter State Hygiene:**
+  * In `PLAYER` mode, per-track `TRIM`, `35 Hz` Subsonic SVF (`f64`), `TAME`, and `PAN`/`M`/`S` feed the stereo sum directly into **Safety `TruePeakLimiter` (`-1.0 dBTP`, `1.5 ms` lookahead)** → **`monitor_gain_db` (`-48.0..+12.0 dB`)**, skipping per-channel saturation, Auto-Calibrate, 2x-OS Master Flavor, `TONE`, and `WIDTH`.
+  * Mode switching uses an `AtomicU8` target in `Arc<AudioSharedParams>` and a dedicated **`15 ms` equal-power `ModeCrossfader`** (separate from `LoudnessMatchedBypass`) on the live `PreviewDspGraph`.
+  * **Filter state continuity:** On `PLAYER` → `MASTER`, all skipped Flavor, `TONE`, `WIDTH`, and 2x-OS IIR/SVF stages call `.reset()` on the audio thread immediately before starting the `15 ms` crossfade. On `MASTER` → `PLAYER`, `MASTER` stages continue running for the full `15 ms` fade-out before being skipped; rapid reversal back to `MASTER` mid-fade must *not* `.reset()` still-active stages.
+* **Level-Matched `A/B BYPASS` (`MASTER` mode only):** The callback maintains a running short-term power tracker (400 ms one-pole EMA on $L^2 + R^2$, gated at `-55 dBFS`) for both the dry pre-conditioned sum and the wet post-Flavor output, computing a smoothed match gain $G_{\text{AB}} = \sqrt{P_{\text{wet}} / \max(P_{\text{dry}}, 10^{-10})}$ so toggling `A/B BYPASS` compares harmonic/dynamic character at identical perceived loudness without clicks (15 ms equal-power crossfade).
 
 ### 4.2 Selective 2x Polyphase IIR Half-Band Oversampling (HIIR / ChowDSP Style)
 

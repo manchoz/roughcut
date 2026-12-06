@@ -38,7 +38,9 @@ roughcut/
 
 ## 2. MULTITRACK INGEST (`roughcut-core::ingest`)
 
-`roughcut-core` exposes a unified `MultitrackSource` abstraction capable of loading and demultiplexing stems directly into memory or chunked buffers **without writing intermediate interleaved `.wav` files to disk**.
+`roughcut-core` exposes a unified `MultitrackSource` abstraction capable of loading and demultiplexing stems directly into memory or via a **chunked streaming reader** **without writing intermediate interleaved `.wav` files to disk**.
+
+* **Chunked Streaming & Seek Semantics:** `roughcut-core::ingest` exposes pure-Rust chunked decoding iterators/readers for progressive `rtrb` playback and `> 15 min` offline export. `.wav`/RF64 and `.flac` support direct frame seeking during streaming; sequential formats (`.wav.xz` inside `.tp7/` and Tier 2 `.wv` via `wvunpack -q -r -o -` pipe) watermark-clamp scrubbing until RAM promotion (`≤ 15 min`) and restart-and-skip the stream on backward seeks/loops for `> 15 min` streaming-only sessions.
 
 ### Supported Input Sources
 
@@ -115,6 +117,7 @@ Supports simultaneous multi-target rendering in a single pass (e.g., `--out wav,
 * **`--trim-silence`:** Trims leading/trailing silence below -55.0 dBFS leaving 1.0 s pre-roll and 100 ms fade-in/out (enabled by default for lossy chat exports, disabled by default for archival `wav`).
 * **`--max-size <MB>`:** Dynamically computes target bitrate for lossy outputs to stay strictly under messenger file-size limits (e.g., 95 MB).
 * **Metadata & Procedural Cover Art:** Writes ID3v2/MP4/Vorbis tags (title, artist, BPM from `acid`, date, Flavor label + DSP parameters) and embeds a generated 500×500 px PNG waveform + Flavor badge cover.
+* **Long-Session (`> 15 min`) Streaming Export:** When exporting streaming-only sessions without full multitrack RAM residency, `roughcut-core::export` streams multitrack stems chunk-by-chunk through Pass 1 and Pass 2 while buffering only the rendered stereo `f32` master in RAM (~11.5 MB/min at 48 kHz), preserving single-pass LUFS normalization, `--trim-silence`, format-aware True-Peak limiting, cover art, and multi-target encoding.
 
 ---
 
@@ -130,7 +133,8 @@ Managed via `directories` in OS-standard config paths (`~/.config/roughcut/` on 
 ```
 
 * **Session Sidecar (`<session>.roughcut.toml`):** Optional file saved next to the audio source storing session-specific overrides (track mutes/solos, trim tweaks, chosen flavor).
-* **Precedence Order (lowest to highest):** Built-in defaults → `config.toml` → `setup`/`flavor` profiles → session sidecar → CLI flags / live GUI state.
+* **UI Mode Persistence:** `config.toml` persists `ui.mode` (`UiMode { Player, Master }`, defaulting to `Master` on fresh install; no CLI override flags required).
+* **Precedence Order (lowest to highest):** Built-in defaults → `config.toml` → `setup`/`flavor` profiles → session sidecar → CLI flags / live GUI state. Explicit per-track `trim_db` or `tame` overrides loaded from a Setup Profile or session sidecar mark that track `user_touched = true` so asynchronous Pass 1 reconciliation never overwrites them.
 
 ---
 
@@ -143,11 +147,24 @@ Managed via `directories` in OS-standard config paths (`~/.config/roughcut/` on 
   * Universal drag-and-drop anywhere on the window (`.tp7/`, `.wv`, `.wav`, or stem folder).
   * `[ OPEN ▾ ]` (`⌘O`/`Ctrl+O`) native file/folder picker (`rfd`) + last 5 `RECENT` sessions.
   * Positional CLI path support (`roughcut-ui <path>`), macOS AppleEvent `Opened` support, and oscilloscope-grid empty state.
-* **Layout:**
-  * *Left Collapsible `STEMS` Drawer:* Per-track mini level meter, `M` (Mute), `S` (Solo), **`TAME`** toggle with amber LED, `PAN` knob, `TRIM` knob + dB readout.
-  * *Top Bar:* `[STEMS]`, `[OPEN ▾]`, `Rough/Cut` branding, **Setup Profile** dropdown (`+` save), and 5 hardware-style **Flavor** radio buttons (`SWISS 71`, `TUBE 60`, `BRIT 70`, `US 2520`, `VCA BUS`).
-  * *Center:* **Dual-layer Waveform Overview** (raw grey envelope vs processed Flavor-colored envelope) with playhead scrub, loop selection, and 3 clickable energy-peak markers.
-  * *Bottom Bar:* 4 rotary knobs (`DRIVE`, `GLUE`, `TONE`, `WIDTH`), **Gain Reduction (GR) VU Meter** (300 ms VU ballistics), level-matched **`A/B BYPASS`**, quick format toggle chips (`[WAV]`, `[FLAC]`, `[MP3-320]`, `[MP3-CHAT]`, `[AAC]`), and one-click **`[ RENDER ]`**.
+* **Dual UI Modes (`PLAYER | MASTER`) & Immediate Streaming Startup:**
+  * On session open, `roughcut-ui` pre-buffers the first `~0.5–1.0 s` via `rtrb` into a ready-to-play **`Paused`** state (`< 250 ms`, no autoplay) while Pass 1 analysis and progressive waveform generation run in the background. Sessions `≤ 15 min` promote seamlessly to RAM in the background; sessions `> 15 min` continue streaming via `rtrb`.
+  * **Provisional → Final `TRIM`/`TAME` Reconciliation:** `.tp7/` bundles seed provisional `TRIM` (`-18.0 dBFS` target, `-70.0 dBFS` silence guard) and auto-`TAME` (`Crest Factor > 16.0 dB`) from `manifest.json` (`rms_dbfs`, `peak_dbfs`) before the first Play; other formats start at `0.0 dB` / `TAME = off` (`35 Hz` Subsonic SVF active). When Pass 1 completes, non-`user_touched` tracks reconcile immediately if paused or via a `~300 ms` gain ramp while playing.
+  * **`PLAYER` View (Compact Multitrack Player):**
+    * *Top Bar:* `[OPEN ▾]` (`RECENT` last 5 sessions), `PLAYER | MASTER` toggle, Setup Profile dropdown.
+    * *Stacked Body:* Progressively populated waveform overview (playhead scrub, loop selection, streaming buffer watermark for sequential formats, top-3 energy-peak markers once Pass 1 completes) + transport bar (`Play/Pause`, `Loop`, timecode, **Master Monitor Gain**) on top, with an always-visible full-width **`STEMS`** panel below (mini meter, `M`, `S`, `TAME` LED/toggle, `PAN`, `TRIM`, dB readout).
+    * *Hidden & Bypassed:* 5-Flavor bar, 4 Macros (`DRIVE`, `GLUE`, `TONE`, `WIDTH`), GR VU Meter, `A/B BYPASS`, export format chips, and `[ RENDER ]`. Signal path routes Pass 1 sum directly to **Safety True-Peak Limiter (`-1.0 dBTP`, `1.5 ms`) → `monitor_gain_db` (`-48.0..+12.0 dB`)**.
+    * *Window Sizing:* Relaxes minimum window size to `640 × 480` in `PLAYER` mode; toggling `PLAYER` ↔ `MASTER` never auto-resizes the window except clamping up to `MASTER`'s `1020 × 640` minimum if entering `MASTER` while smaller.
+  * **`MASTER` View (Full Mastering Console):**
+    * *Left Collapsible `STEMS` Drawer:* Per-track mini level meter, `M` (Mute), `S` (Solo), **`TAME`** toggle with amber LED, `PAN` knob, `TRIM` knob + dB readout.
+    * *Top Bar:* `[STEMS]`, `[OPEN ▾]`, `Rough/Cut` branding, `PLAYER | MASTER` toggle, **Setup Profile** dropdown (`+` save), and 5 hardware-style **Flavor** radio buttons (`SWISS 71`, `TUBE 60`, `BRIT 70`, `US 2520`, `VCA BUS`).
+    * *Center:* **Dual-layer Waveform Overview** (raw grey envelope vs processed Flavor-colored envelope) with playhead scrub, loop selection, and 3 clickable energy-peak markers.
+    * *Bottom Bar:* 4 rotary knobs (`DRIVE`, `GLUE`, `TONE`, `WIDTH`), **Gain Reduction (GR) VU Meter** (300 ms VU ballistics), level-matched **`A/B BYPASS`**, quick format toggle chips (`[WAV]`, `[FLAC]`, `[MP3-320]`, `[MP3-CHAT]`, `[AAC]`), and one-click **`[ RENDER ]`** (disabled with `Analyzing…` status until Pass 1 completes).
+    * Switching `PLAYER` ↔ `MASTER` executes a click-free `15 ms` equal-power `ModeCrossfader` transition (resetting skipped IIR/SVF/2x-OS states on `PLAYER` → `MASTER`) without reloading stems or losing mixer state; entering `MASTER` before Pass 1 completes runs at neutral `0.0 dB` Auto-Calibrate and ramps (`~300 ms`) once `SessionAnalysis` finishes.
+* **Mode-Scoped Keyboard Shortcuts (suppressed when text input has focus):**
+  * *Global:* `Space` (Play/Pause), `L` (Loop), `←`/`→` (`5 s` seek), `Shift+←`/`→` (`15 s` seek), `⌘O`/`Ctrl+O` (Open), `⌘S`/`Ctrl+S` (Save Session).
+  * *`PLAYER` only:* `1..8` (Mute track), `Shift+1..8` (Solo track).
+  * *`MASTER` only:* `1..5` (Select Flavor), `B` (`A/B BYPASS`).
 * **Export UX:** Clicking `[ RENDER ]` exports directly to the configured output directory without a Save dialog, transitioning to **`DONE — REVEAL`** (opens OS file manager with files selected) plus a one-click clipboard file copy action.
 
 ### `roughcut-cli` (`roughcut`)
