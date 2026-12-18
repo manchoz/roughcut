@@ -11,6 +11,7 @@ Turn raw field recordings, hardware jam stems, and portable multitrack archives 
   * Stem directories (`*.wav`, `*.flac`)
   * Single interleaved multitrack `.wav` / RF64 (preserving `bext`, `acid` BPM, and `cue ` markers)
   * `.tp7/` lossless multitrack bundles (`manifest.json` v1, `.flac` & `.wav.xz` streams)
+  * StlipSeven Matroska Audio (`.mka`) v1 archives demultiplexed in pure Rust (`manifest.json` attachment + `A_FLAC` 16/24/32-bit and PCM/float tracks)
   * Multitrack WavPack (`.wv`) archives demultiplexed directly in memory
 * **Two-Pass Intelligent Gain Staging & Pre-Conditioning:**
   * **Pass 1 Analysis:** Computes per-stem integrated LUFS, gated RMS, Crest Factor, and detects the top 3 energy peaks for instant timeline navigation.
@@ -52,6 +53,7 @@ roughcut/
 │   ├── SPECS.md                # Frozen architectural & behavioral contract (v0.3.0)
 │   ├── FEASIBILITY.md          # Crate audit, codec pipeline & real-time CPU budget
 │   ├── DSP_MATH.md             # Closed-form DSP equations & calibration formulas
+│   ├── mka_format_spec.md      # StlipSeven .mka container & manifest v1 specification
 │   └── DISCOVERY_FLAVORS.md    # Topology research notes
 └── crates/
     ├── roughcut-core/          # Pure-Rust library: ingest, 2-pass analysis, DSP, export, config
@@ -100,7 +102,7 @@ cargo run --release -p roughcut-ui
 cargo run --release -p roughcut-ui -- path/to/session.tp7
 ```
 
-* **Open & Inspect:** Click **`OPEN SESSION`** (native macOS `NSOpenPanel` supporting `.tp7/` bundles including iCloud Drive, `.wv`, `.wav`/RF64, and stem folders), pick from **`RECENT`** cards (with live format/size/duration/sidecar metadata), or drag-and-drop onto the window or Dock icon. Click **`INFO`** in the transport footer any time to open the full session probe & Pass 1 stem readout.
+* **Open & Inspect:** Click **`OPEN SESSION`** (native macOS `NSOpenPanel` supporting `.tp7/` bundles including iCloud Drive, `.mka`, `.wv`, `.wav`/RF64, and stem folders), pick from **`RECENT`** cards (with live format/size/duration/sidecar metadata), or drag-and-drop onto the window or Dock icon. Click **`INFO`** in the transport footer any time to open the full session probe & Pass 1 stem readout.
 * **Audition & Shape:** Switch between the 5 mastering flavors in real time, dial **`DRIVE` / `GLUE` / `TONE` / `WIDTH`**, monitor the full-height backlit **`dB` / `GR`** VU meter (with live `CEIL`, `OUT`, `LIM`, and `300 ms` markings), tweak per-stem **`TRIM` / `PAN` / `TAME` / `M` / `S`** with inline Pass 1 telemetry, and toggle **`A/B BYPASS`** or the fixed-scale **`RAW`** waveform outline overlay.
 * **Export:** Select one or more output formats via the 5 bottom-deck pills (`WAV`, `FLAC`, `320`, `CHAT`, `AAC`) plus `MP3 Light` in the **`AUDIO`** utility menu, optionally configure silence trimming or a size cap, and click **`RENDER`**.
 
@@ -108,7 +110,7 @@ See [`docs/USAGE.md`](docs/USAGE.md) for full CLI and Desktop GUI documentation.
 
 ### Native Desktop Packaging & Installation
 
-* **macOS (`RoughCut.app` & `.dmg`):** Run `./scripts/package-macos.sh --dmg` (pass `--no-build` to reuse an existing release build) to build `roughcut-ui`, ad-hoc sign `dist/RoughCut.app`, and create `dist/RoughCut-<version>-macos-<arch>.dmg` with Finder/Dock document registration for `.tp7/` bundles, `.wv`, `.wav`/RF64, and stem folders. Drag `RoughCut.app` into `/Applications`.
+* **macOS (`RoughCut.app` & `.dmg`):** Run `./scripts/package-macos.sh --dmg` (pass `--no-build` to reuse an existing release build) to build `roughcut-ui`, ad-hoc sign `dist/RoughCut.app`, and create `dist/RoughCut-<version>-macos-<arch>.dmg` with Finder/Dock document registration for `.tp7/` bundles, `.mka`, `.wv`, `.wav`/RF64, and stem folders. Drag `RoughCut.app` into `/Applications`.
 * **Linux / Debian (`.deb` & Portable `.tar.gz`):** On Debian 12+, Debian 13, Raspberry Pi OS (64-bit), or Ubuntu 22.04+, install the release `.deb` (`sudo apt install ./roughcut_<version>_<amd64|arm64>.deb`), or extract `roughcut-<version>-linux-<arch>.tar.gz` and run `./install.sh`. To build locally, run `./scripts/package-linux.sh --all`.
 * **Windows (`x86_64` & `arm64`):** Release builds (`cargo build --release -p roughcut-ui`) embed `assets/icon/roughcut.ico` into `roughcut-ui.exe` and suppress the background console window. Prebuilt `roughcut-<version>-windows-<x86_64|arm64>.zip` archives are published on each GitHub Release.
 * **Automated Releases:** Pushing a `vX.Y.Z` tag (matching `[workspace.package] version` in `Cargo.toml`) triggers `.github/workflows/release.yml` to publish macOS (`.dmg` + CLI `.tar.gz`), Linux/Debian (`.deb` + portable `.tar.gz` for `amd64`/`x86_64` and `arm64`/`aarch64`), Windows (`.zip` for `x86_64` and `arm64`), and `SHA256SUMS.txt`.

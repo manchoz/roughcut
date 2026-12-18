@@ -176,7 +176,7 @@ impl ConfigStore {
         list_toml_stems(&self.flavors_dir())
     }
 
-    /// Computes `<session>.roughcut.toml` placed next to the source `.wav`, `.wv`, `.tp7/`, or stem dir.
+    /// Computes `<session>.roughcut.toml` placed next to the source `.wav`, `.wv`, `.mka`, `.tp7/`, or stem dir.
     #[must_use]
     pub fn sidecar_path_for_source(source: &Path) -> PathBuf {
         let target = normalize_tp7_manifest_path(source);
@@ -236,7 +236,7 @@ fn normalize_tp7_manifest_path(source: &Path) -> &Path {
 }
 
 fn session_stem_for_path(path: &Path) -> String {
-    let has_audio_ext = ["tp7", "wv", "wav", "rf64", "flac"]
+    let has_audio_ext = ["tp7", "wv", "wav", "rf64", "flac", "mka"]
         .iter()
         .any(|ext| has_extension_icase(path, ext));
 

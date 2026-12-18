@@ -45,7 +45,7 @@ fn run() -> Result<(), String> {
 
     let Some((input_path, out_dir, max_seconds)) = parse_args()? else {
         println!("{USAGE}");
-        println!("Supports .wv, .tp7/, .wav/.rf64, or stem directory inputs.");
+        println!("Supports .wv, .mka, .tp7/, .wav/.rf64, or stem directory inputs.");
         println!("Options:");
         println!("  --max-seconds <SEC>  Truncate loaded stems to the first <SEC> seconds");
         println!("Default output directory: ./audition_out");

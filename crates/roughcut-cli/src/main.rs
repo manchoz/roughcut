@@ -47,7 +47,7 @@ impl From<CliWavBitDepth> for WavBitDepth {
     about = "Rough/Cut multitrack finalizer & analog bus processor"
 )]
 struct Cli {
-    /// Input audio source: .wav/.rf64, .wv archive, .tp7/ bundle, or stem directory
+    /// Input audio source: .wav/.rf64, .wv archive, .mka archive, .tp7/ bundle, or stem directory
     #[arg(value_name = "INPUT_PATH")]
     input_path: Option<PathBuf>,
 

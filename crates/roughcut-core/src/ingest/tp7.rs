@@ -22,16 +22,18 @@ const MAX_RIFF_SLICE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XZ_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
-struct Tp7Manifest {
-    format_version: u32,
+pub(crate) struct Tp7Manifest {
+    pub(crate) format_version: u32,
     #[serde(default)]
-    source_filename: Option<String>,
-    sample_rate: u32,
-    bit_depth: u16,
+    pub(crate) backup_format: Option<String>,
+    #[serde(default)]
+    pub(crate) source_filename: Option<String>,
+    pub(crate) sample_rate: u32,
+    pub(crate) bit_depth: u16,
     #[serde(default = "default_sample_format")]
-    sample_format: String,
-    num_channels: u16,
-    num_frames: usize,
+    pub(crate) sample_format: String,
+    pub(crate) num_channels: u16,
+    pub(crate) num_frames: usize,
     #[serde(default)]
     metadata_bpm: Option<f32>,
     #[serde(default)]
@@ -41,7 +43,7 @@ struct Tp7Manifest {
     #[serde(default)]
     cue_markers: Vec<Tp7CueMarker>,
     #[serde(default)]
-    stereo_pairs: Vec<Tp7StereoPair>,
+    pub(crate) stereo_pairs: Vec<Tp7StereoPair>,
     #[serde(default)]
     riff_header_b64: String,
     #[serde(default)]
@@ -79,22 +81,22 @@ struct Tp7CueMarker {
 }
 
 #[derive(Debug, Deserialize)]
-struct Tp7StereoPair {
-    pair_index: usize,
-    left_channel: usize,
-    right_channel: usize,
+pub(crate) struct Tp7StereoPair {
+    pub(crate) pair_index: usize,
+    pub(crate) left_channel: usize,
+    pub(crate) right_channel: usize,
     #[serde(default)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    has_audio: bool,
+    pub(crate) has_audio: bool,
     #[serde(default)]
-    is_digital_zero: bool,
+    pub(crate) is_digital_zero: bool,
     #[serde(default)]
-    peak_dbfs: Option<f32>,
+    pub(crate) peak_dbfs: Option<f32>,
     #[serde(default)]
-    rms_dbfs: Option<f32>,
+    pub(crate) rms_dbfs: Option<f32>,
     #[serde(default)]
-    flac_filename: Option<String>,
+    pub(crate) flac_filename: Option<String>,
 }
 
 /// `.tp7/` directory bundle source (`manifest.json` v1 + `.flac` / `.wav.xz` stems).
@@ -131,24 +133,11 @@ impl Tp7BundleSource {
 
     fn load_manifest(&self) -> Result<Tp7Manifest, IngestError> {
         let manifest_path = self.bundle_dir.join("manifest.json");
-        let text = std::fs::read_to_string(&manifest_path).map_err(|source| IngestError::Io {
+        let bytes = std::fs::read(&manifest_path).map_err(|source| IngestError::Io {
             path: manifest_path.clone(),
             source,
         })?;
-        let manifest: Tp7Manifest = serde_json::from_str(&text)
-            .map_err(|e| IngestError::InvalidManifest(format!("JSON parse error: {e}")))?;
-        if manifest.format_version != 1 {
-            return Err(IngestError::InvalidManifest(format!(
-                "unsupported .tp7/ format_version {}, expected 1",
-                manifest.format_version
-            )));
-        }
-        if manifest.sample_rate == 0 || manifest.num_channels == 0 {
-            return Err(IngestError::InvalidManifest(
-                "manifest sample_rate and num_channels must be > 0".to_owned(),
-            ));
-        }
-        Ok(manifest)
+        parse_manifest_json(&bytes)
     }
 
     pub(crate) fn probe_session(
@@ -238,7 +227,45 @@ impl MultitrackSource for Tp7BundleSource {
     }
 }
 
-fn manifest_session_name(manifest: &Tp7Manifest, bundle_dir: &Path) -> String {
+pub(crate) fn parse_manifest_json(bytes: &[u8]) -> Result<Tp7Manifest, IngestError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| IngestError::InvalidManifest(format!("manifest is not valid UTF-8: {e}")))?;
+    let manifest: Tp7Manifest = serde_json::from_str(text)
+        .map_err(|e| IngestError::InvalidManifest(format!("JSON parse error: {e}")))?;
+    if manifest.format_version != 1 {
+        return Err(IngestError::InvalidManifest(format!(
+            "unsupported format_version {}, expected 1",
+            manifest.format_version
+        )));
+    }
+    if manifest.sample_rate == 0 || manifest.num_channels == 0 {
+        return Err(IngestError::InvalidManifest(
+            "manifest sample_rate and num_channels must be > 0".to_owned(),
+        ));
+    }
+    if !matches!(manifest.bit_depth, 16 | 24 | 32) {
+        return Err(IngestError::InvalidManifest(format!(
+            "unsupported manifest bit_depth {}, expected 16, 24, or 32",
+            manifest.bit_depth
+        )));
+    }
+    let max_ch = usize::from(manifest.num_channels);
+    for pair in &manifest.stereo_pairs {
+        if pair.left_channel == 0
+            || pair.left_channel > max_ch
+            || pair.right_channel == 0
+            || pair.right_channel > max_ch
+        {
+            return Err(IngestError::InvalidManifest(format!(
+                "stereo_pairs entry {} channel indices ({}, {}) out of range 1..={max_ch}",
+                pair.pair_index, pair.left_channel, pair.right_channel
+            )));
+        }
+    }
+    Ok(manifest)
+}
+
+pub(crate) fn manifest_session_name(manifest: &Tp7Manifest, bundle_dir: &Path) -> String {
     manifest
         .source_filename
         .as_deref()
@@ -256,7 +283,7 @@ fn manifest_session_name(manifest: &Tp7Manifest, bundle_dir: &Path) -> String {
         .unwrap_or_else(|| derive_session_name(bundle_dir))
 }
 
-fn pair_track_name(pair: &Tp7StereoPair, is_stereo: bool) -> String {
+pub(crate) fn pair_track_name(pair: &Tp7StereoPair, is_stereo: bool) -> String {
     let default_name = if is_stereo {
         format!(
             "TRK {:02} (Ch {}-{})",
@@ -273,7 +300,7 @@ fn pair_track_name(pair: &Tp7StereoPair, is_stereo: bool) -> String {
         .unwrap_or(default_name)
 }
 
-fn build_session_metadata(manifest: &Tp7Manifest) -> Result<SessionMetadata, IngestError> {
+pub(crate) fn build_session_metadata(manifest: &Tp7Manifest) -> Result<SessionMetadata, IngestError> {
     let mut riff_meta = RiffMetadata::default();
 
     if !manifest.riff_header_b64.trim().is_empty() {
@@ -352,11 +379,8 @@ fn decode_base64_slice(field: &str, encoded: &str) -> Result<Vec<u8>, IngestErro
     Ok(raw)
 }
 
-/// Resolves a manifest stem filename strictly within `canonical_bundle_dir` (`backup.py:418`).
-fn resolve_safe_stem_path(
-    canonical_bundle_dir: &Path,
-    raw_filename: &str,
-) -> Result<PathBuf, IngestError> {
+/// Validates a manifest stem filename against path traversal and unsafe characters (`backup.py:418`).
+pub(crate) fn validate_manifest_filename(raw_filename: &str) -> Result<&str, IngestError> {
     let trimmed = raw_filename.trim();
     if trimmed.is_empty()
         || trimmed != raw_filename
@@ -369,6 +393,15 @@ fn resolve_safe_stem_path(
     {
         return Err(IngestError::UnsafeManifestPath(raw_filename.to_owned()));
     }
+    Ok(trimmed)
+}
+
+/// Resolves a manifest stem filename strictly within `canonical_bundle_dir` (`backup.py:418`).
+fn resolve_safe_stem_path(
+    canonical_bundle_dir: &Path,
+    raw_filename: &str,
+) -> Result<PathBuf, IngestError> {
+    let trimmed = validate_manifest_filename(raw_filename)?;
 
     let joined = canonical_bundle_dir.join(trimmed);
     if !joined.is_file() {
@@ -391,6 +424,32 @@ fn resolve_safe_stem_path(
     Ok(canonical_target)
 }
 
+pub(crate) fn zero_filled_track(
+    manifest: &Tp7Manifest,
+    pair: &Tp7StereoPair,
+) -> Result<StemTrack, IngestError> {
+    let is_odd_mono = pair.right_channel == pair.left_channel;
+    let name = pair_track_name(pair, !is_odd_mono);
+    let n = manifest.num_frames;
+    if n > MAX_ZERO_FILL_FRAMES {
+        return Err(IngestError::InvalidManifest(format!(
+            "manifest num_frames ({n}) exceeds maximum zero-fill limit ({MAX_ZERO_FILL_FRAMES})"
+        )));
+    }
+    let audio = if is_odd_mono {
+        StemChannels::Mono(vec![0.0; n])
+    } else {
+        StemChannels::Stereo([vec![0.0; n], vec![0.0; n]])
+    };
+    Ok(StemTrack {
+        track_index: pair.pair_index,
+        source_channels: (pair.left_channel, pair.right_channel),
+        name,
+        audio,
+        is_silent: true,
+    })
+}
+
 fn decode_pair(
     canonical_dir: &Path,
     manifest: &Tp7Manifest,
@@ -401,24 +460,7 @@ fn decode_pair(
     let name = pair_track_name(pair, !is_odd_mono);
 
     let Some(stem_filename) = pair.flac_filename.as_deref() else {
-        let n = manifest.num_frames;
-        if n > MAX_ZERO_FILL_FRAMES {
-            return Err(IngestError::InvalidManifest(format!(
-                "manifest num_frames ({n}) exceeds maximum zero-fill limit ({MAX_ZERO_FILL_FRAMES})"
-            )));
-        }
-        let audio = if is_odd_mono {
-            StemChannels::Mono(vec![0.0; n])
-        } else {
-            StemChannels::Stereo([vec![0.0; n], vec![0.0; n]])
-        };
-        return Ok(StemTrack {
-            track_index: pair.pair_index,
-            source_channels: (pair.left_channel, pair.right_channel),
-            name,
-            audio,
-            is_silent: true,
-        });
+        return zero_filled_track(manifest, pair);
     };
 
     let stem_path = resolve_safe_stem_path(canonical_dir, stem_filename)?;

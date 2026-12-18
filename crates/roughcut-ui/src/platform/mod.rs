@@ -46,7 +46,7 @@ impl FileOpenHub {
 }
 
 /// Returns `true` when the platform's native open dialog supports picking both audio files/packages
-/// (`.wav`, `.rf64`, `.wv`, `.tp7`) and stem folders from one unified modal.
+/// (`.wav`, `.rf64`, `.wv`, `.mka`, `.tp7`) and stem folders from one unified modal.
 #[must_use]
 pub const fn supports_unified_session_picker() -> bool {
     cfg!(target_os = "macos")
@@ -70,7 +70,7 @@ pub fn is_selectable_session_path(path: &Path, is_dir: bool) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "tp7" | "wav" | "rf64" | "wv"
+        "tp7" | "wav" | "rf64" | "wv" | "mka"
     )
 }
 
@@ -92,7 +92,7 @@ pub fn normalize_session_open_path(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Opens the unified session picker (`.wav`, `.rf64`, `.wv`, `.tp7` bundles, or stem folders on macOS;
+/// Opens the unified session picker (`.wav`, `.rf64`, `.wv`, `.mka`, `.tp7` bundles, or stem folders on macOS;
 /// audio files on non-macOS).
 #[must_use]
 pub fn pick_session_path() -> Option<PathBuf> {
@@ -104,7 +104,7 @@ pub fn pick_session_path() -> Option<PathBuf> {
     #[cfg(not(target_os = "macos"))]
     {
         rfd::FileDialog::new()
-            .add_filter("Audio Sessions", &["wav", "rf64", "wv", "tp7"])
+            .add_filter("Audio Sessions", &["wav", "rf64", "wv", "mka", "tp7"])
             .pick_file()
             .map(normalize_session_open_path)
     }
@@ -474,6 +474,14 @@ mod tests {
             Path::new("/tmp/session.wv"),
             false
         ));
+        assert!(is_selectable_session_path(
+            Path::new("/tmp/session.mka"),
+            false
+        ));
+        assert!(is_selectable_session_path(
+            Path::new("/tmp/session.MKA"),
+            false
+        ));
         assert!(!is_selectable_session_path(
             Path::new("/tmp/stem.flac"),
             false
@@ -513,6 +521,10 @@ mod tests {
         ));
         assert!(!is_selectable_session_path(
             Path::new("/tmp/.DS_Store"),
+            false
+        ));
+        assert!(!is_selectable_session_path(
+            Path::new("/tmp/.hidden.mka"),
             false
         ));
     }

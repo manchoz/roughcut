@@ -134,6 +134,18 @@ pub fn decode_flac_bytes(bytes: &[u8]) -> Result<(FlacStreamInfo, Vec<Vec<f32>>)
     decode_32bit_flac_bytes(bytes, info)
 }
 
+/// Decodes an owned in-memory FLAC buffer directly into planar `f32` channels without cloning.
+pub(crate) fn decode_flac_owned_bytes(
+    bytes: Vec<u8>,
+) -> Result<(FlacStreamInfo, Vec<Vec<f32>>), IngestError> {
+    let info = inspect_flac_streaminfo(&bytes)
+        .ok_or_else(|| IngestError::FlacDecode("missing or truncated FLAC STREAMINFO".to_owned()))?;
+    if info.bits_per_sample <= 24 {
+        return decode_via_symphonia(Box::new(Cursor::new(bytes)), info);
+    }
+    decode_32bit_flac_bytes(&bytes, info)
+}
+
 fn decode_via_symphonia(
     source: Box<dyn MediaSource>,
     info: FlacStreamInfo,

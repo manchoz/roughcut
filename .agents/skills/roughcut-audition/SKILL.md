@@ -5,7 +5,7 @@ description: >-
   audition WAVs or multi-format exports (--out, --max-size, --only) in release
   mode via roughcut-cli or parallel audition_flavors, and run the full Cargo
   feature/trademark verification suite. Use when auditioning real
-  .wav/.wv/.tp7/stem inputs or checking a milestone.
+  .wav/.wv/.mka/.tp7/stem inputs or checking a milestone.
 ---
 
 # Rough/Cut CLI Audition & Verification
@@ -18,7 +18,7 @@ cargo run --release -p roughcut-cli -- "<INPUT_PATH>" --probe
 ```
 
 ## 1b. Inspect Session Levels & Calibration (No Audio Written)
-Run Pass 1 stem analysis and Pass 2 Auto-Calibrate reporting on any supported source (`.wav`, `.rf64`, `.wv`, `.tp7/`, or stem directory):
+Run Pass 1 stem analysis and Pass 2 Auto-Calibrate reporting on any supported source (`.wav`, `.rf64`, `.wv`, `.mka`, `.tp7/`, or stem directory):
 
 ```bash
 cargo run --release -p roughcut-cli -- "<INPUT_PATH>" --inspect

@@ -7,5 +7,5 @@ Exec=roughcut-ui %f
 Icon=roughcut
 Terminal=false
 Categories=AudioVideo;Audio;AudioVideoEditing;
-MimeType=audio/x-wav;audio/wav;audio/x-flac;audio/x-wavpack;inode/directory;
+MimeType=audio/x-wav;audio/wav;audio/x-flac;audio/x-wavpack;audio/x-matroska;inode/directory;
 StartupWMClass=roughcut-ui

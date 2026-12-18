@@ -479,6 +479,7 @@ fn format_db_cell(db: f32) -> String {
 fn source_kind_badge(kind: SourceKind) -> &'static str {
     match kind {
         SourceKind::Tp7Bundle => "TP7",
+        SourceKind::MkaArchive => "MKA",
         SourceKind::WavPackArchive => "WV",
         SourceKind::WavFile => "WAV",
         SourceKind::StemDirectory => "STEMS",

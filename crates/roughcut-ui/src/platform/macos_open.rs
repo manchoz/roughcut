@@ -225,7 +225,8 @@ mod imp {
         // SAFETY: `+[NSOpenPanel openPanel]` is invoked on the main thread and returns a retained panel.
         let panel: Retained<AnyObject> = unsafe { msg_send![panel_cls, openPanel] };
         let title = NSString::from_str("Open Session");
-        let message = NSString::from_str("Select a .wav, .rf64, .wv, .tp7 bundle, or stem folder");
+        let message =
+            NSString::from_str("Select a .wav, .rf64, .wv, .mka, .tp7 bundle, or stem folder");
         let delegate = OpenPanelDelegate::new();
         let nil_delegate: Option<&AnyObject> = None;
 

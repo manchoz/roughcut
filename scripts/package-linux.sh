@@ -129,7 +129,7 @@ Recommends: libvulkan1, xdg-desktop-portal, ffmpeg, wavpack
 Installed-Size: ${INSTALLED_KB}
 Description: Pure-Rust multitrack finalizer & analog bus processor
  Turn raw field recordings, hardware jam stems, and portable multitrack
- archives (.tp7, .wv, .wav/RF64, stem folders) into loudness-calibrated,
+ archives (.tp7, .mka, .wv, .wav/RF64, stem folders) into loudness-calibrated,
  share-ready masters via a native desktop GUI (roughcut-ui) or headless CLI
  (roughcut).
 EOF

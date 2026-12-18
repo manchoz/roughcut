@@ -4,12 +4,14 @@
 //! - Stem directories (`*.wav`, `*.flac`)
 //! - Single interleaved multitrack WAV / RF64 files
 //! - `.tp7/` lossless bundles (`manifest.json` v1 with `.flac` and `.wav.xz` payloads)
+//! - StlipSeven `.mka` Matroska Audio archives (`manifest.json` attachment + `A_FLAC` / PCM tracks)
 //! - Multitrack `.wv` WavPack archives (via vendored `libwavpack` FFI or `wvunpack -r` pipe)
 
 pub(crate) const MAX_PREALLOC_FRAMES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_ZERO_FILL_FRAMES: usize = 250_000_000;
 
 pub mod flac;
+pub mod mka;
 pub mod riff;
 pub mod stem_dir;
 pub mod tp7;
@@ -30,6 +32,7 @@ pub enum SourceKind {
     StemDirectory,
     WavFile,
     Tp7Bundle,
+    MkaArchive,
     WavPackArchive,
 }
 
@@ -39,6 +42,7 @@ impl fmt::Display for SourceKind {
             Self::StemDirectory => f.write_str("stem-directory"),
             Self::WavFile => f.write_str("wav"),
             Self::Tp7Bundle => f.write_str("tp7-bundle"),
+            Self::MkaArchive => f.write_str("mka"),
             Self::WavPackArchive => f.write_str("wavpack"),
         }
     }
@@ -247,6 +251,7 @@ pub enum IngestError {
     UnsupportedSource(PathBuf),
     InvalidRiff(String),
     InvalidManifest(String),
+    InvalidMatroska(String),
     UnsafeManifestPath(String),
     FlacDecode(String),
     LzmaDecode(String),
@@ -270,7 +275,8 @@ impl fmt::Display for IngestError {
                 write!(f, "unsupported multitrack source '{}'", path.display())
             }
             Self::InvalidRiff(msg) => write!(f, "invalid RIFF/WAV data: {msg}"),
-            Self::InvalidManifest(msg) => write!(f, "invalid .tp7/ manifest.json: {msg}"),
+            Self::InvalidManifest(msg) => write!(f, "invalid manifest.json: {msg}"),
+            Self::InvalidMatroska(msg) => write!(f, "invalid Matroska (.mka) container: {msg}"),
             Self::UnsafeManifestPath(raw) => {
                 write!(f, "unsafe stem filename in manifest.json: '{raw}'")
             }
@@ -321,6 +327,7 @@ pub enum AudioSource {
     StemDirectory(stem_dir::StemDirectorySource),
     WavFile(wav::WavSource),
     Tp7Bundle(tp7::Tp7BundleSource),
+    MkaArchive(mka::MkaSource),
     WavPackArchive(wavpack::WavPackSource),
 }
 
@@ -330,6 +337,7 @@ impl MultitrackSource for AudioSource {
             Self::StemDirectory(src) => src.kind(),
             Self::WavFile(src) => src.kind(),
             Self::Tp7Bundle(src) => src.kind(),
+            Self::MkaArchive(src) => src.kind(),
             Self::WavPackArchive(src) => src.kind(),
         }
     }
@@ -339,6 +347,7 @@ impl MultitrackSource for AudioSource {
             Self::StemDirectory(src) => src.probe(),
             Self::WavFile(src) => src.probe(),
             Self::Tp7Bundle(src) => src.probe(),
+            Self::MkaArchive(src) => src.probe(),
             Self::WavPackArchive(src) => src.probe(),
         }
     }
@@ -348,6 +357,7 @@ impl MultitrackSource for AudioSource {
             Self::StemDirectory(src) => src.load(options),
             Self::WavFile(src) => src.load(options),
             Self::Tp7Bundle(src) => src.load(options),
+            Self::MkaArchive(src) => src.load(options),
             Self::WavPackArchive(src) => src.load(options),
         }
     }
@@ -381,6 +391,7 @@ pub fn detect_source_kind(path: impl AsRef<Path>) -> Result<SourceKind, IngestEr
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
         return match ext.as_deref() {
+            Some("mka") => Ok(SourceKind::MkaArchive),
             Some("wv") => Ok(SourceKind::WavPackArchive),
             Some("wav" | "rf64") => Ok(SourceKind::WavFile),
             _ => Err(IngestError::UnsupportedSource(path.to_path_buf())),
@@ -394,6 +405,7 @@ pub fn open_source(path: impl AsRef<Path>) -> Result<AudioSource, IngestError> {
     let path = path.as_ref();
     match detect_source_kind(path)? {
         SourceKind::Tp7Bundle => Ok(AudioSource::Tp7Bundle(tp7::Tp7BundleSource::new(path)?)),
+        SourceKind::MkaArchive => Ok(AudioSource::MkaArchive(mka::MkaSource::new(path))),
         SourceKind::StemDirectory => Ok(AudioSource::StemDirectory(
             stem_dir::StemDirectorySource::new(path),
         )),
@@ -419,6 +431,7 @@ pub fn probe_session(
 ) -> Result<SessionProbe, IngestError> {
     match open_source(path)? {
         AudioSource::Tp7Bundle(src) => src.probe_session(options),
+        AudioSource::MkaArchive(src) => src.probe_session(options),
         AudioSource::WavFile(src) => src.probe_session(options),
         AudioSource::WavPackArchive(src) => src.probe_session(options),
         AudioSource::StemDirectory(src) => src.probe_session(),

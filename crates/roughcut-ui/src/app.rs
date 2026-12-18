@@ -1816,7 +1816,7 @@ impl RoughCutApp {
                         ui.set_max_width(460.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                egui::RichText::new("DROP .tp7 / .wv / .wav / STEM FOLDER")
+                                egui::RichText::new("DROP .mka / .tp7 / .wv / .wav / STEM FOLDER")
                                     .size(14.0)
                                     .strong()
                                     .color(if is_hovering { accent } else { TEXT_PRIMARY }),

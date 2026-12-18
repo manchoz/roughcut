@@ -20,6 +20,22 @@
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
+			<string>Matroska Audio</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>mka</string>
+			</array>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.matroska.mka</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
 			<string>WavPack Audio</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
@@ -77,6 +93,23 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>tp7</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.matroska.mka</string>
+			<key>UTTypeDescription</key>
+			<string>Matroska Audio</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.audio</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>mka</string>
 				</array>
 			</dict>
 		</dict>

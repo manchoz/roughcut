@@ -25,9 +25,10 @@ cargo run --release -p roughcut-cli -- <INPUT_PATH> [OPTIONS]
 
 ## 2. Supported Inputs
 
-`roughcut` accepts four multitrack source types directly in memory without writing temporary `.wav` files:
+`roughcut` accepts five multitrack source types directly in memory without writing temporary `.wav` files:
 
 * **`.tp7/` bundle** (`path/to/session.tp7` or `path/to/session.tp7/manifest.json`)
+* **StlipSeven Matroska Audio archive** (`path/to/session.mka`) — pure-Rust in-memory demux of `A_FLAC` (16/24/32-bit) and PCM/float tracks with `manifest.json` attachment
 * **Multitrack WavPack archive** (`path/to/session.wv`)
 * **Interleaved multitrack WAV / RF64** (`path/to/session.wav`)
 * **Stem directory** (`path/to/stems/` containing time-aligned `*.wav` / `*.flac` files)
@@ -168,7 +169,7 @@ target/release/roughcut --init-config
 
 | Flag | Values / Default | Description |
 | :--- | :--- | :--- |
-| `<INPUT_PATH>` | Path | Input audio source: `.wav`/RF64, `.wv`, `.tp7/`, or stem directory |
+| `<INPUT_PATH>` | Path | Input audio source: `.wav`/RF64, `.wv`, `.mka`, `.tp7/`, or stem directory |
 | `--config-dir <DIR>` | OS config dir | Override configuration directory (also supports `ROUGHCUT_CONFIG_DIR`) |
 | `--init-config` | Flag | Initialize default `config.toml`, `setups/`, and `flavors/` |
 | `--probe` | Flag | Instant header-only metadata and track layout probe without decoding audio |
@@ -222,7 +223,7 @@ cargo run --release -p roughcut-ui -- path/to/session.tp7
 ```
 
 ### Opening & Inspecting Sessions
-* **`OPEN SESSION` / Drag-and-Drop:** Opens any `.tp7/` bundle (including iCloud Drive bundles), `.wv` WavPack archive, interleaved `.wav`/RF64 file, or stem directory via the native macOS `NSOpenPanel` (or file/folder pickers on Linux/Windows) or by dropping directly onto the window / macOS Dock icon.
+* **`OPEN SESSION` / Drag-and-Drop:** Opens any `.tp7/` bundle (including iCloud Drive bundles), `.mka` Matroska Audio archive, `.wv` WavPack archive, interleaved `.wav`/RF64 file, or stem directory via the native macOS `NSOpenPanel` (or file/folder pickers on Linux/Windows) or by dropping directly onto the window / macOS Dock icon.
 * **Recent Sessions:** The empty-state **`RECENT`** list and **`OPEN`** menu display background-probed metadata (`FORMAT · SIZE · MM:SS · N TRK · SR`) plus a **`SC`** badge when a `<session>.roughcut.toml` sidecar exists.
 * **Live Loading & `INFO` Readout:** While loading, the readout card transitions live from header-only `--probe` metadata into full Pass 1 stem analysis (`TRK`, `CH`, `NAME`, `PEAK`, `RMS`, `GAIN`, `STATE`). Click **`INFO`** in the bottom transport footer any time to reopen the readout card (press `Esc` or `×` to dismiss).
 
@@ -260,7 +261,7 @@ Build and ad-hoc sign the standalone macOS application bundle and compressed `.d
 ./scripts/package-macos.sh --dmg --no-build
 ```
 
-Drag `RoughCut.app` into `/Applications`. The bundle registers `CFBundleDocumentTypes` and `UTImportedTypeDeclarations` for `.tp7/` packages (`LSTypeIsPackage`), `.wv`, `.wav`/RF64, and folders, so double-clicking or dropping sessions onto the Dock icon opens them directly in Rough/Cut.
+Drag `RoughCut.app` into `/Applications`. The bundle registers `CFBundleDocumentTypes` and `UTImportedTypeDeclarations` for `.tp7/` packages (`LSTypeIsPackage`), `.mka`, `.wv`, `.wav`/RF64, and folders, so double-clicking or dropping sessions onto the Dock icon opens them directly in Rough/Cut.
 
 ### Linux & Debian (`.deb` & Portable `.tar.gz`)
 
