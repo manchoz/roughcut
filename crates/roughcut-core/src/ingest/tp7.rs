@@ -146,26 +146,7 @@ impl Tp7BundleSource {
     ) -> Result<SessionProbe, IngestError> {
         let manifest = self.load_manifest()?;
         let metadata = build_session_metadata(&manifest)?;
-        let mut tracks: Vec<TrackProbe> = manifest
-            .stereo_pairs
-            .iter()
-            .filter(|pair| {
-                options.include_silent || (pair.has_audio && pair.flac_filename.is_some())
-            })
-            .map(|pair| {
-                let is_stereo = pair.left_channel != pair.right_channel;
-                TrackProbe {
-                    track_index: pair.pair_index,
-                    source_channels: (pair.left_channel, pair.right_channel),
-                    name: pair_track_name(pair, is_stereo),
-                    is_stereo,
-                    is_silent: Some(!pair.has_audio || pair.is_digital_zero),
-                    peak_dbfs: pair.peak_dbfs,
-                    rms_dbfs: pair.rms_dbfs,
-                }
-            })
-            .collect();
-        tracks.sort_by_key(|t| t.track_index);
+        let tracks = probe_manifest_tracks(&manifest, options);
 
         Ok(SessionProbe {
             source_path: self.bundle_dir.clone(),
@@ -201,7 +182,7 @@ impl MultitrackSource for Tp7BundleSource {
         let selected_pairs: Vec<&Tp7StereoPair> = manifest
             .stereo_pairs
             .iter()
-            .filter(|pair| options.include_silent || (pair.has_audio && pair.flac_filename.is_some()))
+            .filter(|pair| options.include_silent || (pair.has_audio && is_present_pair(pair)))
             .collect();
 
         let mut tracks: Vec<StemTrack> = selected_pairs
@@ -265,21 +246,49 @@ pub(crate) fn parse_manifest_json(bytes: &[u8]) -> Result<Tp7Manifest, IngestErr
     Ok(manifest)
 }
 
+pub(crate) fn is_present_pair(pair: &Tp7StereoPair) -> bool {
+    pair.flac_filename
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+pub(crate) fn probe_manifest_tracks(
+    manifest: &Tp7Manifest,
+    options: &IngestOptions,
+) -> Vec<TrackProbe> {
+    let mut tracks: Vec<TrackProbe> = manifest
+        .stereo_pairs
+        .iter()
+        .filter(|pair| options.include_silent || (pair.has_audio && is_present_pair(pair)))
+        .map(|pair| {
+            let is_stereo = pair.left_channel != pair.right_channel;
+            TrackProbe {
+                track_index: pair.pair_index,
+                source_channels: (pair.left_channel, pair.right_channel),
+                name: pair_track_name(pair, is_stereo),
+                is_stereo,
+                is_silent: Some(!pair.has_audio || pair.is_digital_zero),
+                peak_dbfs: pair.peak_dbfs,
+                rms_dbfs: pair.rms_dbfs,
+            }
+        })
+        .collect();
+    tracks.sort_by_key(|t| t.track_index);
+    tracks
+}
+
 pub(crate) fn manifest_session_name(manifest: &Tp7Manifest, bundle_dir: &Path) -> String {
     manifest
         .source_filename
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            Path::new(s)
-                .file_stem()
-                .and_then(|st| st.to_str())
-                .map(str::trim)
-                .unwrap_or(s)
-                .to_owned()
-        })
-        .filter(|s| !s.is_empty())
+        .and_then(|s| s.rsplit(['/', '\\']).find(|part| !part.is_empty()))
+        .filter(|base| !matches!(*base, "." | ".."))
+        .and_then(|base| Path::new(base).file_stem())
+        .and_then(|st| st.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !matches!(*s, "." | ".."))
+        .map(str::to_owned)
         .unwrap_or_else(|| derive_session_name(bundle_dir))
 }
 
@@ -459,7 +468,8 @@ fn decode_pair(
     let is_odd_mono = pair.right_channel == pair.left_channel;
     let name = pair_track_name(pair, !is_odd_mono);
 
-    let Some(stem_filename) = pair.flac_filename.as_deref() else {
+    let Some(stem_filename) = pair.flac_filename.as_deref().filter(|s| !s.trim().is_empty())
+    else {
         return zero_filled_track(manifest, pair);
     };
 

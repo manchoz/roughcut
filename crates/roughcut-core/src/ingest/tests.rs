@@ -576,9 +576,8 @@ fn tp7_bundle_flac_lzma_metadata_odd_mono_and_security() {
     assert!(matches!(err, IngestError::UnsafeManifestPath(_)));
 }
 
-#[test]
-fn flac_32bit_wide_accumulator_decode() {
-    // 1. Unconditional synthetic 32-bit Mid/Side Verbatim FLAC test verifying `i64` / 33-bit side arithmetic.
+fn build_synthetic_32bit_flac(with_vorbis_comment: bool) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
+    // Unconditional synthetic 32-bit Mid/Side Verbatim FLAC verifying `i64` / 33-bit side arithmetic.
     let block_size = 256usize;
     let sr = 48_000u32;
     let mut src_l = Vec::with_capacity(block_size);
@@ -586,7 +585,8 @@ fn flac_32bit_wide_accumulator_decode() {
     let scale = (1u64 << 31) as f64;
     let mut flac = Vec::new();
     flac.extend_from_slice(b"fLaC");
-    flac.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+    let streaminfo_type = if with_vorbis_comment { 0x00 } else { 0x80 };
+    flac.extend_from_slice(&[streaminfo_type, 0x00, 0x00, 34]);
     let mut si = [0u8; 34];
     si[0..2].copy_from_slice(&(block_size as u16).to_be_bytes());
     si[2..4].copy_from_slice(&(block_size as u16).to_be_bytes());
@@ -596,6 +596,23 @@ fn flac_32bit_wide_accumulator_decode() {
         | (block_size as u64);
     si[10..18].copy_from_slice(&packed.to_be_bytes());
     flac.extend_from_slice(&si);
+
+    if with_vorbis_comment {
+        // Minimal VORBIS_COMMENT metadata block (type 4) marked is_last = 1 (0x84).
+        let vendor = b"roughcut-test";
+        let mut vc = Vec::new();
+        vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        vc.extend_from_slice(vendor);
+        vc.extend_from_slice(&0u32.to_le_bytes()); // 0 user comments
+        let len = vc.len() as u32;
+        flac.extend_from_slice(&[
+            0x84,
+            ((len >> 16) & 0xFF) as u8,
+            ((len >> 8) & 0xFF) as u8,
+            (len & 0xFF) as u8,
+        ]);
+        flac.extend_from_slice(&vc);
+    }
 
     // Frame header: sync 0xFFF8, bs=8 (256), sr=10 (48k), ch_assign=10 (MidSide), bps=7 (32), res=0
     flac.extend_from_slice(&[0xFF, 0xF8, 0x8A, 0xAE, 0x00, 0x00]);
@@ -607,7 +624,11 @@ fn flac_32bit_wide_accumulator_decode() {
     }
     impl BitWriter {
         fn new() -> Self {
-            Self { bytes: Vec::new(), acc: 0, bits: 0 }
+            Self {
+                bytes: Vec::new(),
+                acc: 0,
+                bits: 0,
+            }
         }
         fn write_bits(&mut self, val: u64, n: u32) {
             let masked = if n == 64 { val } else { val & ((1u64 << n) - 1) };
@@ -634,8 +655,10 @@ fn flac_32bit_wide_accumulator_decode() {
     let mut mid_vals = Vec::with_capacity(block_size);
     let mut side_vals = Vec::with_capacity(block_size);
     for i in 0..block_size {
-        let l = (0.75 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / f64::from(sr)).sin() * scale) as i64;
-        let r = (-0.65 * (2.0 * std::f64::consts::PI * 500.0 * i as f64 / f64::from(sr)).sin() * scale) as i64;
+        let l = (0.75 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / f64::from(sr)).sin()
+            * scale) as i64;
+        let r = (-0.65 * (2.0 * std::f64::consts::PI * 500.0 * i as f64 / f64::from(sr)).sin()
+            * scale) as i64;
         src_l.push((l as f64 / scale) as f32);
         src_r.push((r as f64 / scale) as f32);
         mid_vals.push((l + r) >> 1);
@@ -660,6 +683,15 @@ fn flac_32bit_wide_accumulator_decode() {
     let mut frame_body = bw.align_and_finish();
     frame_body.extend_from_slice(&[0x00, 0x00]); // frame CRC-16 placeholder
     flac.extend_from_slice(&frame_body);
+
+    (flac, src_l, src_r)
+}
+
+#[test]
+fn flac_32bit_wide_accumulator_decode() {
+    let (flac, src_l, src_r) = build_synthetic_32bit_flac(false);
+    let block_size = src_l.len();
+    let sr = 48_000u32;
 
     let (info, decoded) = flac::decode_flac_bytes(&flac).expect("decode synthetic 32-bit FLAC");
     assert_eq!(info.bits_per_sample, 32);
@@ -1162,6 +1194,7 @@ fn build_ebml_header(doctype: &str) -> Vec<u8> {
     ebml_elem(0x1A45_DFA3, &body)
 }
 
+#[derive(Clone, Copy)]
 struct TestMkaTrack<'a> {
     track_number: u64,
     name: &'a str,
@@ -1885,4 +1918,297 @@ fn mka_optional_mkvmerge_interop() {
         }
         _ => panic!("expected stereo track"),
     }
+}
+
+#[test]
+fn mka_32bit_flac_round_trip() {
+    let dir = TempDirGuard::new("mka_32bit_flac");
+    let mka_path = dir.path().join("wide32.mka");
+    let (flac_bytes, src_l, src_r) = build_synthetic_32bit_flac(true);
+    let (codec_private, flac_frame) = split_flac_stream(&flac_bytes);
+    assert!(
+        codec_private.len() > 42,
+        "expected multi-block CodecPrivate (STREAMINFO + VORBIS_COMMENT)"
+    );
+
+    let sr = 48_000u32;
+    let frames = src_l.len();
+    let manifest = serde_json::json!({
+        "format_version": 1,
+        "backup_format": "mka",
+        "source_filename": "Wide32.wav",
+        "sample_rate": sr,
+        "bit_depth": 32,
+        "sample_format": "pcm",
+        "num_channels": 2,
+        "num_frames": frames,
+        "stereo_pairs": [
+            { "pair_index": 1, "left_channel": 1, "right_channel": 2, "name": "Master", "has_audio": true, "is_digital_zero": false, "flac_filename": "pair1_ch1-2.flac" }
+        ]
+    });
+
+    let mka = build_mka_file(
+        "matroska",
+        Some(&[TestMkaTrack {
+            track_number: 1,
+            name: "Ignored",
+            codec_id: "A_FLAC",
+            codec_private,
+            sample_rate: sr as f64,
+            channels: 2,
+            bit_depth: Some(32),
+        }]),
+        Some(("manifest.json", &serde_json::to_vec(&manifest).unwrap())),
+        &[ebml_elem(0xA3, &build_block_payload(1, 0, &[flac_frame]))],
+    );
+    fs::write(&mka_path, &mka).unwrap();
+
+    let session = load_session(&mka_path, &IngestOptions::default()).expect("load 32-bit A_FLAC mka");
+    assert_eq!(session.metadata.bit_depth, 32);
+    assert_eq!(session.tracks.len(), 1);
+    match &session.tracks[0].audio {
+        StemChannels::Stereo([l, r]) => {
+            assert_eq!(l.len(), frames);
+            for i in 0..frames {
+                assert!((l[i] - src_l[i]).abs() < 1e-6);
+                assert!((r[i] - src_r[i]).abs() < 1e-6);
+            }
+        }
+        _ => panic!("expected stereo track"),
+    }
+}
+
+#[test]
+fn mka_hardening_rejects_truncation_corrupt_blocks_and_bad_headers() {
+    let dir = TempDirGuard::new("mka_hardening");
+    let sr = 48_000u32;
+    let pcm_24 = [0u8; 6]; // 1 stereo frame of 24-bit PCM
+
+    let pcm_manifest = serde_json::json!({
+        "format_version": 1,
+        "backup_format": "mka",
+        "source_filename": "Hardening.wav",
+        "sample_rate": sr,
+        "bit_depth": 24,
+        "sample_format": "pcm",
+        "num_channels": 2,
+        "num_frames": 1,
+        "stereo_pairs": [
+            { "pair_index": 1, "left_channel": 1, "right_channel": 2, "name": "Pair 1", "has_audio": true, "is_digital_zero": false, "flac_filename": "pair1_ch1-2.flac" }
+        ]
+    });
+    let manifest_bytes = serde_json::to_vec(&pcm_manifest).unwrap();
+    let track1 = TestMkaTrack {
+        track_number: 1,
+        name: "Track 1",
+        codec_id: "A_PCM/INT/LIT",
+        codec_private: &[],
+        sample_rate: sr as f64,
+        channels: 2,
+        bit_depth: Some(24),
+    };
+
+    // 1. Empty fixed-size laced block (lacing = 2, payload = &[0x01]) must error, not panic.
+    let bad_lace_block = vec![0x81, 0x00, 0x00, 0x04, 0x01]; // track 1, ts=0, flags=fixed(2<<1), count=2, empty
+    let p = dir.path().join("empty_fixed_lace.mka");
+    fs::write(
+        &p,
+        build_mka_file(
+            "matroska",
+            Some(&[track1]),
+            Some(("manifest.json", &manifest_bytes)),
+            &[ebml_elem(0xA3, &bad_lace_block)],
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_session(&p, &IngestOptions::default()),
+        Err(IngestError::InvalidMatroska(_))
+    ));
+
+    // 2. Oversized SimpleBlock header (8 GiB VINT size in a tiny file) must error without allocating.
+    let mut giant_block = vec![0xA3];
+    giant_block.extend_from_slice(&ebml_vint_size(8 * 1024 * 1024 * 1024));
+    let p = dir.path().join("giant_block.mka");
+    fs::write(
+        &p,
+        build_mka_file(
+            "matroska",
+            Some(&[track1]),
+            Some(("manifest.json", &manifest_bytes)),
+            &[giant_block],
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_session(&p, &IngestOptions::default()),
+        Err(IngestError::InvalidMatroska(_))
+    ));
+
+    // 3. Truncated containers:
+    // 3a. Zero clusters after Attachments: probe succeeds, load rejects.
+    let p = dir.path().join("no_clusters.mka");
+    fs::write(
+        &p,
+        build_mka_file("matroska", Some(&[track1]), Some(("manifest.json", &manifest_bytes)), &[]),
+    )
+    .unwrap();
+    assert!(crate::ingest::probe_session(&p, &IngestOptions::default()).is_ok());
+    assert!(matches!(
+        load_session(&p, &IngestOptions::default()),
+        Err(IngestError::InvalidMatroska(_))
+    ));
+
+    // 3b. Valid file truncated mid-Segment / mid-Cluster: probe succeeds, load rejects.
+    let valid_bytes = build_mka_file(
+        "matroska",
+        Some(&[track1]),
+        Some(("manifest.json", &manifest_bytes)),
+        &[ebml_elem(0xA3, &build_block_payload(1, 0, &[&pcm_24]))],
+    );
+    let p = dir.path().join("truncated_tail.mka");
+    fs::write(&p, &valid_bytes[..valid_bytes.len() - 2]).unwrap();
+    assert!(crate::ingest::probe_session(&p, &IngestOptions::default()).is_ok());
+    assert!(matches!(
+        load_session(&p, &IngestOptions::default()),
+        Err(IngestError::InvalidMatroska(_))
+    ));
+
+    // 3c. EOF immediately after a Segment child element ID.
+    let mut eof_after_id = build_ebml_header("matroska");
+    let mut seg = Vec::new();
+    seg.extend_from_slice(&build_mka_tracks(&[track1]));
+    seg.extend_from_slice(&build_mka_attachments("manifest.json", &manifest_bytes));
+    seg.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75]); // Cluster ID with missing size
+    eof_after_id.extend_from_slice(&ebml_elem(0x1853_8067, &seg));
+    let p = dir.path().join("eof_after_id.mka");
+    fs::write(&p, &eof_after_id).unwrap();
+    assert!(matches!(
+        crate::ingest::probe_session(&p, &IngestOptions::default()),
+        Err(IngestError::InvalidMatroska(_))
+    ));
+
+    // 4a. Missing DocType in EBMLHeader.
+    let mut no_doctype = ebml_elem(0x1A45_DFA3, &ebml_uint(0x4286, 1)); // EBMLVersion=1 only
+    let mut seg = Vec::new();
+    seg.extend_from_slice(&build_mka_tracks(&[track1]));
+    seg.extend_from_slice(&build_mka_attachments("manifest.json", &manifest_bytes));
+    no_doctype.extend_from_slice(&ebml_elem(0x1853_8067, &seg));
+    let p = dir.path().join("missing_doctype.mka");
+    fs::write(&p, &no_doctype).unwrap();
+    assert!(matches!(
+        crate::ingest::probe_session(&p, &IngestOptions::default()),
+        Err(IngestError::InvalidMatroska(_))
+    ));
+
+    // 4b. Corrupt child inside BlockGroup (truncated size).
+    let bad_bg = ebml_elem(0xA0, &[0xA1]);
+    let p = dir.path().join("corrupt_block_group.mka");
+    fs::write(
+        &p,
+        build_mka_file(
+            "matroska",
+            Some(&[track1]),
+            Some(("manifest.json", &manifest_bytes)),
+            &[bad_bg],
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_session(&p, &IngestOptions::default()),
+        Err(IngestError::InvalidMatroska(_))
+    ));
+
+    // 5a. TrackNumber == 0.
+    let track_zero = TestMkaTrack { track_number: 0, ..track1 };
+    let p = dir.path().join("track_zero.mka");
+    fs::write(
+        &p,
+        build_mka_file(
+            "matroska",
+            Some(&[track_zero]),
+            Some(("manifest.json", &manifest_bytes)),
+            &[],
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        crate::ingest::probe_session(&p, &IngestOptions::default()),
+        Err(IngestError::InvalidMatroska(_))
+    ));
+
+    // 5b. Duplicate TrackNumber.
+    let dup_manifest = serde_json::json!({
+        "format_version": 1,
+        "backup_format": "mka",
+        "source_filename": "Dup.wav",
+        "sample_rate": sr,
+        "bit_depth": 24,
+        "sample_format": "pcm",
+        "num_channels": 4,
+        "num_frames": 1,
+        "stereo_pairs": [
+            { "pair_index": 1, "left_channel": 1, "right_channel": 2, "name": "P1", "has_audio": true, "is_digital_zero": false, "flac_filename": "p1.flac" },
+            { "pair_index": 2, "left_channel": 3, "right_channel": 4, "name": "P2", "has_audio": true, "is_digital_zero": false, "flac_filename": "p2.flac" }
+        ]
+    });
+    let p = dir.path().join("dup_track.mka");
+    fs::write(
+        &p,
+        build_mka_file(
+            "matroska",
+            Some(&[track1, track1]),
+            Some(("manifest.json", &serde_json::to_vec(&dup_manifest).unwrap())),
+            &[],
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        crate::ingest::probe_session(&p, &IngestOptions::default()),
+        Err(IngestError::InvalidMatroska(_))
+    ));
+
+    // 5c. Misaligned 24-bit PCM block (7 bytes is not divisible by 2 * 3 = 6).
+    let p = dir.path().join("misaligned_pcm.mka");
+    let bad_pcm = [0u8; 7];
+    fs::write(
+        &p,
+        build_mka_file(
+            "matroska",
+            Some(&[track1]),
+            Some(("manifest.json", &manifest_bytes)),
+            &[ebml_elem(0xA3, &build_block_payload(1, 0, &[&bad_pcm]))],
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_session(&p, &IngestOptions::default()),
+        Err(IngestError::InvalidMatroska(_))
+    ));
+
+    // 6. manifest_session_name sanitization + empty flac_filename probe parity.
+    let mut m: crate::ingest::tp7::Tp7Manifest = serde_json::from_value(serde_json::json!({
+        "format_version": 1,
+        "backup_format": "tp7",
+        "source_filename": "../..",
+        "sample_rate": sr,
+        "bit_depth": 24,
+        "sample_format": "pcm",
+        "num_channels": 2,
+        "num_frames": 1,
+        "stereo_pairs": [
+            { "pair_index": 1, "left_channel": 1, "right_channel": 2, "name": "Empty", "has_audio": true, "is_digital_zero": false, "flac_filename": "" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        crate::ingest::tp7::manifest_session_name(&m, Path::new("/tmp/FallbackName.mka")),
+        "FallbackName"
+    );
+    m.source_filename = Some("C:\\Jams\\Take_09.wav".to_owned());
+    assert_eq!(
+        crate::ingest::tp7::manifest_session_name(&m, Path::new("/tmp/FallbackName.mka")),
+        "Take_09"
+    );
+    assert!(crate::ingest::tp7::probe_manifest_tracks(&m, &IngestOptions::default()).is_empty());
 }

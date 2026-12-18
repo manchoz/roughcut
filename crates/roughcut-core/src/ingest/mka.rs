@@ -11,10 +11,10 @@ use crate::ingest::tp7::{self, Tp7Manifest, Tp7StereoPair};
 use crate::ingest::wav;
 use crate::ingest::{
     IngestError, IngestOptions, MultitrackSession, MultitrackSource, SessionMetadata, SessionProbe,
-    SourceKind, StemChannels, StemTrack, TrackProbe, MAX_PREALLOC_FRAMES, MAX_ZERO_FILL_FRAMES,
+    SourceKind, StemChannels, StemTrack, MAX_PREALLOC_FRAMES, MAX_ZERO_FILL_FRAMES,
 };
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -59,6 +59,7 @@ const TRACK_TYPE_AUDIO: u64 = 2;
 const MAX_ATTACHMENTS_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TRACKS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CODEC_PRIVATE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MkaCodec {
@@ -107,29 +108,9 @@ impl MkaSource {
         &self,
         options: &IngestOptions,
     ) -> Result<SessionProbe, IngestError> {
-        let header = parse_mka_header(&self.path)?;
+        let (header, _, _) = parse_mka_header(&self.path)?;
         let metadata = tp7::build_session_metadata(&header.manifest)?;
-        let mut tracks: Vec<TrackProbe> = header
-            .manifest
-            .stereo_pairs
-            .iter()
-            .filter(|pair| {
-                options.include_silent || (pair.has_audio && is_present_pair(pair))
-            })
-            .map(|pair| {
-                let is_stereo = pair.left_channel != pair.right_channel;
-                TrackProbe {
-                    track_index: pair.pair_index,
-                    source_channels: (pair.left_channel, pair.right_channel),
-                    name: tp7::pair_track_name(pair, is_stereo),
-                    is_stereo,
-                    is_silent: Some(!pair.has_audio || pair.is_digital_zero),
-                    peak_dbfs: pair.peak_dbfs,
-                    rms_dbfs: pair.rms_dbfs,
-                }
-            })
-            .collect();
-        tracks.sort_by_key(|t| t.track_index);
+        let tracks = tp7::probe_manifest_tracks(&header.manifest, options);
 
         Ok(SessionProbe {
             source_path: self.path.clone(),
@@ -152,7 +133,7 @@ impl MultitrackSource for MkaSource {
     }
 
     fn load(&self, options: &IngestOptions) -> Result<MultitrackSession, IngestError> {
-        let header = parse_mka_header(&self.path)?;
+        let (header, mut reader, file_len) = parse_mka_header(&self.path)?;
         let session_meta = tp7::build_session_metadata(&header.manifest)?;
         let manifest = &header.manifest;
 
@@ -196,7 +177,7 @@ impl MultitrackSource for MkaSource {
         // Absent pairs (no track in container) are zero-filled only when `include_silent` is set.
         if options.include_silent {
             for pair in &manifest.stereo_pairs {
-                if !is_present_pair(pair) {
+                if !tp7::is_present_pair(pair) {
                     zero_filled_tracks.push(tp7::zero_filled_track(manifest, pair)?);
                 }
             }
@@ -204,12 +185,21 @@ impl MultitrackSource for MkaSource {
 
         // Demux all Clusters sequentially in a single pass.
         if !selected_present_slots.is_empty() {
-            if let Some(cluster_off) = header.first_cluster_offset {
-                let file = File::open(&self.path).map_err(|source| IngestError::Io {
-                    path: self.path.clone(),
-                    source,
-                })?;
-                let mut reader = BufReader::new(file);
+            if manifest.num_frames > 0
+                && header.segment_end_offset.is_some_and(|end| end > file_len)
+            {
+                return Err(IngestError::InvalidMatroska(
+                    "Matroska Segment extends past end of file".to_owned(),
+                ));
+            }
+            let cluster_off = if manifest.num_frames > 0 {
+                Some(header.first_cluster_offset.ok_or_else(|| {
+                    IngestError::InvalidMatroska("missing Cluster element in .mka".to_owned())
+                })?)
+            } else {
+                header.first_cluster_offset
+            };
+            if let Some(cluster_off) = cluster_off {
                 reader
                     .seek(SeekFrom::Start(cluster_off))
                     .map_err(|source| IngestError::Io {
@@ -220,10 +210,18 @@ impl MultitrackSource for MkaSource {
                     &mut reader,
                     &self.path,
                     header.segment_end_offset,
+                    file_len,
                     manifest.bit_depth,
                     &track_to_slot,
                     &mut selected_present_slots,
                 )?;
+            }
+        }
+
+        // Drop Vec<u8> doubling slack on demuxed A_FLAC buffers before parallel decode.
+        for slot in &mut selected_present_slots {
+            if let SlotBuffer::Flac(buf) = &mut slot.buffer {
+                buf.shrink_to_fit();
             }
         }
 
@@ -266,12 +264,6 @@ struct SelectedPresentSlot {
     buffer: SlotBuffer,
 }
 
-fn is_present_pair(pair: &Tp7StereoPair) -> bool {
-    pair.flac_filename
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-}
-
 fn finalize_slot(
     buffer: SlotBuffer,
     manifest: &Tp7Manifest,
@@ -311,6 +303,13 @@ fn finalize_slot(
         StemChannels::Stereo([left, right])
     };
 
+    if audio.is_empty() && manifest.num_frames > 0 {
+        return Err(IngestError::InvalidMatroska(format!(
+            "pair {} decoded zero frames (expected {})",
+            pair.pair_index, manifest.num_frames
+        )));
+    }
+
     if audio.len() < manifest.num_frames {
         if manifest.num_frames > MAX_ZERO_FILL_FRAMES {
             return Err(IngestError::InvalidManifest(format!(
@@ -339,11 +338,18 @@ fn finalize_slot(
     })
 }
 
-fn parse_mka_header(path: &Path) -> Result<ParsedMkaHeader, IngestError> {
+fn parse_mka_header(path: &Path) -> Result<(ParsedMkaHeader, BufReader<File>, u64), IngestError> {
     let file = File::open(path).map_err(|source| IngestError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    let file_len = file
+        .metadata()
+        .map_err(|source| IngestError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
     let mut reader = BufReader::new(file);
 
     // 1. EBML header element.
@@ -373,8 +379,10 @@ fn parse_mka_header(path: &Path) -> Result<ParsedMkaHeader, IngestError> {
             path: path.to_path_buf(),
             source,
         })?;
+    let mut saw_doctype = false;
     for (cid, data) in iter_ebml_children(&hdr_body)? {
         if cid == EBML_ID_DOCTYPE {
+            saw_doctype = true;
             let doctype = trim_nul_ascii(data);
             if doctype != "matroska" {
                 return Err(IngestError::InvalidMatroska(format!(
@@ -382,6 +390,11 @@ fn parse_mka_header(path: &Path) -> Result<ParsedMkaHeader, IngestError> {
                 )));
             }
         }
+    }
+    if !saw_doctype {
+        return Err(IngestError::InvalidMatroska(
+            "EBML header missing DocType element (0x4282)".to_owned(),
+        ));
     }
 
     // 2. Segment element (may have unknown size).
@@ -403,6 +416,7 @@ fn parse_mka_header(path: &Path) -> Result<ParsedMkaHeader, IngestError> {
     let mut manifest_raw: Option<Vec<u8>> = None;
     let mut first_cluster_offset: Option<u64> = None;
 
+    let seg_bound = segment_end_offset.unwrap_or(file_len).min(file_len);
     loop {
         let pos = current_pos(&mut reader, path)?;
         if segment_end_offset.is_some_and(|end| pos >= end) {
@@ -412,7 +426,9 @@ fn parse_mka_header(path: &Path) -> Result<ParsedMkaHeader, IngestError> {
             break;
         };
         let Some(size_opt) = read_ebml_size(&mut reader, path)? else {
-            break;
+            return Err(IngestError::InvalidMatroska(
+                "truncated Segment child element size".to_owned(),
+            ));
         };
 
         match eid {
@@ -460,16 +476,20 @@ fn parse_mka_header(path: &Path) -> Result<ParsedMkaHeader, IngestError> {
                     // Header-only fast path: do not scan past audio clusters.
                     break;
                 }
-                let Some(sz) = size_opt else {
-                    break;
-                };
-                skip_bytes(&mut reader, path, sz)?;
+                let sz = size_opt.ok_or_else(|| {
+                    IngestError::InvalidMatroska(
+                        "Cluster element with unknown size precedes Tracks/Attachments".to_owned(),
+                    )
+                })?;
+                skip_bytes(&mut reader, path, sz, seg_bound)?;
             }
             _ => {
-                let Some(sz) = size_opt else {
-                    break;
-                };
-                skip_bytes(&mut reader, path, sz)?;
+                let sz = size_opt.ok_or_else(|| {
+                    IngestError::InvalidMatroska(
+                        "non-Cluster Segment element has unknown size".to_owned(),
+                    )
+                })?;
+                skip_bytes(&mut reader, path, sz, seg_bound)?;
             }
         }
     }
@@ -500,7 +520,7 @@ fn parse_mka_header(path: &Path) -> Result<ParsedMkaHeader, IngestError> {
         .stereo_pairs
         .iter()
         .enumerate()
-        .filter(|(_, p)| is_present_pair(p))
+        .filter(|(_, p)| tp7::is_present_pair(p))
         .map(|(idx, _)| idx)
         .collect();
     present_pair_indices.sort_by_key(|&idx| manifest.stereo_pairs[idx].pair_index);
@@ -527,13 +547,17 @@ fn parse_mka_header(path: &Path) -> Result<ParsedMkaHeader, IngestError> {
         validate_audio_track(track, &manifest, &manifest.stereo_pairs[pair_idx])?;
     }
 
-    Ok(ParsedMkaHeader {
-        manifest,
-        audio_tracks,
-        present_pair_indices,
-        first_cluster_offset,
-        segment_end_offset,
-    })
+    Ok((
+        ParsedMkaHeader {
+            manifest,
+            audio_tracks,
+            present_pair_indices,
+            first_cluster_offset,
+            segment_end_offset,
+        },
+        reader,
+        file_len,
+    ))
 }
 
 fn validate_audio_track(
@@ -631,6 +655,7 @@ fn validate_audio_track(
 
 fn parse_tracks_element(body: &[u8]) -> Result<Vec<MkaAudioTrack>, IngestError> {
     let mut audio_tracks = Vec::new();
+    let mut seen_track_numbers = HashSet::new();
     for (cid, data) in iter_ebml_children(body)? {
         if cid != EBML_ID_TRACK_ENTRY {
             continue;
@@ -681,6 +706,16 @@ fn parse_tracks_element(body: &[u8]) -> Result<Vec<MkaAudioTrack>, IngestError> 
         let track_number = track_number.ok_or_else(|| {
             IngestError::InvalidMatroska("audio TrackEntry missing TrackNumber".to_owned())
         })?;
+        if track_number == 0 {
+            return Err(IngestError::InvalidMatroska(
+                "audio TrackEntry has invalid TrackNumber 0".to_owned(),
+            ));
+        }
+        if !seen_track_numbers.insert(track_number) {
+            return Err(IngestError::InvalidMatroska(format!(
+                "duplicate audio TrackNumber {track_number}"
+            )));
+        }
         let codec = match codec_id.as_str() {
             "A_FLAC" => MkaCodec::Flac,
             "A_PCM/INT/LIT" => MkaCodec::PcmIntLit,
@@ -733,12 +768,14 @@ fn demux_clusters<R: Read + Seek>(
     reader: &mut R,
     path: &Path,
     segment_end_offset: Option<u64>,
+    file_len: u64,
     bit_depth: u16,
     track_to_slot: &HashMap<u64, usize>,
     slots: &mut [SelectedPresentSlot],
 ) -> Result<(), IngestError> {
     let mut block_buf = Vec::new();
     let mut pending_top_level: Option<(u32, Option<u64>)> = None;
+    let seg_bound = segment_end_offset.unwrap_or(file_len).min(file_len);
 
     loop {
         let (eid, size_opt) = if let Some(pending) = pending_top_level.take() {
@@ -749,24 +786,39 @@ fn demux_clusters<R: Read + Seek>(
                 break;
             }
             let Some(eid) = read_ebml_id(reader, path)? else {
+                if segment_end_offset.is_some_and(|end| pos < end) {
+                    return Err(IngestError::InvalidMatroska(
+                        "unexpected EOF before end of Matroska Segment".to_owned(),
+                    ));
+                }
                 break;
             };
             let Some(size_opt) = read_ebml_size(reader, path)? else {
-                break;
+                return Err(IngestError::InvalidMatroska(
+                    "truncated Segment child element size".to_owned(),
+                ));
             };
             (eid, size_opt)
         };
 
         if eid != EBML_ID_CLUSTER {
-            let Some(sz) = size_opt else {
-                break;
-            };
-            skip_bytes(reader, path, sz)?;
+            let sz = size_opt.ok_or_else(|| {
+                IngestError::InvalidMatroska(
+                    "non-Cluster Segment element has unknown size".to_owned(),
+                )
+            })?;
+            skip_bytes(reader, path, sz, seg_bound)?;
             continue;
         }
 
         let cluster_start = current_pos(reader, path)?;
         let cluster_end = size_opt.map(|sz| cluster_start.saturating_add(sz));
+        if cluster_end.is_some_and(|end| end > seg_bound) {
+            return Err(IngestError::InvalidMatroska(
+                "Cluster extends past Segment/file boundary".to_owned(),
+            ));
+        }
+        let child_bound = cluster_end.unwrap_or(seg_bound).min(seg_bound);
 
         loop {
             let pos = current_pos(reader, path)?;
@@ -776,10 +828,17 @@ fn demux_clusters<R: Read + Seek>(
                 break;
             }
             let Some(child_id) = read_ebml_id(reader, path)? else {
+                if cluster_end.is_some() || segment_end_offset.is_some() {
+                    return Err(IngestError::InvalidMatroska(
+                        "unexpected EOF inside Cluster".to_owned(),
+                    ));
+                }
                 break;
             };
             let Some(child_size_opt) = read_ebml_size(reader, path)? else {
-                break;
+                return Err(IngestError::InvalidMatroska(
+                    "truncated Cluster child element size".to_owned(),
+                ));
             };
 
             if cluster_end.is_none() && is_segment_top_level_id(child_id) {
@@ -787,24 +846,46 @@ fn demux_clusters<R: Read + Seek>(
                 break;
             }
 
-            let Some(child_size) = child_size_opt else {
-                break;
-            };
+            let child_size = child_size_opt.ok_or_else(|| {
+                IngestError::InvalidMatroska("Cluster child element has unknown size".to_owned())
+            })?;
+            let child_data_pos = current_pos(reader, path)?;
+            if child_size > child_bound.saturating_sub(child_data_pos) {
+                return Err(IngestError::InvalidMatroska(
+                    "Cluster child element exceeds Cluster/Segment/file boundary".to_owned(),
+                ));
+            }
 
             match child_id {
                 EBML_ID_SIMPLE_BLOCK => {
-                    read_into_vec(reader, path, child_size as usize, &mut block_buf)?;
+                    if child_size > MAX_BLOCK_BYTES {
+                        return Err(IngestError::InvalidMatroska(format!(
+                            "SimpleBlock ({child_size} bytes) exceeds limit ({MAX_BLOCK_BYTES} bytes)"
+                        )));
+                    }
+                    let block_len = usize::try_from(child_size).map_err(|_| {
+                        IngestError::InvalidMatroska("SimpleBlock size overflow".to_owned())
+                    })?;
+                    read_into_vec(reader, path, block_len, &mut block_buf)?;
                     process_block(&block_buf, bit_depth, track_to_slot, slots)?;
                 }
                 EBML_ID_BLOCK_GROUP => {
-                    read_into_vec(reader, path, child_size as usize, &mut block_buf)?;
+                    if child_size > MAX_BLOCK_BYTES {
+                        return Err(IngestError::InvalidMatroska(format!(
+                            "BlockGroup ({child_size} bytes) exceeds limit ({MAX_BLOCK_BYTES} bytes)"
+                        )));
+                    }
+                    let block_len = usize::try_from(child_size).map_err(|_| {
+                        IngestError::InvalidMatroska("BlockGroup size overflow".to_owned())
+                    })?;
+                    read_into_vec(reader, path, block_len, &mut block_buf)?;
                     for (bid, bdata) in iter_ebml_children(&block_buf)? {
                         if bid == EBML_ID_BLOCK {
                             process_block(bdata, bit_depth, track_to_slot, slots)?;
                         }
                     }
                 }
-                _ => skip_bytes(reader, path, child_size)?,
+                _ => skip_bytes(reader, path, child_size, child_bound)?,
             }
         }
     }
@@ -854,11 +935,38 @@ fn process_block(
         match &mut slot.buffer {
             SlotBuffer::Flac(buf) => buf.extend_from_slice(frame),
             SlotBuffer::Pcm { channels, is_float } => {
+                let frame_bytes = 2usize.checked_mul(usize::from(bit_depth / 8)).unwrap_or(0);
+                if frame_bytes == 0 || frame.len() % frame_bytes != 0 {
+                    return Err(IngestError::InvalidMatroska(format!(
+                        "misaligned PCM block payload ({} bytes for {bit_depth}-bit stereo)",
+                        frame.len()
+                    )));
+                }
                 wav::deinterleave_pcm_bytes(frame, 2, bit_depth, *is_float, channels)?;
             }
         }
     }
     Ok(())
+}
+
+fn split_laced_payload<'a>(
+    mut data: &'a [u8],
+    sizes: &[usize],
+    kind: &str,
+) -> Result<Vec<&'a [u8]>, IngestError> {
+    let mut frames = Vec::with_capacity(sizes.len() + 1);
+    for &sz in sizes {
+        if sz > data.len() {
+            return Err(IngestError::InvalidMatroska(format!(
+                "{kind} laced frame exceeds block payload"
+            )));
+        }
+        let (frame, tail) = data.split_at(sz);
+        frames.push(frame);
+        data = tail;
+    }
+    frames.push(data);
+    Ok(frames)
 }
 
 fn extract_laced_frames(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>, IngestError> {
@@ -873,7 +981,7 @@ fn extract_laced_frames(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>, Ingest
             };
             let count = usize::from(count_minus_one) + 1;
             let mut pos = 0usize;
-            let mut sizes = Vec::with_capacity(count);
+            let mut sizes = Vec::with_capacity(count - 1);
             for _ in 0..(count - 1) {
                 let mut sz = 0usize;
                 loop {
@@ -892,20 +1000,7 @@ fn extract_laced_frames(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>, Ingest
                 }
                 sizes.push(sz);
             }
-            let mut data = &rest[pos..];
-            let mut frames = Vec::with_capacity(count);
-            for sz in sizes {
-                if sz > data.len() {
-                    return Err(IngestError::InvalidMatroska(
-                        "Xiph laced frame exceeds block payload".to_owned(),
-                    ));
-                }
-                let (frame, tail) = data.split_at(sz);
-                frames.push(frame);
-                data = tail;
-            }
-            frames.push(data);
-            Ok(frames)
+            split_laced_payload(&rest[pos..], &sizes, "Xiph")
         }
         2 => {
             // Fixed-size lacing.
@@ -915,7 +1010,7 @@ fn extract_laced_frames(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>, Ingest
                 ));
             };
             let count = usize::from(count_minus_one) + 1;
-            if rest.len() % count != 0 {
+            if rest.is_empty() || rest.len() % count != 0 {
                 return Err(IngestError::InvalidMatroska(
                     "fixed-size laced block payload not divisible by frame count".to_owned(),
                 ));
@@ -932,7 +1027,7 @@ fn extract_laced_frames(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>, Ingest
             };
             let count = usize::from(count_minus_one) + 1;
             let mut pos = 0usize;
-            let mut sizes = Vec::with_capacity(count);
+            let mut sizes = Vec::with_capacity(count - 1);
             if count > 1 {
                 let (first_sz, n) = read_vint_uint_slice(rest).ok_or_else(|| {
                     IngestError::InvalidMatroska("truncated EBML lace initial size".to_owned())
@@ -958,20 +1053,7 @@ fn extract_laced_frames(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>, Ingest
                     sizes.push(prev as usize);
                 }
             }
-            let mut data = &rest[pos..];
-            let mut frames = Vec::with_capacity(count);
-            for sz in sizes {
-                if sz > data.len() {
-                    return Err(IngestError::InvalidMatroska(
-                        "EBML laced frame exceeds block payload".to_owned(),
-                    ));
-                }
-                let (frame, tail) = data.split_at(sz);
-                frames.push(frame);
-                data = tail;
-            }
-            frames.push(data);
-            Ok(frames)
+            split_laced_payload(&rest[pos..], &sizes, "EBML")
         }
         _ => unreachable!(),
     }
@@ -1086,7 +1168,9 @@ fn iter_ebml_children(buf: &[u8]) -> Result<Vec<(u32, &[u8])>, IngestError> {
         let first_id = buf[pos];
         let id_len = first_id.leading_zeros() as usize + 1;
         if id_len > 4 || pos + id_len > buf.len() {
-            break;
+            return Err(IngestError::InvalidMatroska(
+                "truncated or invalid EBML child element ID".to_owned(),
+            ));
         }
         let mut id = u32::from(first_id);
         for &b in &buf[pos + 1..pos + id_len] {
@@ -1095,18 +1179,24 @@ fn iter_ebml_children(buf: &[u8]) -> Result<Vec<(u32, &[u8])>, IngestError> {
         pos += id_len;
 
         let Some((sz, sz_len)) = read_vint_uint_slice(&buf[pos..]) else {
-            break;
+            return Err(IngestError::InvalidMatroska(
+                "truncated EBML child element size".to_owned(),
+            ));
         };
         pos += sz_len;
         let unknown_sentinel = (1u64 << (7 * sz_len)) - 1;
         if sz == unknown_sentinel {
-            break;
+            return Err(IngestError::InvalidMatroska(
+                "EBML child element has unknown size".to_owned(),
+            ));
         }
         let sz_usize = usize::try_from(sz).map_err(|_| {
             IngestError::InvalidMatroska("EBML child element size overflow".to_owned())
         })?;
         if pos.saturating_add(sz_usize) > buf.len() {
-            break;
+            return Err(IngestError::InvalidMatroska(
+                "EBML child element extends past parent boundary".to_owned(),
+            ));
         }
         out.push((id, &buf[pos..pos + sz_usize]));
         pos += sz_usize;
@@ -1156,7 +1246,18 @@ fn current_pos<R: Seek>(reader: &mut R, path: &Path) -> Result<u64, IngestError>
     })
 }
 
-fn skip_bytes<R: Seek>(reader: &mut R, path: &Path, count: u64) -> Result<(), IngestError> {
+fn skip_bytes<R: Seek>(
+    reader: &mut R,
+    path: &Path,
+    count: u64,
+    bound: u64,
+) -> Result<(), IngestError> {
+    let pos = current_pos(reader, path)?;
+    if count > bound.saturating_sub(pos) {
+        return Err(IngestError::InvalidMatroska(
+            "EBML element extends past container/file boundary".to_owned(),
+        ));
+    }
     let offset = i64::try_from(count).map_err(|_| {
         IngestError::InvalidMatroska("EBML element seek offset overflow".to_owned())
     })?;
