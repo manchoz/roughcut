@@ -2,7 +2,7 @@
 
 use crate::dsp::primitives::EPS_FLOOR;
 use crate::dsp::DspError;
-use crate::ingest::{MultitrackSession, StemChannels, StemTrack};
+use crate::ingest::{AudioChunk, MultitrackSession, SessionProbe, StemChannels, StemTrack};
 use ebur128::{Channel, EbuR128, Mode};
 use rayon::prelude::*;
 use std::f32::consts::FRAC_1_SQRT_2;
@@ -130,6 +130,382 @@ pub fn analyze_session(
         raw_sum_peak_dbfs,
         raw_sum_crest_factor_db,
         top_energy_timestamps_sec,
+    }
+}
+
+/// Incremental Pass 1 session analyzer consuming chunked multitrack audio without holding
+/// the full session in RAM. Matches [`analyze_session`] metrics (50 ms gated RMS, peak, Crest
+/// Factor, `auto_trim_db`, `auto_tame_recommended`, raw-sum LUFS/RMS/peak, and top-3 markers).
+pub struct StreamingSessionAnalyzer {
+    sample_rate: u32,
+    auto_gain_target_dbfs: f32,
+    tame_crest_threshold_db: f32,
+    block_frames: usize,
+    hop_frames: usize,
+    min_window_frames: usize,
+    stems: Vec<StreamingStemAcc>,
+    raw_meter: Option<EbuR128>,
+    raw_peak_lin: f32,
+    raw_block_sq: f64,
+    raw_block_count: usize,
+    raw_active_sum: f64,
+    raw_active_count: usize,
+    hop_accum: usize,
+    total_frames: usize,
+    fallback_max_e: f64,
+    fallback_max_i: usize,
+    trajectory: Vec<(f64, f64)>,
+    chunk_l: Vec<f32>,
+    chunk_r: Vec<f32>,
+}
+
+struct StreamingStemAcc {
+    track_index: usize,
+    is_stereo: bool,
+    peak_linear: f32,
+    block_sq: f64,
+    block_count: usize,
+    active_sum: f64,
+    active_count: usize,
+    meter: Option<EbuR128>,
+    n_frames: usize,
+}
+
+impl StreamingStemAcc {
+    fn new(track_index: usize, is_stereo: bool, sample_rate: u32) -> Self {
+        let ch = if is_stereo { 2 } else { 1 };
+        let meter = EbuR128::new(ch, sample_rate, Mode::I).ok();
+        Self {
+            track_index,
+            is_stereo,
+            peak_linear: 0.0,
+            block_sq: 0.0,
+            block_count: 0,
+            active_sum: 0.0,
+            active_count: 0,
+            meter,
+            n_frames: 0,
+        }
+    }
+
+    fn push(&mut self, audio: &StemChannels, block_frames: usize) {
+        let silence_thresh = f64::from(SILENCE_THRESHOLD_DBFS);
+        match audio {
+            StemChannels::Mono(ch) => {
+                self.n_frames = self.n_frames.saturating_add(ch.len());
+                for &s in ch {
+                    self.peak_linear = self.peak_linear.max(s.abs());
+                    let v = f64::from(s);
+                    self.block_sq += v * v;
+                    self.block_count += 1;
+                    if self.block_count == block_frames {
+                        let mean_sq = self.block_sq / block_frames as f64;
+                        if mean_sq > 0.0 && 10.0 * mean_sq.log10() > silence_thresh {
+                            self.active_sum += mean_sq;
+                            self.active_count += 1;
+                        }
+                        self.block_sq = 0.0;
+                        self.block_count = 0;
+                    }
+                }
+                if let Some(m) = self.meter.as_mut() {
+                    let planes: [&[f32]; 1] = [ch.as_slice()];
+                    if m.add_frames_planar_f32(&planes).is_err() {
+                        self.meter = None;
+                    }
+                }
+            }
+            StemChannels::Stereo([l, r]) => {
+                let n = l.len().min(r.len());
+                self.n_frames = self.n_frames.saturating_add(n);
+                for (&sl, &sr_s) in l[..n].iter().zip(&r[..n]) {
+                    self.peak_linear = self.peak_linear.max(sl.abs()).max(sr_s.abs());
+                    let vl = f64::from(sl);
+                    let vr = f64::from(sr_s);
+                    self.block_sq += 0.5 * (vl * vl + vr * vr);
+                    self.block_count += 1;
+                    if self.block_count == block_frames {
+                        let mean_sq = self.block_sq / block_frames as f64;
+                        if mean_sq > 0.0 && 10.0 * mean_sq.log10() > silence_thresh {
+                            self.active_sum += mean_sq;
+                            self.active_count += 1;
+                        }
+                        self.block_sq = 0.0;
+                        self.block_count = 0;
+                    }
+                }
+                if let Some(m) = self.meter.as_mut() {
+                    let planes: [&[f32]; 2] = [&l[..n], &r[..n]];
+                    if m.add_frames_planar_f32(&planes).is_err() {
+                        self.meter = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+        block_frames: usize,
+        auto_gain_target_dbfs: f32,
+        tame_crest_threshold_db: f32,
+    ) -> StemAnalysis {
+        let _ = self.is_stereo;
+        let silence_thresh = f64::from(SILENCE_THRESHOLD_DBFS);
+        if self.n_frames < block_frames && self.block_count > 0 {
+            let mean_sq = self.block_sq / self.block_count as f64;
+            if mean_sq > 0.0 && 10.0 * mean_sq.log10() > silence_thresh {
+                self.active_sum += mean_sq;
+                self.active_count += 1;
+            }
+        }
+        let peak_dbfs = if self.peak_linear <= 0.0 {
+            f32::NEG_INFINITY
+        } else {
+            20.0 * (f64::from(self.peak_linear).max(EPS_FLOOR)).log10() as f32
+        };
+        let gated_rms_dbfs = if self.active_count == 0 {
+            f32::NEG_INFINITY
+        } else {
+            (10.0 * (self.active_sum / self.active_count as f64).log10()) as f32
+        };
+        let is_silent = self.n_frames == 0
+            || !gated_rms_dbfs.is_finite()
+            || peak_dbfs <= SILENCE_THRESHOLD_DBFS
+            || gated_rms_dbfs <= SILENCE_THRESHOLD_DBFS;
+        let crest_factor_db = if is_silent {
+            0.0
+        } else {
+            (peak_dbfs - gated_rms_dbfs).max(0.0)
+        };
+        let integrated_lufs = if is_silent {
+            f32::NEG_INFINITY
+        } else {
+            self.meter
+                .as_ref()
+                .and_then(|m| m.loudness_global().ok())
+                .map_or(f32::NEG_INFINITY, |v| v as f32)
+        };
+        let auto_trim_db = if is_silent {
+            0.0
+        } else {
+            (auto_gain_target_dbfs - gated_rms_dbfs).clamp(-24.0, 24.0)
+        };
+        let auto_tame_recommended = !is_silent && crest_factor_db > tame_crest_threshold_db;
+
+        StemAnalysis {
+            track_index: self.track_index,
+            peak_linear: self.peak_linear,
+            peak_dbfs,
+            gated_rms_dbfs,
+            integrated_lufs,
+            crest_factor_db,
+            is_silent,
+            auto_trim_db,
+            auto_tame_recommended,
+        }
+    }
+}
+
+impl StreamingSessionAnalyzer {
+    #[must_use]
+    pub fn new(
+        probe: &SessionProbe,
+        auto_gain_target_dbfs: f32,
+        tame_crest_threshold_db: f32,
+    ) -> Self {
+        let sr = probe.metadata.sample_rate.max(1);
+        let sr_f = f64::from(sr);
+        let stems = probe
+            .tracks
+            .iter()
+            .map(|t| StreamingStemAcc::new(t.track_index, t.is_stereo, sr))
+            .collect();
+        Self {
+            sample_rate: sr,
+            auto_gain_target_dbfs,
+            tame_crest_threshold_db,
+            block_frames: ((0.050 * sr_f).floor() as usize).max(1),
+            hop_frames: (sr as usize / 10).max(1),
+            min_window_frames: ((sr as usize * 4) / 10).max(1),
+            stems,
+            raw_meter: EbuR128::new(2, sr, Mode::I | Mode::M).ok(),
+            raw_peak_lin: 0.0,
+            raw_block_sq: 0.0,
+            raw_block_count: 0,
+            raw_active_sum: 0.0,
+            raw_active_count: 0,
+            hop_accum: 0,
+            total_frames: 0,
+            fallback_max_e: 0.0,
+            fallback_max_i: 0,
+            trajectory: Vec::new(),
+            chunk_l: Vec::new(),
+            chunk_r: Vec::new(),
+        }
+    }
+
+    pub fn push_chunk(&mut self, chunk: &AudioChunk) {
+        let len = chunk.num_frames;
+        if len == 0 {
+            return;
+        }
+        if self.chunk_l.len() < len {
+            self.chunk_l.resize(len, 0.0);
+            self.chunk_r.resize(len, 0.0);
+        }
+        self.chunk_l[..len].fill(0.0);
+        self.chunk_r[..len].fill(0.0);
+
+        for (stem_acc, track_audio) in self.stems.iter_mut().zip(chunk.tracks.iter()) {
+            stem_acc.push(track_audio, self.block_frames);
+            match track_audio {
+                StemChannels::Mono(ch) => {
+                    for (i, &s) in ch.iter().take(len).enumerate() {
+                        let v = s * FRAC_1_SQRT_2;
+                        self.chunk_l[i] += v;
+                        self.chunk_r[i] += v;
+                    }
+                }
+                StemChannels::Stereo([l, r]) => {
+                    for (i, (&sl, &sr_s)) in l.iter().zip(r.iter()).take(len).enumerate() {
+                        self.chunk_l[i] += sl;
+                        self.chunk_r[i] += sr_s;
+                    }
+                }
+            }
+        }
+
+        let sr_f = f64::from(self.sample_rate);
+        let silence_thresh = f64::from(SILENCE_THRESHOLD_DBFS);
+        let mut sub_pos = 0usize;
+        while sub_pos < len {
+            let take = (self.hop_frames - self.hop_accum).min(len - sub_pos);
+            let sub_end = sub_pos + take;
+            for i in sub_pos..sub_end {
+                let sl = self.chunk_l[i];
+                let sr_s = self.chunk_r[i];
+                self.raw_peak_lin = self.raw_peak_lin.max(sl.abs()).max(sr_s.abs());
+                let vl = f64::from(sl);
+                let vr = f64::from(sr_s);
+                let e_sum = vl * vl + vr * vr;
+                if e_sum > self.fallback_max_e {
+                    self.fallback_max_e = e_sum;
+                    self.fallback_max_i = chunk.start_frame + i;
+                }
+                self.raw_block_sq += 0.5 * e_sum;
+                self.raw_block_count += 1;
+                if self.raw_block_count == self.block_frames {
+                    let mean_sq = self.raw_block_sq / self.block_frames as f64;
+                    if mean_sq > 0.0 && 10.0 * mean_sq.log10() > silence_thresh {
+                        self.raw_active_sum += mean_sq;
+                        self.raw_active_count += 1;
+                    }
+                    self.raw_block_sq = 0.0;
+                    self.raw_block_count = 0;
+                }
+            }
+
+            if let Some(m) = self.raw_meter.as_mut() {
+                let planes: [&[f32]; 2] = [
+                    &self.chunk_l[sub_pos..sub_end],
+                    &self.chunk_r[sub_pos..sub_end],
+                ];
+                if m.add_frames_planar_f32(&planes).is_err() {
+                    self.raw_meter = None;
+                }
+            }
+            self.total_frames = self.total_frames.saturating_add(take);
+            self.hop_accum += take;
+            if self.hop_accum == self.hop_frames {
+                self.hop_accum = 0;
+                if self.total_frames >= self.min_window_frames {
+                    if let Some(m) = self.raw_meter.as_ref() {
+                        if let Ok(momentary) = m.loudness_momentary() {
+                            if momentary.is_finite() {
+                                let center_t = (self.total_frames as f64 / sr_f - 0.200).max(0.0);
+                                self.trajectory.push((center_t, momentary));
+                            }
+                        }
+                    }
+                }
+            }
+            sub_pos = sub_end;
+        }
+    }
+
+    #[must_use]
+    pub fn finish(mut self) -> SessionAnalysis {
+        let silence_thresh = f64::from(SILENCE_THRESHOLD_DBFS);
+        if self.total_frames < self.block_frames && self.raw_block_count > 0 {
+            let mean_sq = self.raw_block_sq / self.raw_block_count as f64;
+            if mean_sq > 0.0 && 10.0 * mean_sq.log10() > silence_thresh {
+                self.raw_active_sum += mean_sq;
+                self.raw_active_count += 1;
+            }
+        }
+        if self.hop_accum > 0 && self.total_frames >= self.min_window_frames {
+            if let Some(m) = self.raw_meter.as_ref() {
+                if let Ok(momentary) = m.loudness_momentary() {
+                    if momentary.is_finite() {
+                        let center_t =
+                            (self.total_frames as f64 / f64::from(self.sample_rate) - 0.200)
+                                .max(0.0);
+                        self.trajectory.push((center_t, momentary));
+                    }
+                }
+            }
+        }
+
+        let stems: Vec<StemAnalysis> = self
+            .stems
+            .into_iter()
+            .map(|acc| {
+                acc.finish(
+                    self.block_frames,
+                    self.auto_gain_target_dbfs,
+                    self.tame_crest_threshold_db,
+                )
+            })
+            .collect();
+
+        let raw_sum_peak_dbfs = if self.raw_peak_lin <= 0.0 {
+            f32::NEG_INFINITY
+        } else {
+            20.0 * (f64::from(self.raw_peak_lin).max(EPS_FLOOR)).log10() as f32
+        };
+        let raw_sum_rms_dbfs = if self.raw_active_count == 0 {
+            f32::NEG_INFINITY
+        } else {
+            (10.0 * (self.raw_active_sum / self.raw_active_count as f64).log10()) as f32
+        };
+        let raw_sum_lufs = self
+            .raw_meter
+            .as_ref()
+            .and_then(|m| m.loudness_global().ok())
+            .map_or(f32::NEG_INFINITY, |v| v as f32);
+        let raw_sum_crest_factor_db =
+            if raw_sum_rms_dbfs.is_finite() && raw_sum_peak_dbfs.is_finite() {
+                (raw_sum_peak_dbfs - raw_sum_rms_dbfs).max(0.0)
+            } else {
+                0.0
+            };
+        let top_energy_timestamps_sec = select_top_energy_markers(
+            self.trajectory,
+            self.total_frames,
+            self.sample_rate,
+            self.fallback_max_e,
+            self.fallback_max_i,
+        );
+
+        SessionAnalysis {
+            stems,
+            raw_sum_lufs,
+            raw_sum_rms_dbfs,
+            raw_sum_peak_dbfs,
+            raw_sum_crest_factor_db,
+            top_energy_timestamps_sec,
+        }
     }
 }
 

@@ -705,12 +705,22 @@ impl Default for MetadataConfig {
     }
 }
 
+/// Top-level UI operating mode (`PLAYER` low-latency audition mixer vs. `MASTER` finalizing console).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiMode {
+    Player,
+    #[default]
+    Master,
+}
+
 /// Persisted UI preferences & MRU session history (`docs/SPECS.md` §5–6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     pub recent_sessions: Vec<PathBuf>,
     pub stems_drawer_open: bool,
+    pub mode: UiMode,
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
 }
@@ -720,6 +730,7 @@ impl Default for UiConfig {
         Self {
             recent_sessions: Vec::new(),
             stems_drawer_open: true,
+            mode: UiMode::Master,
             window_width: None,
             window_height: None,
         }

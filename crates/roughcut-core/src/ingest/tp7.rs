@@ -156,6 +156,475 @@ impl Tp7BundleSource {
             tracks,
         })
     }
+
+    pub(crate) fn open_stream(
+        &self,
+        options: &IngestOptions,
+    ) -> Result<Tp7ChunkReader, IngestError> {
+        let manifest = self.load_manifest()?;
+        let metadata = build_session_metadata(&manifest)?;
+        let tracks_probe = probe_manifest_tracks(&manifest, options);
+        let probe = SessionProbe {
+            source_path: self.bundle_dir.clone(),
+            source_kind: SourceKind::Tp7Bundle,
+            name: manifest_session_name(&manifest, &self.bundle_dir),
+            metadata,
+            tracks: tracks_probe,
+        };
+        let canonical_dir = self
+            .bundle_dir
+            .canonicalize()
+            .map_err(|source| IngestError::Io {
+                path: self.bundle_dir.clone(),
+                source,
+            })?;
+
+        let mut selected_pairs: Vec<&Tp7StereoPair> = manifest
+            .stereo_pairs
+            .iter()
+            .filter(|pair| options.include_silent || (pair.has_audio && is_present_pair(pair)))
+            .collect();
+        selected_pairs.sort_by_key(|p| p.pair_index);
+
+        if selected_pairs.is_empty() {
+            return Err(IngestError::EmptySession(self.bundle_dir.clone()));
+        }
+
+        let mut all_direct_seek = true;
+        let mut pair_readers = Vec::with_capacity(selected_pairs.len());
+        for pair in selected_pairs {
+            let is_odd_mono = pair.right_channel == pair.left_channel;
+            let Some(stem_filename) = pair.flac_filename.as_deref().filter(|s| !s.trim().is_empty())
+            else {
+                pair_readers.push(Tp7PairReader::Silent { is_odd_mono });
+                continue;
+            };
+            let stem_path = resolve_safe_stem_path(&canonical_dir, stem_filename)?;
+            let lower = stem_filename.to_ascii_lowercase();
+            if lower.ends_with(".wav.xz") || lower.ends_with(".xz") {
+                all_direct_seek = false;
+                let r = XzPairReader::open(&stem_path, &manifest)?;
+                pair_readers.push(Tp7PairReader::WavXz {
+                    is_odd_mono,
+                    reader: Box::new(r),
+                });
+            } else if lower.ends_with(".flac") {
+                let r = flac::StreamingFlacReader::open(&stem_path)?;
+                if r.info().sample_rate != manifest.sample_rate {
+                    return Err(IngestError::SampleRateMismatch {
+                        expected: manifest.sample_rate,
+                        found: r.info().sample_rate,
+                        path: stem_path,
+                    });
+                }
+                pair_readers.push(Tp7PairReader::Flac {
+                    is_odd_mono,
+                    reader: Box::new(r),
+                });
+            } else if lower.ends_with(".wav") || lower.ends_with(".rf64") {
+                let r = crate::ingest::wav::WavChunkReader::open(
+                    &stem_path,
+                    crate::ingest::ChannelGrouping::IndividualMono,
+                )?;
+                let sr = crate::ingest::stream::MultitrackChunkReader::probe(&r)
+                    .metadata
+                    .sample_rate;
+                if sr != manifest.sample_rate {
+                    return Err(IngestError::SampleRateMismatch {
+                        expected: manifest.sample_rate,
+                        found: sr,
+                        path: stem_path,
+                    });
+                }
+                pair_readers.push(Tp7PairReader::Wav {
+                    is_odd_mono,
+                    reader: Box::new(r),
+                });
+            } else {
+                return Err(IngestError::InvalidManifest(format!(
+                    "unsupported stem payload extension '{stem_filename}'"
+                )));
+            }
+        }
+
+        Ok(Tp7ChunkReader {
+            probe,
+            total_frames: manifest.num_frames,
+            supports_direct_seek: all_direct_seek,
+            pairs: pair_readers,
+            current_frame: 0,
+        })
+    }
+}
+
+/// Chunked streaming reader for `.tp7/` bundles (`.flac` direct seek, `.wav.xz` sequential).
+pub struct Tp7ChunkReader {
+    probe: SessionProbe,
+    total_frames: usize,
+    supports_direct_seek: bool,
+    pairs: Vec<Tp7PairReader>,
+    current_frame: usize,
+}
+
+enum Tp7PairReader {
+    Silent {
+        is_odd_mono: bool,
+    },
+    Flac {
+        is_odd_mono: bool,
+        reader: Box<flac::StreamingFlacReader>,
+    },
+    Wav {
+        is_odd_mono: bool,
+        reader: Box<crate::ingest::wav::WavChunkReader>,
+    },
+    WavXz {
+        is_odd_mono: bool,
+        reader: Box<XzPairReader>,
+    },
+}
+
+struct XzPairReader {
+    path: PathBuf,
+    hdr: riff::WavHeaderInfo,
+    #[cfg(feature = "native-lzma")]
+    decoder: xz2::read::XzDecoder<BufReader<File>>,
+    #[cfg(not(feature = "native-lzma"))]
+    channels: Vec<Vec<f32>>,
+    current_frame: usize,
+    #[cfg(feature = "native-lzma")]
+    raw_buf: Vec<u8>,
+}
+
+impl XzPairReader {
+    #[cfg(feature = "native-lzma")]
+    fn open_xz_at_data(
+        path: &Path,
+        expected_sr: u32,
+    ) -> Result<(riff::WavHeaderInfo, xz2::read::XzDecoder<BufReader<File>>), IngestError> {
+        let file = File::open(path).map_err(|source| IngestError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut decoder = xz2::read::XzDecoder::new(BufReader::new(file));
+        let mut header_buf = Vec::with_capacity(4096);
+        let mut scratch = [0u8; 4096];
+        let hdr = loop {
+            let n = decoder
+                .read(&mut scratch)
+                .map_err(|e| IngestError::LzmaDecode(format!("xz2 header read failed: {e}")))?;
+            if n == 0 {
+                return Err(IngestError::InvalidRiff(
+                    "unexpected EOF reading .wav.xz header".to_owned(),
+                ));
+            }
+            header_buf.extend_from_slice(&scratch[..n]);
+            if let Ok((Some(hdr), _)) = riff::parse_riff_header_slice(&header_buf) {
+                break hdr;
+            }
+            if header_buf.len() > MAX_RIFF_SLICE_BYTES {
+                return Err(IngestError::InvalidRiff(
+                    ".wav.xz header exceeds safety limit".to_owned(),
+                ));
+            }
+        };
+        if hdr.sample_rate != expected_sr {
+            return Err(IngestError::SampleRateMismatch {
+                expected: expected_sr,
+                found: hdr.sample_rate,
+                path: path.to_path_buf(),
+            });
+        }
+        // Any bytes already read past `data_offset` live inside `header_buf` — simplest
+        // rock-solid path is reopening and skipping exact `hdr.data_offset` bytes.
+        let reopen = File::open(path).map_err(|source| IngestError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut stream = xz2::read::XzDecoder::new(BufReader::new(reopen));
+        crate::ingest::stream::skip_bytes_streaming(&mut stream, hdr.data_offset, |e| {
+            IngestError::LzmaDecode(format!("xz2 seek-to-data failed: {e}"))
+        })?;
+        Ok((hdr, stream))
+    }
+
+    fn open(path: &Path, manifest: &Tp7Manifest) -> Result<Self, IngestError> {
+        #[cfg(feature = "native-lzma")]
+        {
+            let (hdr, decoder) = Self::open_xz_at_data(path, manifest.sample_rate)?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                hdr,
+                decoder,
+                current_frame: 0,
+                raw_buf: Vec::new(),
+            })
+        }
+        #[cfg(not(feature = "native-lzma"))]
+        {
+            let (sr, channels) = decode_wav_xz_in_memory(path, manifest)?;
+            if sr != manifest.sample_rate {
+                return Err(IngestError::SampleRateMismatch {
+                    expected: manifest.sample_rate,
+                    found: sr,
+                    path: path.to_path_buf(),
+                });
+            }
+            let num_frames = channels.iter().map(Vec::len).max().unwrap_or(0);
+            let hdr = riff::WavHeaderInfo {
+                is_rf64: false,
+                audio_format: riff::WAVE_FORMAT_PCM,
+                num_channels: channels.len() as u16,
+                sample_rate: sr,
+                bit_depth: manifest.bit_depth,
+                block_align: 0,
+                data_offset: 0,
+                data_size: 0,
+                num_frames,
+                is_float: false,
+                file_size: 0,
+            };
+            Ok(Self {
+                path: path.to_path_buf(),
+                hdr,
+                channels,
+                current_frame: 0,
+            })
+        }
+    }
+
+    fn read_frames(&mut self, max_frames: usize, is_odd_mono: bool) -> Result<StemChannels, IngestError> {
+        #[cfg(feature = "native-lzma")]
+        {
+            let num_ch = usize::from(self.hdr.num_channels).max(1);
+            let bps = usize::from(self.hdr.bit_depth / 8).max(1);
+            let frame_bytes = num_ch * bps;
+            let want_frames = max_frames.min(self.hdr.num_frames.saturating_sub(self.current_frame));
+            let want_bytes = want_frames * frame_bytes;
+            if self.raw_buf.len() < want_bytes {
+                self.raw_buf.resize(want_bytes, 0);
+            }
+            let mut filled = 0usize;
+            while filled < want_bytes {
+                match self.decoder.read(&mut self.raw_buf[filled..want_bytes]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(IngestError::LzmaDecode(format!("xz2 read failed: {e}")));
+                    }
+                }
+            }
+            let complete = filled / frame_bytes;
+            let mut channels: Vec<Vec<f32>> =
+                (0..num_ch).map(|_| Vec::with_capacity(complete)).collect();
+            wav::deinterleave_pcm_bytes(
+                &self.raw_buf[..complete * frame_bytes],
+                num_ch,
+                self.hdr.bit_depth,
+                self.hdr.is_float,
+                &mut channels,
+            )?;
+            self.current_frame += complete;
+            if is_odd_mono || channels.len() == 1 {
+                let mut m = channels.remove(0);
+                m.resize(max_frames, 0.0);
+                Ok(StemChannels::Mono(m))
+            } else {
+                let mut r = channels.remove(1);
+                let mut l = channels.remove(0);
+                l.resize(max_frames, 0.0);
+                r.resize(max_frames, 0.0);
+                Ok(StemChannels::Stereo([l, r]))
+            }
+        }
+        #[cfg(not(feature = "native-lzma"))]
+        {
+            let start = self.current_frame;
+            let end = (start + max_frames).min(self.hdr.num_frames);
+            self.current_frame = end;
+            let _ = &self.path;
+            if is_odd_mono || self.channels.len() == 1 {
+                let mut m = vec![0.0_f32; max_frames];
+                if let Some(src) = self.channels.first() {
+                    if start < src.len() {
+                        let ce = end.min(src.len());
+                        m[..ce - start].copy_from_slice(&src[start..ce]);
+                    }
+                }
+                Ok(StemChannels::Mono(m))
+            } else {
+                let mut l = vec![0.0_f32; max_frames];
+                let mut r = vec![0.0_f32; max_frames];
+                if let Some(src_l) = self.channels.first() {
+                    if start < src_l.len() {
+                        let ce = end.min(src_l.len());
+                        l[..ce - start].copy_from_slice(&src_l[start..ce]);
+                    }
+                }
+                if let Some(src_r) = self.channels.get(1) {
+                    if start < src_r.len() {
+                        let ce = end.min(src_r.len());
+                        r[..ce - start].copy_from_slice(&src_r[start..ce]);
+                    }
+                }
+                Ok(StemChannels::Stereo([l, r]))
+            }
+        }
+    }
+
+    fn seek_frame(&mut self, target_frame: usize) -> Result<(), IngestError> {
+        let clamped = target_frame.min(self.hdr.num_frames);
+        #[cfg(feature = "native-lzma")]
+        {
+            let num_ch = u64::from(self.hdr.num_channels.max(1));
+            let bps = u64::from((self.hdr.bit_depth / 8).max(1));
+            let frame_bytes = num_ch * bps;
+            if clamped < self.current_frame {
+                let reopen = File::open(&self.path).map_err(|source| IngestError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+                let mut stream = xz2::read::XzDecoder::new(BufReader::new(reopen));
+                let skip = self
+                    .hdr
+                    .data_offset
+                    .saturating_add((clamped as u64).saturating_mul(frame_bytes));
+                crate::ingest::stream::skip_bytes_streaming(&mut stream, skip, |e| {
+                    IngestError::LzmaDecode(format!("xz2 restart-seek failed: {e}"))
+                })?;
+                self.decoder = stream;
+                self.current_frame = clamped;
+            } else if clamped > self.current_frame {
+                let skip = ((clamped - self.current_frame) as u64).saturating_mul(frame_bytes);
+                crate::ingest::stream::skip_bytes_streaming(&mut self.decoder, skip, |e| {
+                    IngestError::LzmaDecode(format!("xz2 forward-skip failed: {e}"))
+                })?;
+                self.current_frame = clamped;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "native-lzma"))]
+        {
+            self.current_frame = clamped;
+            Ok(())
+        }
+    }
+}
+
+impl crate::ingest::stream::MultitrackChunkReader for Tp7ChunkReader {
+    fn probe(&self) -> &SessionProbe {
+        &self.probe
+    }
+
+    fn supports_direct_seek(&self) -> bool {
+        self.supports_direct_seek
+    }
+
+    fn current_frame(&self) -> usize {
+        self.current_frame
+    }
+
+    fn read_chunk(
+        &mut self,
+        max_frames: usize,
+    ) -> Result<Option<crate::ingest::stream::AudioChunk>, IngestError> {
+        if max_frames == 0 || self.current_frame >= self.total_frames {
+            return Ok(None);
+        }
+        let start_frame = self.current_frame;
+        let len = max_frames.min(self.total_frames - start_frame);
+        let mut tracks = Vec::with_capacity(self.pairs.len());
+
+        for pair in &mut self.pairs {
+            match pair {
+                Tp7PairReader::Silent { is_odd_mono } => {
+                    if *is_odd_mono {
+                        tracks.push(StemChannels::Mono(vec![0.0; len]));
+                    } else {
+                        tracks.push(StemChannels::Stereo([vec![0.0; len], vec![0.0; len]]));
+                    }
+                }
+                Tp7PairReader::Flac {
+                    is_odd_mono,
+                    reader,
+                } => {
+                    let ch_count = reader.channels();
+                    let mut bufs: Vec<Vec<f32>> =
+                        (0..ch_count).map(|_| Vec::with_capacity(len)).collect();
+                    let _ = reader.read_frames(len, &mut bufs)?;
+                    if *is_odd_mono || ch_count == 1 {
+                        let mut m = bufs.remove(0);
+                        m.resize(len, 0.0);
+                        tracks.push(StemChannels::Mono(m));
+                    } else {
+                        let mut r = bufs.remove(1);
+                        let mut l = bufs.remove(0);
+                        l.resize(len, 0.0);
+                        r.resize(len, 0.0);
+                        tracks.push(StemChannels::Stereo([l, r]));
+                    }
+                }
+                Tp7PairReader::Wav {
+                    is_odd_mono,
+                    reader,
+                } => {
+                    let ch_opt =
+                        crate::ingest::stream::MultitrackChunkReader::read_chunk(&mut **reader, len)?;
+                    if let Some(chunk) = ch_opt {
+                        let mut iter = chunk.tracks.into_iter().map(|s| match s {
+                            StemChannels::Mono(v) => v,
+                            StemChannels::Stereo([l, _]) => l,
+                        });
+                        if *is_odd_mono {
+                            let mut m = iter.next().unwrap_or_default();
+                            m.resize(len, 0.0);
+                            tracks.push(StemChannels::Mono(m));
+                        } else {
+                            let mut l = iter.next().unwrap_or_default();
+                            let mut r = iter.next().unwrap_or_else(|| l.clone());
+                            l.resize(len, 0.0);
+                            r.resize(len, 0.0);
+                            tracks.push(StemChannels::Stereo([l, r]));
+                        }
+                    } else if *is_odd_mono {
+                        tracks.push(StemChannels::Mono(vec![0.0; len]));
+                    } else {
+                        tracks.push(StemChannels::Stereo([vec![0.0; len], vec![0.0; len]]));
+                    }
+                }
+                Tp7PairReader::WavXz {
+                    is_odd_mono,
+                    reader,
+                } => {
+                    tracks.push(reader.read_frames(len, *is_odd_mono)?);
+                }
+            }
+        }
+
+        self.current_frame += len;
+        Ok(Some(crate::ingest::stream::AudioChunk {
+            start_frame,
+            num_frames: len,
+            tracks,
+        }))
+    }
+
+    fn seek_frame(&mut self, target_frame: usize) -> Result<(), IngestError> {
+        let clamped = target_frame.min(self.total_frames);
+        for pair in &mut self.pairs {
+            match pair {
+                Tp7PairReader::Silent { .. } => {}
+                Tp7PairReader::Flac { reader, .. } => reader.seek_frame(clamped)?,
+                Tp7PairReader::Wav { reader, .. } => {
+                    crate::ingest::stream::MultitrackChunkReader::seek_frame(&mut **reader, clamped)?;
+                }
+                Tp7PairReader::WavXz { reader, .. } => reader.seek_frame(clamped)?,
+            }
+        }
+        self.current_frame = clamped;
+        Ok(())
+    }
 }
 
 impl MultitrackSource for Tp7BundleSource {

@@ -15,7 +15,9 @@ pub mod primitives;
 mod tests;
 
 pub use ab_bypass::{match_dry_buffer_to_wet_lufs, LoudnessMatchedBypass};
-pub use analysis::{analyze_session, analyze_stem, SessionAnalysis, StemAnalysis};
+pub use analysis::{
+    analyze_session, analyze_stem, SessionAnalysis, StemAnalysis, StreamingSessionAnalyzer,
+};
 pub use calibrate::{
     calc_auto_calibrate_gain, calc_auto_calibrate_gain_db,
     calc_auto_calibrate_gain_db_with_params, flavor_calibration_constants,
@@ -33,8 +35,8 @@ pub use master_macros::{
 pub use pipeline::{
     prepare_session, prepare_session_owned, prepare_session_owned_with_progress,
     prepare_session_with_progress, process_prepared_session, process_session,
-    process_session_with_progress, render_master_bus, render_master_bus_streaming_with_progress,
-    render_master_bus_with_progress, MasterBusProcessor, MasterBusRender, PipelineOptions,
+    process_session_with_progress, render_master_bus, render_master_bus_from_reader_with_progress,
+    render_master_bus_streaming_with_progress, render_master_bus_with_progress, MasterBusProcessor, MasterBusRender, PipelineOptions,
     PipelineOutput, PreparedSession,
 };
 pub use precondition::{
@@ -42,12 +44,15 @@ pub use precondition::{
     AutoPeakTamer, ChannelPreconditioner, PreconditionedStem,
 };
 pub use preview::{
-    compute_live_calibration, compute_processed_waveform_overview,
+    compute_live_calibration, compute_live_calibration_from_reader,
+    compute_processed_waveform_overview,
+    compute_processed_waveform_overview_from_reader_streaming,
     compute_processed_waveform_overview_streaming, compute_raw_waveform_overview,
     find_stem_analysis, flavor_engine_from_index, flavor_engine_index,
     live_track_params_from_resolved, LiveCalibrationTable, LiveChannelStrip,
-    LivePreviewFrameParams, LiveTrackParams, PreviewDspGraph, PreviewTelemetrySnapshot,
-    StereoCubicResampler, WaveformBin, WaveformOverview,
+    LivePreviewFrameParams, LiveTrackParams, ModeCrossfader, PreviewDspGraph,
+    PreviewTelemetrySnapshot, ProgressiveWaveformBuilder, StereoCubicResampler, WaveformBin,
+    WaveformOverview,
 };
 pub use primitives::{
     db_to_lin, db_to_lin_f32, flush_subnormal, lin_to_db, one_pole_coeff,

@@ -4,15 +4,16 @@ use roughcut_core::config::{
     ConfigStore, ExportConfig, ExportFormat, ExportOverrides, FlavorEngine, FlavorProfile,
     GlobalConfig, MacroOverrides, MacroSettings, MetadataOverrides, ResolvedConfig,
     ResolvedMetadataConfig, ResolvedTrackConfig, SessionSidecar, SetupProfile, TrackOverride,
+    UiMode,
 };
 use roughcut_core::dsp::{
     LiveCalibrationTable, LiveTrackParams, SessionAnalysis, WaveformOverview,
 };
 use roughcut_core::export::ExportReport;
-use roughcut_core::ingest::{MultitrackSession, SessionProbe, SourceKind, StemChannels};
+use roughcut_core::ingest::{MultitrackSession, SessionProbe, SourceKind};
 use roughcut_core::progress::ProgressEvent;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -32,6 +33,9 @@ pub struct TrackUiState {
     pub tame: bool,
     pub mute: bool,
     pub solo: bool,
+    /// `true` once explicitly set by a Setup Profile, session sidecar, or manual user edit;
+    /// prevents `.tp7/` provisional values or async Pass 1 reconciliation from overwriting it.
+    pub user_touched: bool,
 }
 
 /// Export workflow phase displayed in the bottom-bar render cluster.
@@ -61,10 +65,10 @@ pub struct RecentSessionMeta {
 /// Loaded multitrack session buffers, analysis, waveforms, and per-track UI state.
 #[derive(Debug, Clone)]
 pub struct LoadedSessionState {
-    pub session: Arc<MultitrackSession>,
+    pub session: Option<Arc<MultitrackSession>>,
     pub probe: SessionProbe,
     pub size_bytes: u64,
-    pub analysis: SessionAnalysis,
+    pub analysis: Option<SessionAnalysis>,
     pub sidecar_path: PathBuf,
     pub has_sidecar: bool,
     pub sidecar_metadata: MetadataOverrides,
@@ -76,6 +80,44 @@ pub struct LoadedSessionState {
     pub loop_range: Option<(usize, usize)>,
     pub loop_enabled: bool,
     pub peak1_frame: usize,
+    pub supports_direct_seek: bool,
+    pub decoded_watermark_frames: usize,
+    pub is_ram_promoted: bool,
+}
+
+impl LoadedSessionState {
+    #[must_use]
+    pub fn total_frames(&self) -> usize {
+        if let Some(sess) = &self.session {
+            sess.tracks
+                .iter()
+                .map(|t| t.audio.len())
+                .max()
+                .unwrap_or(sess.metadata.num_frames)
+        } else {
+            self.probe.metadata.num_frames
+        }
+    }
+
+    #[must_use]
+    pub fn sample_rate(&self) -> u32 {
+        self.session
+            .as_ref()
+            .map_or(self.probe.metadata.sample_rate, |s| s.metadata.sample_rate)
+            .max(1)
+    }
+
+    #[must_use]
+    pub fn source_path(&self) -> &Path {
+        self.session
+            .as_ref()
+            .map_or(self.probe.source_path.as_path(), |s| s.source_path.as_path())
+    }
+
+    #[must_use]
+    pub const fn is_analysis_ready(&self) -> bool {
+        self.analysis.is_some()
+    }
 }
 
 /// Effect of applying a [`SetupProfile`] onto active processing state and any loaded session.
@@ -110,13 +152,11 @@ pub struct AppState {
     pub export_config: ExportConfig,
 
     // UI chrome state
+    pub ui_mode: UiMode,
     pub stems_drawer_open: bool,
     pub session: Option<LoadedSessionState>,
     pub loading_path: Option<PathBuf>,
     pub loading_progress: Option<ProgressEvent>,
-    pub loading_probe: Option<SessionProbe>,
-    pub loading_size_bytes: Option<u64>,
-    pub loading_analysis: Option<SessionAnalysis>,
     pub recent_meta: HashMap<PathBuf, RecentSessionMeta>,
     pub export_state: ExportUiState,
     pub status_toast: Option<(String, bool)>,
@@ -151,6 +191,7 @@ impl AppState {
             tame_crest_threshold_db: global_config.defaults.tame_crest_threshold_db,
             include_silent_tracks: global_config.defaults.include_silent_tracks,
             export_config: global_config.export.clone(),
+            ui_mode: global_config.ui.mode,
             stems_drawer_open: global_config.ui.stems_drawer_open,
             available_setups: Vec::new(),
             available_flavors: Vec::new(),
@@ -158,9 +199,6 @@ impl AppState {
             session: None,
             loading_path: None,
             loading_progress: None,
-            loading_probe: None,
-            loading_size_bytes: None,
-            loading_analysis: None,
             recent_meta: HashMap::new(),
             export_state: ExportUiState::Idle,
             status_toast: None,
@@ -175,132 +213,122 @@ impl AppState {
         self.available_flavors = self.store.list_flavors().unwrap_or_default();
     }
 
-    /// Installs a freshly loaded session bundle and returns the initial Peak #1 frame index.
+    /// Initializes a live streaming [`LoadedSessionState`] immediately from a header-only probe
+    /// (before Pass 1 analysis or RAM promotion finishes), respecting `user_touched` precedence.
     #[allow(clippy::too_many_arguments)]
-    pub fn load_session_bundle(
+    pub fn apply_probed_session(
         &mut self,
-        session: Arc<MultitrackSession>,
         probe: SessionProbe,
         size_bytes: u64,
-        analysis: SessionAnalysis,
-        resolved: ResolvedConfig,
         sidecar_path: PathBuf,
         has_sidecar: bool,
         sidecar_metadata: MetadataOverrides,
-        raw_waveform: WaveformOverview,
-        calibration: LiveCalibrationTable,
-    ) -> usize {
-        self.flavor_engine = resolved.flavor_engine;
-        self.active_flavor_preset = if resolved.flavor_name != resolved.flavor_engine.id()
-            && self.store.load_flavor(&resolved.flavor_name).is_ok()
-        {
-            Some(resolved.flavor_name.clone())
-        } else {
-            None
-        };
-        self.active_setup = resolved.setup_name.clone();
-        self.macros = resolved.macros.clamped();
-        self.auto_gain_target_dbfs = resolved.auto_gain_target_dbfs;
-        self.subsonic_hpf_hz = resolved.subsonic_hpf_hz;
-        self.tame_crest_threshold_db = resolved.tame_crest_threshold_db;
-        self.include_silent_tracks = resolved.include_silent_tracks;
-        self.export_config = resolved.export.clone();
+        provisional_auto_trims: &[f32],
+        provisional_tames: &[bool],
+        resolved_config: ResolvedConfig,
+        supports_direct_seek: bool,
+        explicit_user_touched: &[bool],
+    ) {
+        self.refresh_profile_lists();
+        self.flavor_engine = resolved_config.flavor_engine;
+        self.active_flavor_preset = (!resolved_config.flavor_name.is_empty()
+            && self
+                .available_flavors
+                .iter()
+                .any(|f| f == &resolved_config.flavor_name))
+        .then_some(resolved_config.flavor_name);
+        self.active_setup = resolved_config.setup_name;
+        self.macros = resolved_config.macros.clamped();
+        self.auto_gain_target_dbfs = resolved_config.auto_gain_target_dbfs;
+        self.subsonic_hpf_hz = resolved_config.subsonic_hpf_hz;
+        self.tame_crest_threshold_db = resolved_config.tame_crest_threshold_db;
+        self.include_silent_tracks = resolved_config.include_silent_tracks;
+        self.export_config = resolved_config.export;
 
-        let tracks = session
+        let tracks: Vec<TrackUiState> = probe
             .tracks
             .iter()
             .enumerate()
-            .map(|(idx, track)| {
-                let stem_analysis = analysis
-                    .stems
-                    .get(idx)
-                    .filter(|s| s.track_index == track.track_index)
-                    .or_else(|| {
-                        analysis
-                            .stems
-                            .iter()
-                            .find(|s| s.track_index == track.track_index)
-                    });
-                let cfg = resolved.tracks.get(&track.track_index);
-                let is_stereo = matches!(track.audio, StemChannels::Stereo(_));
-                let is_silent = stem_analysis.map_or(track.is_silent, |a| a.is_silent);
+            .map(|(i, tp)| {
+                let cfg = resolved_config.tracks.get(&tp.track_index);
+                let is_silent = tp.is_silent.unwrap_or(false);
+                let touched = explicit_user_touched.get(i).copied().unwrap_or(false);
                 let auto_trim_db = if is_silent {
                     0.0
                 } else {
-                    stem_analysis.map_or(0.0, |a| a.auto_trim_db)
+                    provisional_auto_trims.get(i).copied().unwrap_or(0.0)
                 };
-                let crest_factor_db = stem_analysis.map_or(0.0, |a| a.crest_factor_db);
-                let gated_rms_dbfs =
-                    stem_analysis.map_or(f32::NEG_INFINITY, |a| a.gated_rms_dbfs);
-                let auto_tame_recommended =
-                    !is_silent && stem_analysis.is_some_and(|a| a.auto_tame_recommended);
-
+                let auto_tame_recommended = !is_silent
+                    && provisional_tames.get(i).copied().unwrap_or(false);
+                let crest_factor_db = match (tp.peak_dbfs, tp.rms_dbfs) {
+                    (Some(p), Some(r)) if p.is_finite() && r.is_finite() => (p - r).max(0.0),
+                    _ => 0.0,
+                };
                 TrackUiState {
-                    track_index: track.track_index,
+                    track_index: tp.track_index,
                     name: cfg
                         .and_then(|c| c.label.clone())
-                        .unwrap_or_else(|| track.name.clone()),
-                    is_stereo,
+                        .unwrap_or_else(|| tp.name.clone()),
+                    is_stereo: tp.is_stereo,
                     is_silent,
                     auto_trim_db,
                     crest_factor_db,
-                    gated_rms_dbfs,
+                    gated_rms_dbfs: tp.rms_dbfs.unwrap_or(f32::NEG_INFINITY),
                     auto_tame_recommended,
                     trim_db: cfg.map_or(0.0, |c| c.trim_db),
                     pan: cfg.map_or(0.0, |c| c.pan),
                     tame: if is_silent {
                         false
-                    } else {
+                    } else if touched {
                         cfg.and_then(|c| c.tame).unwrap_or(auto_tame_recommended)
+                    } else {
+                        auto_tame_recommended
                     },
                     mute: cfg.is_some_and(|c| c.mute),
                     solo: cfg.is_some_and(|c| c.solo),
+                    user_touched: touched,
                 }
             })
             .collect();
 
-        let total_frames = raw_waveform.total_frames;
-        let sample_rate = session.metadata.sample_rate.max(1);
-        let peak1_frame = if total_frames == 0 {
-            0
-        } else {
-            analysis
-                .top_energy_timestamps_sec
-                .first()
-                .copied()
-                .filter(|s| s.is_finite() && *s >= 0.0)
-                .map_or(0, |sec| {
-                    ((sec * f64::from(sample_rate)).round() as usize)
-                        .min(total_frames.saturating_sub(1))
-                })
+        let total_frames = probe.metadata.num_frames;
+        let sample_rate = probe.metadata.sample_rate.max(1);
+        let raw_waveform = WaveformOverview {
+            bins: Vec::new(),
+            left_bins: Vec::new(),
+            right_bins: Vec::new(),
+            total_frames,
+            sample_rate,
         };
 
         self.session = Some(LoadedSessionState {
-            session,
+            session: None,
             probe,
             size_bytes,
-            analysis,
+            analysis: None,
             sidecar_path,
             has_sidecar,
             sidecar_metadata,
             raw_waveform,
             processed_waveform: None,
             processed_waveform_ready_bins: 0,
-            calibration,
+            calibration: LiveCalibrationTable::default(),
             tracks,
             loop_range: None,
             loop_enabled: false,
-            peak1_frame,
+            peak1_frame: 0,
+            supports_direct_seek,
+            decoded_watermark_frames: 0,
+            is_ram_promoted: false,
         });
         self.loading_path = None;
         self.loading_progress = None;
-        self.loading_probe = None;
-        self.loading_size_bytes = None;
-        self.loading_analysis = None;
         self.export_state = ExportUiState::Idle;
-        self.refresh_profile_lists();
+    }
 
-        peak1_frame
+    /// Persists the current `global_config` (including `ui.mode`) cleanly to disk.
+    pub fn save_global_config(&self) {
+        let _ = self.store.save_global(&self.global_config);
     }
 
     /// Format-aware preview True-Peak ceiling (`-1.5 dBTP` when lossy-only, else `-1.0 dBTP`).
@@ -388,57 +416,89 @@ impl AppState {
             || (self.tame_crest_threshold_db - prev_tame).abs() > 1e-5;
 
         if needs_reanalyze {
-            let new_analysis = {
-                let sess = self.session.as_ref().expect("session checked above");
-                roughcut_core::dsp::analyze_session(
-                    &sess.session,
-                    self.auto_gain_target_dbfs,
-                    self.tame_crest_threshold_db,
-                )
-            };
-            if let Some(sess) = &mut self.session {
-                for (idx, track) in sess.tracks.iter_mut().enumerate() {
-                    let stem_analysis = roughcut_core::dsp::find_stem_analysis(
-                        &new_analysis,
-                        idx,
-                        track.track_index,
-                    );
-                    let raw_silent = sess.session.tracks.get(idx).is_some_and(|t| t.is_silent);
-                    let is_silent = stem_analysis.map_or(raw_silent, |a| a.is_silent);
-                    track.is_silent = is_silent;
-                    track.auto_trim_db = if is_silent {
-                        0.0
-                    } else {
-                        stem_analysis.map_or(0.0, |a| a.auto_trim_db)
-                    };
-                    track.crest_factor_db = stem_analysis.map_or(0.0, |a| a.crest_factor_db);
-                    track.gated_rms_dbfs =
-                        stem_analysis.map_or(f32::NEG_INFINITY, |a| a.gated_rms_dbfs);
-                    track.auto_tame_recommended =
-                        !is_silent && stem_analysis.is_some_and(|a| a.auto_tame_recommended);
-
-                    let raw_name = sess.session.tracks.get(idx).map(|t| t.name.as_str());
-                    apply_setup_track_overrides(track, raw_name, setup.as_ref());
+            let has_ram = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.session.is_some());
+            if !has_ram {
+                if let Some(sess) = &mut self.session {
+                    for (idx, track) in sess.tracks.iter_mut().enumerate() {
+                        let raw_name = sess.probe.tracks.get(idx).map(|t| t.name.as_str());
+                        apply_setup_track_overrides(track, raw_name, setup.as_ref());
+                    }
                 }
-                sess.analysis = new_analysis;
+                return Ok(SetupApplyEffect::ReloadSession);
             }
-            let track_map = self.resolved_track_map(false);
-            if let Some(sess) = &mut self.session {
-                sess.calibration = roughcut_core::dsp::compute_live_calibration(
-                    &sess.session,
-                    &sess.analysis,
-                    &track_map,
-                    self.subsonic_hpf_hz,
-                    self.export_config.target_lufs,
-                    true,
-                );
+            let new_analysis_opt = {
+                let sess = self.session.as_ref().expect("session checked above");
+                sess.session.as_ref().map(|arc| {
+                    roughcut_core::dsp::analyze_session(
+                        arc,
+                        self.auto_gain_target_dbfs,
+                        self.tame_crest_threshold_db,
+                    )
+                })
+            };
+            if let Some(new_analysis) = new_analysis_opt {
+                if let Some(sess) = &mut self.session {
+                    for (idx, track) in sess.tracks.iter_mut().enumerate() {
+                        let stem_analysis = roughcut_core::dsp::find_stem_analysis(
+                            &new_analysis,
+                            idx,
+                            track.track_index,
+                        );
+                        let raw_silent = sess
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.tracks.get(idx))
+                            .is_some_and(|t| t.is_silent);
+                        let is_silent = stem_analysis.map_or(raw_silent, |a| a.is_silent);
+                        track.is_silent = is_silent;
+                        track.auto_trim_db = if is_silent {
+                            0.0
+                        } else {
+                            stem_analysis.map_or(0.0, |a| a.auto_trim_db)
+                        };
+                        track.crest_factor_db = stem_analysis.map_or(0.0, |a| a.crest_factor_db);
+                        track.gated_rms_dbfs =
+                            stem_analysis.map_or(f32::NEG_INFINITY, |a| a.gated_rms_dbfs);
+                        track.auto_tame_recommended =
+                            !is_silent && stem_analysis.is_some_and(|a| a.auto_tame_recommended);
+
+                        let raw_name = sess
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.tracks.get(idx))
+                            .map(|t| t.name.as_str());
+                        apply_setup_track_overrides(track, raw_name, setup.as_ref());
+                    }
+                    sess.analysis = Some(new_analysis);
+                }
+                let track_map = self.resolved_track_map(false);
+                if let Some(sess) = &mut self.session {
+                    if let (Some(arc), Some(an)) = (&sess.session, &sess.analysis) {
+                        sess.calibration = roughcut_core::dsp::compute_live_calibration(
+                            arc,
+                            an,
+                            &track_map,
+                            self.subsonic_hpf_hz,
+                            self.export_config.target_lufs,
+                            true,
+                        );
+                    }
+                }
             }
             return Ok(SetupApplyEffect::ReanalyzePass1);
         }
 
         if let Some(sess) = &mut self.session {
             for (idx, track) in sess.tracks.iter_mut().enumerate() {
-                let raw_name = sess.session.tracks.get(idx).map(|t| t.name.as_str());
+                let raw_name = sess
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.tracks.get(idx))
+                    .map(|t| t.name.as_str())
+                    .or_else(|| sess.probe.tracks.get(idx).map(|t| t.name.as_str()));
                 apply_setup_track_overrides(track, raw_name, setup.as_ref());
             }
         }
@@ -505,10 +565,12 @@ impl AppState {
             .active_flavor_preset
             .clone()
             .unwrap_or_else(|| self.flavor_engine.id().to_owned());
-        let session_bpm = self
-            .session
-            .as_ref()
-            .and_then(|s| s.session.metadata.bpm_acid.or(s.session.metadata.bpm_detected));
+        let session_bpm = self.session.as_ref().and_then(|s| {
+            s.session
+                .as_ref()
+                .and_then(|arc| arc.metadata.bpm_acid.or(arc.metadata.bpm_detected))
+                .or(s.probe.metadata.bpm_acid.or(s.probe.metadata.bpm_detected))
+        });
         let meta_ov = self.session.as_ref().map(|s| &s.sidecar_metadata);
 
         let resolved = ResolvedConfig {
@@ -706,12 +768,14 @@ fn apply_setup_track_overrides(
             }
             if let Some(trim_db) = ov.trim_db {
                 track.trim_db = trim_db;
+                track.user_touched = true;
             }
             if let Some(pan) = ov.pan {
                 track.pan = pan;
             }
             if let Some(tame) = ov.tame {
                 track.tame = if track.is_silent { false } else { tame };
+                track.user_touched = true;
             }
             if let Some(mute) = ov.mute {
                 track.mute = mute;
@@ -726,6 +790,7 @@ fn apply_setup_track_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roughcut_core::ingest::StemChannels;
     use roughcut_core::dsp::{WaveformBin, WaveformOverview};
     use roughcut_core::ingest::{SessionMetadata, SourceKind, StemTrack, TrackProbe};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -876,18 +941,25 @@ mod tests {
             total_frames: 1024,
             sample_rate: 48_000,
         };
-        state.load_session_bundle(
-            session,
+        let n_tracks = probe.tracks.len();
+        state.apply_probed_session(
             probe,
             0,
-            analysis,
-            resolved,
             dir.join("test.roughcut.toml"),
             false,
             MetadataOverrides::default(),
-            raw_wf,
-            LiveCalibrationTable::default(),
+            &vec![0.0; n_tracks],
+            &vec![false; n_tracks],
+            resolved,
+            true,
+            &vec![false; n_tracks],
         );
+        if let Some(s) = &mut state.session {
+            s.session = Some(session);
+            s.analysis = Some(analysis);
+            s.raw_waveform = raw_wf;
+            s.is_ram_promoted = true;
+        }
         assert!(!state.any_solo_active());
         {
             let sess = state.session.as_mut().expect("session");
@@ -914,18 +986,26 @@ mod tests {
             total_frames: 1024,
             sample_rate: 48_000,
         };
-        state.load_session_bundle(
-            session,
+        let n_tracks = probe.tracks.len();
+        let prov_trims: Vec<f32> = analysis.stems.iter().map(|s| s.auto_trim_db).collect();
+        state.apply_probed_session(
             probe,
             0,
-            analysis,
-            initial_resolved,
             dir.join("test.roughcut.toml"),
             false,
             MetadataOverrides::default(),
-            raw_wf,
-            LiveCalibrationTable::default(),
+            &prov_trims,
+            &vec![false; n_tracks],
+            initial_resolved,
+            true,
+            &vec![false; n_tracks],
         );
+        if let Some(s) = &mut state.session {
+            s.session = Some(session);
+            s.analysis = Some(analysis);
+            s.raw_waveform = raw_wf;
+            s.is_ram_promoted = true;
+        }
 
         {
             let sess = state.session.as_mut().expect("session");
@@ -975,18 +1055,25 @@ mod tests {
             total_frames: 1024,
             sample_rate: 48_000,
         };
-        state.load_session_bundle(
-            session,
+        let n_tracks = probe.tracks.len();
+        state.apply_probed_session(
             probe,
             0,
-            analysis,
-            initial_resolved,
             sidecar_path.clone(),
             true,
             sidecar_meta.clone(),
-            raw_wf,
-            LiveCalibrationTable::default(),
+            &vec![0.0; n_tracks],
+            &vec![false; n_tracks],
+            initial_resolved,
+            true,
+            &vec![false; n_tracks],
         );
+        if let Some(s) = &mut state.session {
+            s.session = Some(session);
+            s.analysis = Some(analysis);
+            s.raw_waveform = raw_wf;
+            s.is_ram_promoted = true;
+        }
 
         let resolved = state.build_resolved_config(false).expect("resolved with meta");
         assert_eq!(resolved.metadata.title.as_deref(), Some("Custom Session Title"));
@@ -1056,18 +1143,26 @@ mod tests {
             total_frames: 1024,
             sample_rate: 48_000,
         };
-        state.load_session_bundle(
-            session,
+        let n_tracks = probe.tracks.len();
+        let prov_trims: Vec<f32> = analysis.stems.iter().map(|s| s.auto_trim_db).collect();
+        state.apply_probed_session(
             probe,
             0,
-            analysis,
-            initial_resolved,
             dir.join("test.roughcut.toml"),
             false,
             MetadataOverrides::default(),
-            raw_wf,
-            LiveCalibrationTable::default(),
+            &prov_trims,
+            &vec![false; n_tracks],
+            initial_resolved,
+            true,
+            &vec![false; n_tracks],
         );
+        if let Some(s) = &mut state.session {
+            s.session = Some(session);
+            s.analysis = Some(analysis);
+            s.raw_waveform = raw_wf;
+            s.is_ram_promoted = true;
+        }
 
         let initial_auto_trim = state.session.as_ref().expect("session").tracks[0].auto_trim_db;
 

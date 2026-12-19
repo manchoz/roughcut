@@ -2212,3 +2212,203 @@ fn mka_hardening_rejects_truncation_corrupt_blocks_and_bad_headers() {
     );
     assert!(crate::ingest::tp7::probe_manifest_tracks(&m, &IngestOptions::default()).is_empty());
 }
+
+fn collect_stream_tracks(
+    reader: &mut dyn MultitrackChunkReader,
+    chunk_frames: usize,
+) -> Vec<StemChannels> {
+    let n_tracks = reader.probe().tracks.len();
+    let mut acc: Vec<StemChannels> = reader
+        .probe()
+        .tracks
+        .iter()
+        .map(|t| {
+            if t.is_stereo {
+                StemChannels::Stereo([Vec::new(), Vec::new()])
+            } else {
+                StemChannels::Mono(Vec::new())
+            }
+        })
+        .collect();
+    assert_eq!(acc.len(), n_tracks);
+    while let Some(chunk) = reader.read_chunk(chunk_frames).expect("read_chunk") {
+        assert_eq!(chunk.tracks.len(), n_tracks);
+        for (dst, src) in acc.iter_mut().zip(chunk.tracks) {
+            match (dst, src) {
+                (StemChannels::Mono(d), StemChannels::Mono(s)) => d.extend_from_slice(&s),
+                (StemChannels::Stereo([dl, dr]), StemChannels::Stereo([sl, sr])) => {
+                    dl.extend_from_slice(&sl);
+                    dr.extend_from_slice(&sr);
+                }
+                _ => panic!("channel layout mismatch between probe and chunk"),
+            }
+        }
+    }
+    acc
+}
+
+fn assert_tracks_bit_exact(expected: &[StemTrack], actual: &[StemChannels], label: &str) {
+    assert_eq!(expected.len(), actual.len(), "{label}: track count mismatch");
+    for (exp, act) in expected.iter().zip(actual.iter()) {
+        match (&exp.audio, act) {
+            (StemChannels::Mono(e), StemChannels::Mono(a)) => {
+                assert_eq!(e.len(), a.len(), "{label}: mono len mismatch");
+                for (i, (&es, &as_)) in e.iter().zip(a.iter()).enumerate() {
+                    assert!(
+                        (es - as_).abs() < 1e-6,
+                        "{label}: mono sample {i} mismatch: {es} vs {as_}"
+                    );
+                }
+            }
+            (StemChannels::Stereo([el, er]), StemChannels::Stereo([al, ar])) => {
+                assert_eq!(el.len(), al.len(), "{label}: stereo L len mismatch");
+                assert_eq!(er.len(), ar.len(), "{label}: stereo R len mismatch");
+                for (i, (&es, &as_)) in el.iter().zip(al.iter()).enumerate() {
+                    assert!(
+                        (es - as_).abs() < 1e-6,
+                        "{label}: stereo L sample {i} mismatch: {es} vs {as_}"
+                    );
+                }
+                for (i, (&es, &as_)) in er.iter().zip(ar.iter()).enumerate() {
+                    assert!(
+                        (es - as_).abs() < 1e-6,
+                        "{label}: stereo R sample {i} mismatch: {es} vs {as_}"
+                    );
+                }
+            }
+            _ => panic!("{label}: channel kind mismatch"),
+        }
+    }
+}
+
+#[test]
+fn open_stream_matches_load_session_and_seeks_across_formats() {
+    let dir = TempDirGuard::new("stream_parity");
+    let sr = 48_000_u32;
+    let frames = 2_048_usize;
+    let make_sig = |freq: f32, amp: f32| -> Vec<f32> {
+        (0..frames)
+            .map(|i| amp * (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin())
+            .collect()
+    };
+    let ch0 = make_sig(220.0, 0.4);
+    let ch1 = make_sig(330.0, 0.35);
+    let ch2 = make_sig(440.0, 0.3);
+    let ch3 = make_sig(550.0, 0.25);
+
+    // 1. Interleaved 4-ch WAV
+    let wav_path = dir.path().join("multi.wav");
+    fs::write(
+        &wav_path,
+        build_wav_bytes(
+            sr,
+            24,
+            false,
+            &[ch0.clone(), ch1.clone(), ch2.clone(), ch3.clone()],
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+    .expect("write wav");
+    let opts = IngestOptions::default();
+    let loaded_wav = load_session(&wav_path, &opts).expect("load wav");
+    let mut wav_reader = open_stream(&wav_path, &opts).expect("stream wav");
+    assert!(wav_reader.supports_direct_seek());
+    let streamed_wav = collect_stream_tracks(&mut *wav_reader, 333);
+    assert_tracks_bit_exact(&loaded_wav.tracks, &streamed_wav, "wav");
+    // Forward & backward seek check
+    wav_reader.seek_frame(777).expect("seek wav forward");
+    let c = wav_reader
+        .read_chunk(100)
+        .expect("read after seek")
+        .expect("non-empty chunk");
+    assert_eq!(c.start_frame, 777);
+    if let (StemChannels::Stereo([el, _]), StemChannels::Stereo([al, _])) =
+        (&loaded_wav.tracks[0].audio, &c.tracks[0])
+    {
+        assert!((el[777] - al[0]).abs() < 1e-6);
+    } else {
+        panic!("expected stereo track 0");
+    }
+    wav_reader.seek_frame(120).expect("seek wav backward");
+    let c_back = wav_reader
+        .read_chunk(50)
+        .expect("read after back seek")
+        .expect("non-empty chunk");
+    assert_eq!(c_back.start_frame, 120);
+
+    // 2. Stem directory (WAV + FLAC)
+    let stems_dir = dir.path().join("stems");
+    fs::create_dir_all(&stems_dir).expect("mkdir stems");
+    fs::write(
+        stems_dir.join("01_vox.wav"),
+        build_wav_bytes(sr, 24, false, std::slice::from_ref(&ch0), None, None, None, None),
+    )
+    .expect("write stem wav");
+    fs::write(
+        stems_dir.join("02_keys.flac"),
+        encode_flac_via_flacenc(&[ch1.clone(), ch2.clone()], sr, 24),
+    )
+    .expect("write stem flac");
+    let loaded_dir = load_session(&stems_dir, &opts).expect("load stem dir");
+    let mut dir_reader = open_stream(&stems_dir, &opts).expect("stream stem dir");
+    assert!(dir_reader.supports_direct_seek());
+    let streamed_dir = collect_stream_tracks(&mut *dir_reader, 512);
+    assert_tracks_bit_exact(&loaded_dir.tracks, &streamed_dir, "stem_dir");
+    dir_reader.seek_frame(900).expect("seek dir");
+    let dir_c = dir_reader
+        .read_chunk(64)
+        .expect("read dir after seek")
+        .expect("chunk");
+    assert_eq!(dir_c.start_frame, 900);
+    if let (StemChannels::Stereo([el, _]), StemChannels::Stereo([al, _])) =
+        (&loaded_dir.tracks[1].audio, &dir_c.tracks[1])
+    {
+        assert!((el[900] - al[0]).abs() < 1e-6);
+    } else {
+        panic!("expected stereo flac stem");
+    }
+
+    // 3. `.tp7/` bundle (FLAC)
+    let tp7_dir = dir.path().join("take.tp7");
+    fs::create_dir_all(&tp7_dir).expect("mkdir tp7");
+    fs::write(
+        tp7_dir.join("pair_01.flac"),
+        encode_flac_via_flacenc(&[ch0.clone(), ch1.clone()], sr, 24),
+    )
+    .expect("write tp7 flac");
+    let manifest = serde_json::json!({
+        "format_version": 1,
+        "sample_rate": sr,
+        "bit_depth": 24,
+        "sample_format": "pcm",
+        "num_channels": 2,
+        "num_frames": frames,
+        "stereo_pairs": [
+            {
+                "pair_index": 1,
+                "left_channel": 1,
+                "right_channel": 2,
+                "name": "Main",
+                "has_audio": true,
+                "is_digital_zero": false,
+                "flac_filename": "pair_01.flac"
+            }
+        ]
+    });
+    fs::write(tp7_dir.join("manifest.json"), manifest.to_string()).expect("write manifest");
+    let loaded_tp7 = load_session(&tp7_dir, &opts).expect("load tp7");
+    let mut tp7_reader = open_stream(&tp7_dir, &opts).expect("stream tp7");
+    assert!(tp7_reader.supports_direct_seek());
+    let streamed_tp7 = collect_stream_tracks(&mut *tp7_reader, 400);
+    assert_tracks_bit_exact(&loaded_tp7.tracks, &streamed_tp7, "tp7_flac");
+    tp7_reader.seek_frame(500).expect("seek tp7");
+    tp7_reader.seek_frame(100).expect("seek tp7 backward");
+    let tp7_c = tp7_reader
+        .read_chunk(32)
+        .expect("read tp7")
+        .expect("chunk");
+    assert_eq!(tp7_c.start_frame, 100);
+}

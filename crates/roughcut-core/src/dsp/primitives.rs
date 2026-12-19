@@ -76,6 +76,11 @@ impl OnePoleSmoother {
         self.target = if target.is_finite() { target } else { self.target };
     }
 
+    #[inline]
+    pub fn set_time_constant(&mut self, tau_sec: f64, sample_rate: u32) {
+        self.alpha = one_pole_coeff(tau_sec, f64::from(sample_rate.max(1)));
+    }
+
     pub fn reset(&mut self, value: f64) {
         let v = if value.is_finite() { value } else { 0.0 };
         self.value = v;

@@ -120,6 +120,14 @@ impl MkaSource {
             tracks,
         })
     }
+
+    pub(crate) fn open_stream(
+        &self,
+        options: &IngestOptions,
+    ) -> Result<crate::ingest::stream::InMemoryChunkReader, IngestError> {
+        let session = std::sync::Arc::new(self.load(options)?);
+        Ok(crate::ingest::stream::InMemoryChunkReader::from_arc_session(session))
+    }
 }
 
 impl MultitrackSource for MkaSource {

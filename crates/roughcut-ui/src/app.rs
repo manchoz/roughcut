@@ -117,6 +117,10 @@ const STEMS_MIN_WIDTH: f32 = 296.0;
 const STEMS_MAX_WIDTH: f32 = 360.0;
 const PEAK_HOLD_SECONDS: f32 = 0.45;
 const PEAK_RELEASE_DECAY_RATE: f32 = 4.5;
+const PLAYER_MIN_WINDOW_WIDTH: f32 = 640.0;
+const PLAYER_MIN_WINDOW_HEIGHT: f32 = 480.0;
+const MASTER_MIN_WINDOW_WIDTH: f32 = 1020.0;
+const MASTER_MIN_WINDOW_HEIGHT: f32 = 640.0;
 const ACTION_STACK_W: f32 = 224.0;
 
 /// Primary native application controller integrating live `cpal` playback, background workers,
@@ -140,6 +144,11 @@ pub struct RoughCutApp {
     info_overlay_open: bool,
     recent_probe_requested: bool,
     show_raw_outline: bool,
+    pending_stream_init: Option<(
+        roughcut_core::ingest::SessionProbe,
+        Vec<f32>,
+        roughcut_core::config::ResolvedConfig,
+    )>,
 }
 
 impl RoughCutApp {
@@ -163,6 +172,7 @@ impl RoughCutApp {
         let state = AppState::new(store);
         {
             let shared = audio_engine.shared();
+            shared.set_mode(state.ui_mode);
             shared.set_flavor(state.flavor_engine);
             shared.set_macros(state.macros);
             shared.set_bypass(state.bypass);
@@ -190,6 +200,7 @@ impl RoughCutApp {
             info_overlay_open: false,
             recent_probe_requested: false,
             show_raw_outline: true,
+            pending_stream_init: None,
         }
     }
 
@@ -205,17 +216,17 @@ impl RoughCutApp {
     ) {
         let path = normalize_session_open_path(path);
         self.audio_engine.set_playing(false);
+        self.audio_engine.unload_session();
+        self.state.session = None;
         self.state.status_toast = None;
         self.state.loading_path = Some(path.clone());
         self.state.loading_progress = Some(ProgressEvent::indeterminate(
             ProgressStage::Ingest,
             "Loading session",
         ));
-        self.state.loading_probe = None;
-        self.state.loading_size_bytes = None;
-        self.state.loading_analysis = None;
         self.info_overlay_open = false;
-        self.workers.spawn_load_session(
+        self.pending_stream_init = None;
+        self.workers.spawn_open_session_streaming(
             path,
             self.state.store.clone(),
             setup_override,
@@ -233,6 +244,57 @@ impl RoughCutApp {
         if let Some(path) = pick_folder_path() {
             self.open_session_path(path, ctx);
         }
+    }
+
+    fn set_ui_mode(&mut self, ctx: &egui::Context, mode: roughcut_core::config::UiMode) {
+        if self.state.ui_mode == mode {
+            return;
+        }
+        self.state.ui_mode = mode;
+        self.state.global_config.ui.mode = mode;
+        self.audio_engine.shared().set_mode(mode);
+        self.state.save_global_config();
+
+        match mode {
+            roughcut_core::config::UiMode::Player => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                    PLAYER_MIN_WINDOW_WIDTH,
+                    PLAYER_MIN_WINDOW_HEIGHT,
+                )));
+            }
+            roughcut_core::config::UiMode::Master => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                    MASTER_MIN_WINDOW_WIDTH,
+                    MASTER_MIN_WINDOW_HEIGHT,
+                )));
+                if let Some(size) = self.last_viewport_size {
+                    if size.x < MASTER_MIN_WINDOW_WIDTH || size.y < MASTER_MIN_WINDOW_HEIGHT {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                            size.x.max(MASTER_MIN_WINDOW_WIDTH),
+                            size.y.max(MASTER_MIN_WINDOW_HEIGHT),
+                        )));
+                    }
+                }
+                if self.state.session.as_ref().is_some_and(crate::state::LoadedSessionState::is_analysis_ready) {
+                    self.workers.schedule_processed_waveform();
+                }
+            }
+        }
+    }
+
+    fn seek_clamped(&mut self, target_frame: usize) {
+        let clamped = if let Some(sess) = &self.state.session {
+            let total = sess.total_frames().max(1);
+            let max_frame = if !sess.supports_direct_seek && !sess.is_ram_promoted {
+                sess.decoded_watermark_frames.min(total.saturating_sub(1))
+            } else {
+                total.saturating_sub(1)
+            };
+            target_frame.min(max_frame)
+        } else {
+            return;
+        };
+        self.audio_engine.seek(clamped);
     }
 
     fn select_flavor_engine(&mut self, engine: FlavorEngine) {
@@ -273,7 +335,7 @@ impl RoughCutApp {
                     .state
                     .session
                     .as_ref()
-                    .map(|s| s.session.source_path.clone())
+                    .map(|s| s.source_path().to_path_buf())
                 {
                     self.open_session_path_with_setup(
                         source_path,
@@ -292,23 +354,25 @@ impl RoughCutApp {
                     }
                 };
                 if let Some(sess) = &self.state.session {
-                    let ceiling = self.state.active_preview_ceiling_dbtp();
-                    let loop_range = sess.loop_range.filter(|_| sess.loop_enabled);
-                    if let Err(err) = self.audio_engine.load_session(
-                        Arc::clone(&sess.session),
-                        &sess.analysis,
-                        sess.calibration,
-                        &resolved,
-                        ceiling,
-                        telemetry.playhead_frame,
-                    ) {
-                        self.state.status_toast = Some((format!("Audio engine: {err}"), true));
-                    } else {
-                        if let Some(range) = loop_range {
-                            self.audio_engine.set_loop(Some(range));
-                        }
-                        if telemetry.is_playing {
-                            self.audio_engine.set_playing(true);
+                    if let (Some(arc), Some(an)) = (&sess.session, &sess.analysis) {
+                        let ceiling = self.state.active_preview_ceiling_dbtp();
+                        let loop_range = sess.loop_range.filter(|_| sess.loop_enabled);
+                        if let Err(err) = self.audio_engine.load_session(
+                            Arc::clone(arc),
+                            an,
+                            sess.calibration,
+                            &resolved,
+                            ceiling,
+                            telemetry.playhead_frame,
+                        ) {
+                            self.state.status_toast = Some((format!("Audio engine: {err}"), true));
+                        } else {
+                            if let Some(range) = loop_range {
+                                self.audio_engine.set_loop(Some(range));
+                            }
+                            if telemetry.is_playing {
+                                self.audio_engine.set_playing(true);
+                            }
                         }
                     }
                     let shared = self.audio_engine.shared();
@@ -350,25 +414,36 @@ impl RoughCutApp {
         }
     }
 
-    fn select_output_device(&mut self, device_name: Option<String>) {
+    fn select_output_device(&mut self, device_name: Option<String>, ctx: &egui::Context) {
         let resolved_res = if self.state.session.is_some() {
             Some(self.state.build_resolved_config(false))
         } else {
             None
         };
         let ceiling = self.state.active_preview_ceiling_dbtp();
+        let prev_tel = self.audio_engine.telemetry().snapshot();
+        let mut streaming_reopen: Option<(PathBuf, roughcut_core::ingest::IngestOptions, roughcut_core::ingest::SessionProbe)> = None;
 
         let res = match (&self.state.session, resolved_res) {
-            (Some(sess), Some(Ok(ref resolved))) => self.audio_engine.select_output_device(
-                device_name,
-                Some((
-                    &sess.session,
-                    &sess.analysis,
-                    sess.calibration,
-                    resolved,
-                    ceiling,
-                )),
-            ),
+            (Some(sess), Some(Ok(ref resolved))) => {
+                if let (Some(arc), Some(an)) = (&sess.session, &sess.analysis) {
+                    self.audio_engine.select_output_device(
+                        device_name,
+                        Some((arc, an, sess.calibration, resolved, ceiling)),
+                    )
+                } else {
+                    let ingest_opts = roughcut_core::ingest::IngestOptions {
+                        include_silent: self.state.include_silent_tracks,
+                        ..roughcut_core::ingest::IngestOptions::default()
+                    };
+                    streaming_reopen = Some((
+                        sess.source_path().to_path_buf(),
+                        ingest_opts,
+                        sess.probe.clone(),
+                    ));
+                    self.audio_engine.select_output_device(device_name, None)
+                }
+            }
             (Some(_), Some(Err(err))) => {
                 self.state.status_toast = Some((format!("Audio config error: {err}"), true));
                 return;
@@ -378,6 +453,17 @@ impl RoughCutApp {
 
         if let Err(err) = res {
             self.state.status_toast = Some((format!("Audio device error: {err}"), true));
+            return;
+        }
+        if let Some((path, ingest_opts, probe)) = streaming_reopen {
+            self.workers.spawn_reopen_playback_stream(
+                path,
+                ingest_opts,
+                probe,
+                prev_tel.playhead_frame,
+                prev_tel.is_playing,
+                ctx.clone(),
+            );
         }
     }
 
@@ -395,7 +481,7 @@ impl RoughCutApp {
             self.audio_engine.set_loop(None);
         } else {
             if sess.loop_range.is_none() {
-                let sr = sess.session.metadata.sample_rate.max(1);
+                let sr = sess.sample_rate();
                 let half_len = ((DEFAULT_LOOP_SECONDS * 0.5) * f64::from(sr)).round() as usize;
                 let anchor = if playhead_frame > 0 {
                     playhead_frame
@@ -440,10 +526,24 @@ impl RoughCutApp {
             self.workers.schedule_processed_waveform();
         }
 
-        let Some(session_arc) = self.state.session.as_ref().map(|s| Arc::clone(&s.session)) else {
+        let Some((session_opt, source_path, analysis_opt)) = self.state.session.as_ref().map(|s| {
+            (
+                s.session.clone(),
+                s.source_path().to_path_buf(),
+                s.analysis.clone(),
+            )
+        }) else {
             return;
         };
-        let analysis_opt = self.state.session.as_ref().map(|s| s.analysis.clone());
+        if session_opt.is_none() && analysis_opt.is_none() {
+            self.state.status_toast =
+                Some(("Waiting for Pass 1 analysis before export".to_owned(), true));
+            return;
+        }
+        let ingest_opts = roughcut_core::ingest::IngestOptions {
+            include_silent: self.state.include_silent_tracks,
+            ..roughcut_core::ingest::IngestOptions::default()
+        };
         let resolved = match self.state.build_resolved_config(clear_solo) {
             Ok(cfg) => cfg,
             Err(err) => {
@@ -458,7 +558,9 @@ impl RoughCutApp {
             "Preparing export",
         ));
         self.workers.spawn_export(
-            session_arc,
+            session_opt,
+            source_path,
+            ingest_opts,
             analysis_opt,
             resolved,
             self.state.bypass,
@@ -518,91 +620,292 @@ impl RoughCutApp {
         let events = self.workers.poll_events();
         for ev in events {
             match ev {
-                WorkerEvent::LoadProgress { event, .. } => {
-                    self.state.loading_progress = Some(event);
-                }
-                WorkerEvent::LoadProbe {
-                    probe, size_bytes, ..
+                WorkerEvent::SessionProbed {
+                    probe,
+                    size_bytes,
+                    sidecar_path,
+                    has_sidecar,
+                    sidecar_metadata,
+                    resolved_config,
+                    provisional_auto_trims,
+                    provisional_tames,
+                    explicit_user_touched,
+                    supports_direct_seek,
+                    ..
                 } => {
-                    self.state.loading_probe = Some(*probe);
-                    self.state.loading_size_bytes = Some(size_bytes);
+                    let source_path = probe.source_path.clone();
+                    let duration_sec = if probe.metadata.sample_rate > 0 {
+                        Some(
+                            probe.metadata.num_frames as f64
+                                / f64::from(probe.metadata.sample_rate),
+                        )
+                    } else {
+                        None
+                    };
+                    self.state.recent_meta.insert(
+                        source_path,
+                        RecentSessionMeta {
+                            exists: true,
+                            size_bytes,
+                            has_sidecar,
+                            source_kind: Some(probe.source_kind),
+                            sample_rate: Some(probe.metadata.sample_rate),
+                            bit_depth: Some(probe.metadata.bit_depth),
+                            duration_sec,
+                            track_count: Some(probe.tracks.len()),
+                            bpm: probe.metadata.bpm_acid.or(probe.metadata.bpm_detected),
+                        },
+                    );
+                    let probe_owned = *probe;
+                    let resolved_config = *resolved_config;
+                    self.state.apply_probed_session(
+                        probe_owned.clone(),
+                        size_bytes,
+                        sidecar_path,
+                        has_sidecar,
+                        sidecar_metadata,
+                        &provisional_auto_trims,
+                        &provisional_tames,
+                        resolved_config.clone(),
+                        supports_direct_seek,
+                        &explicit_user_touched,
+                    );
+                    self.stem_peak_holds.clear();
+                    self.stem_peak_hold_timers.clear();
+                    self.pending_stream_init =
+                        Some((probe_owned, provisional_auto_trims, resolved_config));
                 }
-                WorkerEvent::LoadAnalysis { analysis, .. } => {
-                    self.state.loading_analysis = Some(analysis);
-                }
-                WorkerEvent::RecentMetaReady { path, meta } => {
-                    self.state.recent_meta.insert(path, meta);
-                }
-                WorkerEvent::SessionLoaded { result, .. } => match result {
-                    Ok(bundle) => {
-                        let source_path = bundle.session.source_path.clone();
-                        self.state.record_recent_session(source_path.clone());
-                        let duration_sec = if bundle.session.metadata.sample_rate > 0 {
-                            Some(
-                                bundle.session.metadata.num_frames as f64
-                                    / f64::from(bundle.session.metadata.sample_rate),
-                            )
-                        } else {
-                            None
-                        };
-                        self.state.recent_meta.insert(
-                            source_path,
-                            RecentSessionMeta {
-                                exists: true,
-                                size_bytes: bundle.size_bytes,
-                                has_sidecar: bundle.has_sidecar,
-                                source_kind: Some(bundle.session.source_kind),
-                                sample_rate: Some(bundle.session.metadata.sample_rate),
-                                bit_depth: Some(bundle.session.metadata.bit_depth),
-                                duration_sec,
-                                track_count: Some(bundle.session.tracks.len()),
-                                bpm: bundle
-                                    .session
-                                    .metadata
-                                    .bpm_acid
-                                    .or(bundle.session.metadata.bpm_detected),
-                            },
-                        );
-                        let peak1_frame = self.state.load_session_bundle(
-                            Arc::clone(&bundle.session),
-                            bundle.probe,
-                            bundle.size_bytes,
-                            bundle.analysis.clone(),
-                            bundle.resolved_config.clone(),
-                            bundle.sidecar_path,
-                            bundle.has_sidecar,
-                            bundle.sidecar_metadata,
-                            bundle.raw_waveform,
-                            bundle.calibration,
-                        );
-                        self.stem_peak_holds.clear();
-                        self.stem_peak_hold_timers.clear();
+                WorkerEvent::StreamReady {
+                    streaming_source, ..
+                } => {
+                    if let Some((probe, provisional_auto_trims, resolved_config)) =
+                        self.pending_stream_init.take()
+                    {
+                        self.state.record_recent_session(probe.source_path.clone());
+                        let initial_tracks = self.state.live_track_params();
                         let ceiling = self.state.active_preview_ceiling_dbtp();
-                        if let Err(err) = self.audio_engine.load_session(
-                            bundle.session,
-                            &bundle.analysis,
-                            bundle.calibration,
-                            &bundle.resolved_config,
+                        if let Err(err) = self.audio_engine.load_streaming_session(
+                            &probe,
+                            &provisional_auto_trims,
+                            streaming_source,
+                            &resolved_config,
+                            &initial_tracks,
                             ceiling,
-                            peak1_frame,
+                            0,
+                            self.state.ui_mode,
                         ) {
                             self.state.status_toast = Some((format!("Audio engine: {err}"), true));
                         }
                         let shared = self.audio_engine.shared();
+                        shared.set_mode(self.state.ui_mode);
                         shared.set_bypass(self.state.bypass);
                         shared.set_monitor_gain_db(self.state.monitor_gain_db);
+                    }
+                }
+                WorkerEvent::StreamReopened {
+                    streaming_source,
+                    initial_frame,
+                    was_playing,
+                    ..
+                } => {
+                    if let Ok(resolved) = self.state.build_resolved_config(false) {
+                        let initial_tracks = self.state.live_track_params();
+                        let ceiling = self.state.active_preview_ceiling_dbtp();
+                        if let Some(sess) = &self.state.session {
+                            let auto_trims: Vec<f32> =
+                                sess.tracks.iter().map(|t| t.auto_trim_db).collect();
+                            let cal = sess.calibration;
+                            let loop_range = sess.loop_range.filter(|_| sess.loop_enabled);
+                            if let Err(err) = self.audio_engine.load_streaming_session(
+                                &sess.probe,
+                                &auto_trims,
+                                streaming_source,
+                                &resolved,
+                                &initial_tracks,
+                                ceiling,
+                                initial_frame,
+                                self.state.ui_mode,
+                            ) {
+                                self.state.status_toast =
+                                    Some((format!("Audio engine: {err}"), true));
+                            } else {
+                                self.audio_engine.update_calibration_with_ramp(cal, 0.0);
+                                if let Some(range) = loop_range {
+                                    self.audio_engine.set_loop(Some(range));
+                                }
+                                if was_playing {
+                                    self.audio_engine.set_playing(true);
+                                }
+                            }
+                            let shared = self.audio_engine.shared();
+                            shared.set_mode(self.state.ui_mode);
+                            shared.set_bypass(self.state.bypass);
+                            shared.set_monitor_gain_db(self.state.monitor_gain_db);
+                        }
+                    }
+                }
+                WorkerEvent::WaveformProgress {
+                    overview,
+                    scanned_frames,
+                    ..
+                } => {
+                    if let Some(sess) = &mut self.state.session {
+                        let total = overview.total_frames.max(scanned_frames);
+                        if sess.probe.metadata.num_frames == 0 && total > 0 {
+                            sess.probe.metadata.num_frames = total;
+                            self.audio_engine.update_total_frames(total);
+                        }
+                        sess.raw_waveform = overview;
+                        sess.decoded_watermark_frames =
+                            sess.decoded_watermark_frames.max(scanned_frames);
+                    }
+                }
+                WorkerEvent::RamPromoted { session, .. } => {
+                    self.state.record_recent_session(session.source_path.clone());
+                    if let Some(sess) = &mut self.state.session {
+                        if sess.probe.metadata.num_frames == 0 && session.metadata.num_frames > 0 {
+                            sess.probe.metadata.num_frames = session.metadata.num_frames;
+                            self.audio_engine
+                                .update_total_frames(session.metadata.num_frames);
+                        }
+                        sess.session = Some(Arc::clone(&session));
+                        sess.is_ram_promoted = true;
+                        sess.decoded_watermark_frames = sess.total_frames();
+                    }
+                    if self.pending_stream_init.is_none() {
+                        self.audio_engine.promote_to_ram(session);
+                    }
+                }
+                WorkerEvent::AnalysisReady {
+                    analysis,
+                    total_frames,
+                    ..
+                } => {
+                    let is_playing = self.audio_engine.telemetry().snapshot().is_playing;
+                    let ramp_ms = if is_playing { 300.0 } else { 0.0 };
+                    let mut auto_trims = Vec::new();
+                    let mut calib_opt = None;
+                    let mut has_ram = false;
+                    let track_map = self.state.resolved_track_map(false);
+                    let subsonic_hpf_hz = self.state.subsonic_hpf_hz;
+                    let target_lufs = self.state.export_config.target_lufs;
+
+                    if let Some(sess) = &mut self.state.session {
+                        if sess.probe.metadata.num_frames == 0 && total_frames > 0 {
+                            sess.probe.metadata.num_frames = total_frames;
+                            self.audio_engine.update_total_frames(total_frames);
+                        }
+                        let total_frames = sess.total_frames();
+                        let sr = sess.sample_rate();
+                        sess.peak1_frame = if total_frames == 0 {
+                            0
+                        } else {
+                            analysis
+                                .top_energy_timestamps_sec
+                                .first()
+                                .copied()
+                                .filter(|s| s.is_finite() && *s >= 0.0)
+                                .map_or(0, |sec| {
+                                    ((sec * f64::from(sr)).round() as usize)
+                                        .min(total_frames.saturating_sub(1))
+                                })
+                        };
+
+                        for (idx, track) in sess.tracks.iter_mut().enumerate() {
+                            if let Some(sa) = roughcut_core::dsp::find_stem_analysis(
+                                &analysis,
+                                idx,
+                                track.track_index,
+                            ) {
+                                track.is_silent = sa.is_silent;
+                                track.crest_factor_db = sa.crest_factor_db;
+                                track.gated_rms_dbfs = sa.gated_rms_dbfs;
+                                track.auto_tame_recommended = sa.auto_tame_recommended;
+                                track.auto_trim_db = if sa.is_silent { 0.0 } else { sa.auto_trim_db };
+                                if !track.user_touched {
+                                    track.tame = !sa.is_silent && sa.auto_tame_recommended;
+                                }
+                            }
+                            auto_trims.push(track.auto_trim_db);
+                        }
+
+                        if let Some(ram) = &sess.session {
+                            let cal = roughcut_core::dsp::compute_live_calibration(
+                                ram,
+                                &analysis,
+                                &track_map,
+                                subsonic_hpf_hz,
+                                target_lufs,
+                                true,
+                            );
+                            sess.calibration = cal;
+                            calib_opt = Some(cal);
+                            has_ram = true;
+                        }
+                        sess.analysis = Some(analysis);
+                    }
+
+                    if let Some((_probe, _prov_trims, resolved_config)) =
+                        self.pending_stream_init.take()
+                    {
+                        if let Some(sess) = &self.state.session {
+                            if let (Some(ram), Some(an)) = (&sess.session, &sess.analysis) {
+                                let ceiling = self.state.active_preview_ceiling_dbtp();
+                                if let Err(err) = self.audio_engine.load_session(
+                                    Arc::clone(ram),
+                                    an,
+                                    sess.calibration,
+                                    &resolved_config,
+                                    ceiling,
+                                    0,
+                                ) {
+                                    self.state.status_toast =
+                                        Some((format!("Audio engine: {err}"), true));
+                                }
+                                let shared = self.audio_engine.shared();
+                                shared.set_mode(self.state.ui_mode);
+                                shared.set_bypass(self.state.bypass);
+                                shared.set_monitor_gain_db(self.state.monitor_gain_db);
+                            }
+                        }
+                        let tracks = self.state.live_track_params();
+                        self.audio_engine.shared().set_tracks(&tracks);
+                    } else {
+                        let tracks = self.state.live_track_params();
+                        self.audio_engine.shared().set_tracks(&tracks);
+                        if !auto_trims.is_empty() {
+                            self.audio_engine.update_auto_trims(&auto_trims, ramp_ms);
+                        }
+                        if let Some(cal) = calib_opt {
+                            let cal_ramp =
+                                if self.state.ui_mode == roughcut_core::config::UiMode::Master
+                                    && is_playing
+                                {
+                                    300.0
+                                } else {
+                                    0.0
+                                };
+                            self.audio_engine.update_calibration_with_ramp(cal, cal_ramp);
+                        } else if !has_ram {
+                            self.workers.schedule_calibration(0);
+                        }
+                    }
+                    if self.state.ui_mode == roughcut_core::config::UiMode::Master {
                         self.workers.schedule_processed_waveform();
                     }
-                    Err(err) => {
-                        self.state.loading_path = None;
-                        self.state.loading_progress = None;
-                        self.state.loading_probe = None;
-                        self.state.loading_size_bytes = None;
-                        self.state.loading_analysis = None;
-                        self.state.status_toast =
-                            Some((format!("Failed to load session: {err}"), true));
-                    }
-                },
+                }
+                WorkerEvent::StreamOpenFailed { error, .. } => {
+                    self.pending_stream_init = None;
+                    self.state.session = None;
+                    self.audio_engine.unload_session();
+                    self.state.loading_path = None;
+                    self.state.loading_progress = None;
+                    self.state.status_toast =
+                        Some((format!("Failed to load session: {error}"), true));
+                }
+                WorkerEvent::RecentMetaReady { path, meta } => {
+                    self.state.recent_meta.insert(path, meta);
+                }
                 WorkerEvent::CalibrationReady { calibration, .. } => {
                     if let Some(sess) = &mut self.state.session {
                         sess.calibration = calibration;
@@ -618,8 +921,19 @@ impl RoughCutApp {
                     ..
                 } => {
                     if let Some(sess) = &mut self.state.session {
+                        let min_bins = (start_bin + bins.len()).max(crate::workers::OVERVIEW_BINS);
                         if sess.processed_waveform.is_none() {
-                            sess.processed_waveform = Some(sess.raw_waveform.clone());
+                            if sess.raw_waveform.bins.len() >= start_bin + bins.len() {
+                                sess.processed_waveform = Some(sess.raw_waveform.clone());
+                            } else {
+                                sess.processed_waveform = Some(roughcut_core::dsp::WaveformOverview {
+                                    bins: vec![roughcut_core::dsp::WaveformBin::default(); min_bins],
+                                    left_bins: vec![roughcut_core::dsp::WaveformBin::default(); min_bins],
+                                    right_bins: vec![roughcut_core::dsp::WaveformBin::default(); min_bins],
+                                    total_frames: sess.total_frames(),
+                                    sample_rate: sess.sample_rate(),
+                                });
+                            }
                         }
                         if let Some(proc_wf) = &mut sess.processed_waveform {
                             let max_bins = proc_wf.bins.len();
@@ -682,29 +996,63 @@ impl RoughCutApp {
         let target_lufs = self.state.export_config.target_lufs;
 
         if let Some(sess) = &self.state.session {
-            self.workers.tick_calibration(
-                any_solo,
-                &sess.session,
-                &sess.analysis,
-                &track_map,
-                subsonic_hpf_hz,
-                target_lufs,
-                ctx,
-            );
+            if let (Some(arc), Some(an)) = (&sess.session, &sess.analysis) {
+                self.workers.tick_calibration(
+                    any_solo,
+                    arc,
+                    an,
+                    &track_map,
+                    subsonic_hpf_hz,
+                    target_lufs,
+                    ctx,
+                );
+            } else if let Some(an) = &sess.analysis {
+                let ingest_opts = roughcut_core::ingest::IngestOptions {
+                    include_silent: self.state.include_silent_tracks,
+                    ..roughcut_core::ingest::IngestOptions::default()
+                };
+                self.workers.tick_calibration_streaming(
+                    any_solo,
+                    sess.source_path().to_path_buf(),
+                    ingest_opts,
+                    an,
+                    &track_map,
+                    subsonic_hpf_hz,
+                    target_lufs,
+                    ctx,
+                );
+            }
         }
 
         if self.workers.is_waveform_updating() && self.state.session.is_some() {
             if let Ok(resolved) = self.state.build_resolved_config(false) {
                 let ceiling = self.state.active_preview_ceiling_dbtp();
                 if let Some(sess) = &self.state.session {
-                    self.workers.tick_processed_waveform(
-                        &sess.session,
-                        &sess.analysis,
-                        sess.calibration,
-                        resolved,
-                        ceiling,
-                        ctx,
-                    );
+                    if let (Some(arc), Some(an)) = (&sess.session, &sess.analysis) {
+                        self.workers.tick_processed_waveform(
+                            arc,
+                            an,
+                            sess.calibration,
+                            resolved,
+                            ceiling,
+                            ctx,
+                        );
+                    } else if let Some(an) = &sess.analysis {
+                        let ingest_opts = roughcut_core::ingest::IngestOptions {
+                            include_silent: self.state.include_silent_tracks,
+                            ..roughcut_core::ingest::IngestOptions::default()
+                        };
+                        self.workers.tick_processed_waveform_streaming(
+                            sess.source_path().to_path_buf(),
+                            ingest_opts,
+                            an,
+                            sess.calibration,
+                            resolved,
+                            ceiling,
+                            Some(sess.total_frames()),
+                            ctx,
+                        );
+                    }
                 }
             }
         }
@@ -715,42 +1063,65 @@ impl RoughCutApp {
             return;
         }
 
-        let (open_pressed, save_pressed, space_pressed, bypass_pressed, loop_pressed, flavor_key) =
-            ctx.input(|i| {
-                let cmd = i.modifiers.command;
-                let any_mod = i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt;
+        let is_player = self.state.ui_mode == roughcut_core::config::UiMode::Player;
+        let (
+            open_pressed,
+            save_pressed,
+            space_pressed,
+            bypass_pressed,
+            loop_pressed,
+            seek_delta_sec,
+            digit_key,
+        ) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            let shift = i.modifiers.shift;
+            let any_non_shift = i.modifiers.command || i.modifiers.ctrl || i.modifiers.alt;
 
-                let open_pressed = cmd && i.key_pressed(egui::Key::O);
-                let save_pressed = cmd && i.key_pressed(egui::Key::S);
-                let space_pressed = !any_mod && i.key_pressed(egui::Key::Space);
-                let bypass_pressed = !any_mod && i.key_pressed(egui::Key::B);
-                let loop_pressed = !any_mod && i.key_pressed(egui::Key::L);
+            let open_pressed = cmd && i.key_pressed(egui::Key::O);
+            let save_pressed = cmd && i.key_pressed(egui::Key::S);
+            let space_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::Space);
+            let bypass_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::B);
+            let loop_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::L);
 
-                let flavor_key = if any_mod {
-                    None
-                } else if i.key_pressed(egui::Key::Num1) {
-                    Some(FlavorEngine::Swiss71)
-                } else if i.key_pressed(egui::Key::Num2) {
-                    Some(FlavorEngine::Tube60)
-                } else if i.key_pressed(egui::Key::Num3) {
-                    Some(FlavorEngine::Brit70)
-                } else if i.key_pressed(egui::Key::Num4) {
-                    Some(FlavorEngine::Us2520)
-                } else if i.key_pressed(egui::Key::Num5) {
-                    Some(FlavorEngine::VcaBus)
-                } else {
-                    None
-                };
+            let seek_step = if shift { 15.0_f64 } else { 5.0_f64 };
+            let seek_delta_sec = if any_non_shift {
+                0.0
+            } else if i.key_pressed(egui::Key::ArrowLeft) {
+                -seek_step
+            } else if i.key_pressed(egui::Key::ArrowRight) {
+                seek_step
+            } else {
+                0.0
+            };
 
-                (
-                    open_pressed,
-                    save_pressed,
-                    space_pressed,
-                    bypass_pressed,
-                    loop_pressed,
-                    flavor_key,
-                )
-            });
+            let digit_key = if any_non_shift {
+                None
+            } else {
+                let keys = [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                    egui::Key::Num6,
+                    egui::Key::Num7,
+                    egui::Key::Num8,
+                ];
+                keys.iter()
+                    .position(|&k| i.key_pressed(k))
+                    .map(|idx| (idx, shift))
+            };
+
+            (
+                open_pressed,
+                save_pressed,
+                space_pressed,
+                bypass_pressed,
+                loop_pressed,
+                seek_delta_sec,
+                digit_key,
+            )
+        });
 
         if open_pressed {
             self.open_session_dialog(ctx);
@@ -761,22 +1132,79 @@ impl RoughCutApp {
         if space_pressed && self.state.session.is_some() {
             self.audio_engine.set_playing(!telemetry.is_playing);
         }
-        if bypass_pressed && self.state.session.is_some() {
-            self.state.bypass = !self.state.bypass;
-            self.audio_engine.shared().set_bypass(self.state.bypass);
-        }
         if loop_pressed && self.state.session.is_some() {
             self.toggle_loop(telemetry.playhead_frame);
         }
-        if let Some(engine) = flavor_key {
-            self.select_flavor_engine(engine);
+        if seek_delta_sec != 0.0 {
+            if let Some(sess) = &self.state.session {
+                let sr = f64::from(sess.sample_rate());
+                let delta_frames = (seek_delta_sec * sr).round() as isize;
+                let cur = telemetry.playhead_frame as isize;
+                let target = (cur + delta_frames).max(0) as usize;
+                self.seek_clamped(target);
+            }
+        }
+
+        if is_player {
+            // `PLAYER` only: `Num1..Num8` toggles Mute, `Shift+Num1..Num8` toggles Solo; `B` ignored.
+            if let Some((idx, is_solo)) = digit_key {
+                let mut changed = false;
+                if let Some(sess) = &mut self.state.session {
+                    let hide_silent = !self.state.include_silent_tracks
+                        && sess.tracks.iter().any(|t| !t.is_silent);
+                    if let Some(track) = sess
+                        .tracks
+                        .iter_mut()
+                        .filter(|t| !hide_silent || !t.is_silent)
+                        .nth(idx)
+                    {
+                        if is_solo {
+                            track.solo = !track.solo;
+                        } else {
+                            track.mute = !track.mute;
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let tracks = self.state.live_track_params();
+                    self.audio_engine.shared().set_tracks(&tracks);
+                    if !is_solo {
+                        self.workers.schedule_calibration(CALIBRATION_DEBOUNCE_MS);
+                        self.reset_done_export_state();
+                    }
+                }
+            }
+        } else {
+            // `MASTER` only: `B` toggles A/B Bypass, `Num1..Num5` selects Flavor.
+            if bypass_pressed && self.state.session.is_some() {
+                self.state.bypass = !self.state.bypass;
+                self.audio_engine.shared().set_bypass(self.state.bypass);
+            }
+            if let Some((idx, false)) = digit_key {
+                let engine = match idx {
+                    0 => Some(FlavorEngine::Swiss71),
+                    1 => Some(FlavorEngine::Tube60),
+                    2 => Some(FlavorEngine::Brit70),
+                    3 => Some(FlavorEngine::Us2520),
+                    4 => Some(FlavorEngine::VcaBus),
+                    _ => None,
+                };
+                if let Some(e) = engine {
+                    self.select_flavor_engine(e);
+                }
+            }
         }
     }
 
     fn draw_top_bar(&mut self, ctx: &egui::Context, telemetry: &TelemetrySnapshot) {
         let accent = flavor_accent(self.state.flavor_engine);
-        let drawer_open = self.state.stems_drawer_open && self.state.session.is_some();
-        let left_cell_w = if drawer_open {
+        let is_player = self.state.ui_mode == roughcut_core::config::UiMode::Player;
+        let drawer_open =
+            !is_player && self.state.stems_drawer_open && self.state.session.is_some();
+        let left_cell_w = if is_player {
+            104.0
+        } else if drawer_open {
             self.stems_panel_width
                 .clamp(STEMS_MIN_WIDTH, STEMS_MAX_WIDTH)
         } else {
@@ -837,7 +1265,7 @@ impl RoughCutApp {
                     if stems_resp.clicked() {
                         self.state.stems_drawer_open = false;
                     }
-                } else {
+                } else if !is_player {
                     let stems_pill = egui::Button::new(
                         egui::RichText::new("STEMS")
                             .size(11.5)
@@ -988,10 +1416,10 @@ impl RoughCutApp {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 let avail_right = right_ui.available_width();
-                let compact_header = avail_right < 785.0;
-                let short_brand = avail_right < 690.0;
-                let show_flavor_caption = avail_right >= 890.0;
-                let base_spacing = if avail_right >= 880.0 {
+                let compact_header = avail_right < 880.0;
+                let short_brand = avail_right < 790.0;
+                let show_flavor_caption = avail_right >= 1010.0;
+                let base_spacing = if avail_right >= 980.0 {
                     7.0
                 } else if !compact_header {
                     5.0
@@ -1040,8 +1468,8 @@ impl RoughCutApp {
                 );
                 subtle_embossed_layout_job(&mut right_ui, brand_job);
 
-                // Distinct separation + vertical anodized divider between `Rough/Cut` and `ANALOG FLAVOR`.
-                let div_pad = if compact_header { 5.0 } else { 10.0 };
+                // Distinct separation + vertical anodized divider.
+                let div_pad = if compact_header { 3.0 } else { 8.0 };
                 right_ui.add_space(div_pad);
                 let (div_rect, _) =
                     right_ui.allocate_exact_size(egui::vec2(2.0, 26.0), egui::Sense::hover());
@@ -1053,40 +1481,85 @@ impl RoughCutApp {
                 );
                 right_ui.add_space(div_pad);
 
-                if show_flavor_caption {
-                    embossed_label(
-                        &mut right_ui,
-                        "ANALOG FLAVOR",
-                        egui::FontId::new(10.5, egui::FontFamily::Proportional),
-                        TEXT_MUTED,
-                    );
-                    right_ui.add_space(2.0);
+                if let Some(next_mode) = draw_mode_segmented_toggle(
+                    &mut right_ui,
+                    self.state.ui_mode,
+                    accent,
+                    !is_player && compact_header,
+                ) {
+                    self.set_ui_mode(ctx, next_mode);
                 }
 
-                // 5 recessed Flavor toggle pills laid out directly in `right_ui` on the shared centerline.
-                let pill_gap = if avail_right >= 880.0 {
-                    5.0
-                } else if !compact_header {
-                    4.0
-                } else {
-                    3.0
-                };
-                right_ui.spacing_mut().item_spacing.x = pill_gap;
-                for engine in FlavorEngine::all() {
-                    let is_selected = self.state.flavor_engine == engine;
-                    let eng_accent = flavor_accent(engine);
-                    let resp = draw_flavor_toggle_pill(
+                if is_player {
+                    // Compact Setup Profile dropdown directly in the `PLAYER` top bar.
+                    right_ui.add_space(6.0);
+                    let active_setup_lbl = self
+                        .state
+                        .active_setup
+                        .as_deref()
+                        .unwrap_or("Default")
+                        .to_owned();
+                    let setups = self.state.available_setups.clone();
+                    draw_hardware_menu_button(
                         &mut right_ui,
-                        engine.display_name(),
-                        is_selected,
-                        eng_accent,
-                        compact_header,
+                        "player_setup_menu",
+                        &truncate_label(&active_setup_lbl, 12),
+                        None,
+                        |ui| {
+                            ui.set_min_width(180.0);
+                            if ui
+                                .selectable_label(self.state.active_setup.is_none(), "Default (Auto)")
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.apply_setup_profile(None, telemetry, ctx);
+                            }
+                            for name in setups {
+                                let sel = self.state.active_setup.as_deref() == Some(name.as_str());
+                                if ui.selectable_label(sel, &name).clicked() {
+                                    ui.close_menu();
+                                    self.apply_setup_profile(Some(&name), telemetry, ctx);
+                                }
+                            }
+                        },
                     );
-                    if resp.clicked() {
-                        self.select_flavor_engine(engine);
+                } else {
+                    right_ui.add_space(div_pad);
+                    if show_flavor_caption {
+                        embossed_label(
+                            &mut right_ui,
+                            "ANALOG FLAVOR",
+                            egui::FontId::new(10.5, egui::FontFamily::Proportional),
+                            TEXT_MUTED,
+                        );
+                        right_ui.add_space(2.0);
                     }
+
+                    // 5 recessed Flavor toggle pills laid out directly in `right_ui` on the shared centerline.
+                    let pill_gap = if avail_right >= 880.0 {
+                        5.0
+                    } else if !compact_header {
+                        4.0
+                    } else {
+                        3.0
+                    };
+                    right_ui.spacing_mut().item_spacing.x = pill_gap;
+                    for engine in FlavorEngine::all() {
+                        let is_selected = self.state.flavor_engine == engine;
+                        let eng_accent = flavor_accent(engine);
+                        let resp = draw_flavor_toggle_pill(
+                            &mut right_ui,
+                            engine.display_name(),
+                            is_selected,
+                            eng_accent,
+                            compact_header,
+                        );
+                        if resp.clicked() {
+                            self.select_flavor_engine(engine);
+                        }
+                    }
+                    right_ui.spacing_mut().item_spacing.x = base_spacing;
                 }
-                right_ui.spacing_mut().item_spacing.x = base_spacing;
 
                 // Far-right compact utility buttons (`AUDIO` then `PRESETS`)
                 right_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1115,7 +1588,7 @@ impl RoughCutApp {
                                 .clicked()
                             {
                                 ui.close_menu();
-                                self.select_output_device(None);
+                                self.select_output_device(None, ctx);
                             }
                             let devices = self.cached_devices.clone();
                             for dev in devices {
@@ -1128,7 +1601,7 @@ impl RoughCutApp {
                                 };
                                 if ui.selectable_label(is_sel, label).clicked() {
                                     ui.close_menu();
-                                    self.select_output_device(Some(dev.name));
+                                    self.select_output_device(Some(dev.name), ctx);
                                 }
                             }
 
@@ -1352,10 +1825,20 @@ impl RoughCutApp {
                             return;
                         };
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        let track_count = sess.tracks.len().max(1);
+                        let hide_silent = !self.state.include_silent_tracks
+                            && sess.tracks.iter().any(|t| !t.is_silent);
+                        let track_count = sess
+                            .tracks
+                            .iter()
+                            .filter(|t| !hide_silent || !t.is_silent)
+                            .count()
+                            .max(1);
                         let strip_h = (avail_h / track_count as f32).clamp(96.0, 152.0);
 
                         for (idx, track) in sess.tracks.iter_mut().enumerate() {
+                            if hide_silent && track.is_silent {
+                                continue;
+                            }
                             let peak_l = telemetry.stem_peaks_l.get(idx).copied().unwrap_or(0.0);
                             let peak_r = telemetry.stem_peaks_r.get(idx).copied().unwrap_or(0.0);
                             let (hold_l, hold_r) =
@@ -1470,6 +1953,7 @@ impl RoughCutApp {
                                     );
                                     if tame_resp.clicked() && !track.is_silent {
                                         track.tame = !track.tame;
+                                        track.user_touched = true;
                                         mix_changed = true;
                                     }
 
@@ -1634,6 +2118,7 @@ impl RoughCutApp {
                                         .show(ui)
                                         .changed()
                                     {
+                                        track.user_touched = true;
                                         mix_changed = true;
                                     }
                                 },
@@ -1730,10 +2215,12 @@ impl RoughCutApp {
                     );
                 }
 
-                self.draw_banners(ui);
+                self.draw_banners(ctx, ui);
 
                 if self.state.session.is_none() {
                     self.draw_empty_state(ctx, ui, accent);
+                } else if self.state.ui_mode == roughcut_core::config::UiMode::Player {
+                    self.draw_player_stacked_body(ui, telemetry, accent);
                 } else {
                     self.draw_loaded_session_center(ui, telemetry, accent);
                 }
@@ -1746,7 +2233,452 @@ impl RoughCutApp {
         }
     }
 
-    fn draw_banners(&mut self, ui: &mut egui::Ui) {
+    /// Stacked vertical `PLAYER` workspace: compact raw waveform + transport + Master Monitor Gain
+    /// on top, full-width `STEMS` mixer filling the primary body below (`640×480` min viewport).
+    fn draw_player_stacked_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        telemetry: &TelemetrySnapshot,
+        accent: egui::Color32,
+    ) {
+        let avail_h = ui.available_height();
+        let wave_h = (avail_h * 0.28).clamp(88.0, 170.0);
+        let transport_h = 46.0;
+        let mut seek_target: Option<usize> = None;
+        let mut toggle_play = false;
+        let mut toggle_loop = false;
+
+        let mut loop_update: Option<Option<(usize, usize)>> = None;
+
+        // Upper region: raw-only waveform scope with sequential buffer watermark overlay.
+        egui::Frame::none()
+            .fill(BG_RECESS)
+            .stroke(egui::Stroke::new(1.0_f32, BORDER_DARK))
+            .rounding(egui::Rounding::same(3.0))
+            .show(ui, |ui| {
+                ui.set_min_height(wave_h);
+                ui.set_max_height(wave_h);
+                if let Some(sess) = &self.state.session {
+                    let props = WaveformViewProps {
+                        raw: &sess.raw_waveform,
+                        processed: None,
+                        processed_updating: false,
+                        processed_sweep_fraction: None,
+                        playhead_frame: telemetry.playhead_frame,
+                        loop_range: if sess.loop_enabled {
+                            sess.loop_range
+                        } else {
+                            None
+                        },
+                        peak_timestamps_sec: sess
+                            .analysis
+                            .as_ref()
+                            .map_or(&[][..], |a| a.top_energy_timestamps_sec.as_slice()),
+                        cue_markers: sess
+                            .session
+                            .as_ref()
+                            .map_or(sess.probe.metadata.cue_markers.as_slice(), |s| {
+                                s.metadata.cue_markers.as_slice()
+                            }),
+                        accent,
+                        bypassed: false,
+                        show_raw_outline: false,
+                    };
+                    for act in draw_waveform_overview(ui, props) {
+                        match act {
+                            WaveformAction::Seek(f) => seek_target = Some(f),
+                            WaveformAction::SetLoop(r) => loop_update = Some(r),
+                        }
+                    }
+                    // Draw buffer watermark overlay for sequential formats until RAM promotion.
+                    if !sess.supports_direct_seek && !sess.is_ram_promoted {
+                        let total = sess.total_frames().max(1);
+                        let frac = (sess.decoded_watermark_frames as f32 / total as f32)
+                            .clamp(0.0, 1.0);
+                        let rect = ui.max_rect();
+                        let wm_x = rect.left() + rect.width() * frac;
+                        if wm_x < rect.right() {
+                            let mask = egui::Rect::from_min_max(
+                                egui::pos2(wm_x, rect.top()),
+                                rect.max,
+                            );
+                            let clip = ui.painter().clip_rect().intersect(mask);
+                            ui.painter()
+                                .with_clip_rect(clip)
+                                .rect_filled(mask, egui::Rounding::ZERO, with_alpha(BG_CHASSIS, 120));
+                            ui.painter().line_segment(
+                                [egui::pos2(wm_x, rect.top()), egui::pos2(wm_x, rect.bottom())],
+                                egui::Stroke::new(1.0_f32, with_alpha(AMBER_LED, 180)),
+                            );
+                        }
+                    }
+                }
+            });
+
+        // Transport bar: Play/Pause, Loop, timecode, Monitor Gain knob.
+        ui.add_space(4.0);
+        let (bar_rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), transport_h),
+            egui::Sense::hover(),
+        );
+        ui.painter().rect(
+            bar_rect,
+            egui::Rounding::same(3.0),
+            BG_PANEL,
+            egui::Stroke::new(1.0_f32, BORDER_DARK),
+        );
+        let mut bar_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bar_rect.shrink2(egui::vec2(8.0, 4.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        bar_ui.spacing_mut().item_spacing.x = 8.0;
+
+        let play_label = if telemetry.is_playing { "PAUSE" } else { "PLAY" };
+        let play_btn = egui::Button::new(
+            egui::RichText::new(play_label)
+                .size(11.0)
+                .strong()
+                .color(if telemetry.is_playing {
+                    accent
+                } else {
+                    TEXT_PRIMARY
+                }),
+        )
+        .min_size(egui::vec2(58.0, 26.0))
+        .fill(BG_RECESS)
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            if telemetry.is_playing {
+                with_alpha(accent, 150)
+            } else {
+                BORDER_SUBTLE
+            },
+        ));
+        if bar_ui.add(play_btn).clicked() {
+            toggle_play = true;
+        }
+
+        let loop_on = self
+            .state
+            .session
+            .as_ref()
+            .is_some_and(|s| s.loop_enabled);
+        let loop_btn = egui::Button::new(
+            egui::RichText::new("LOOP")
+                .size(10.5)
+                .strong()
+                .color(if loop_on { AMBER_LED } else { TEXT_MUTED }),
+        )
+        .min_size(egui::vec2(48.0, 26.0))
+        .fill(BG_RECESS)
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            if loop_on {
+                with_alpha(AMBER_LED, 140)
+            } else {
+                BORDER_SUBTLE
+            },
+        ));
+        if bar_ui.add(loop_btn).clicked() {
+            toggle_loop = true;
+        }
+
+        if let Some(sess) = &self.state.session {
+            let sr = sess.sample_rate();
+            let total = sess.total_frames();
+            let tc = format!(
+                "{} / {}",
+                format_timecode(telemetry.playhead_frame.min(total), sr),
+                format_timecode(total, sr),
+            );
+            bar_ui.label(
+                egui::RichText::new(tc)
+                    .family(egui::FontFamily::Monospace)
+                    .size(11.0)
+                    .color(TEXT_ENGRAVED),
+            );
+            if !sess.is_analysis_ready() {
+                bar_ui.label(
+                    egui::RichText::new("Analyzing…")
+                        .size(10.0)
+                        .color(with_alpha(AMBER_LED, 200)),
+                );
+            }
+        }
+
+        bar_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mon_resp = ui.add(
+                egui::Slider::new(&mut self.state.monitor_gain_db, -48.0..=12.0)
+                    .fixed_decimals(1)
+                    .suffix(" dB")
+                    .show_value(true),
+            );
+            if mon_resp.changed() {
+                self.audio_engine
+                    .shared()
+                    .set_monitor_gain_db(self.state.monitor_gain_db);
+            }
+            ui.label(
+                egui::RichText::new("MON")
+                    .size(10.0)
+                    .strong()
+                    .color(TEXT_MUTED),
+            );
+        });
+
+        if toggle_play {
+            self.audio_engine.set_playing(!telemetry.is_playing);
+        }
+        if toggle_loop {
+            self.toggle_loop(telemetry.playhead_frame);
+        }
+        if let Some(range_opt) = loop_update {
+            if let Some(sess) = &mut self.state.session {
+                sess.loop_range = range_opt;
+                sess.loop_enabled = range_opt.is_some();
+            }
+            self.audio_engine.set_loop(range_opt);
+        }
+        if let Some(f) = seek_target {
+            self.seek_clamped(f);
+        }
+
+        // Lower region (primary body): full-width `STEMS` mixer with deterministic column rects.
+        ui.add_space(6.0);
+        let any_solo = self.state.any_solo_active();
+        let mut mix_changed = false;
+        let mut solo_changed = false;
+        let row_h = 34.0;
+        let header_h = 18.0;
+
+        // Column header band
+        let (hdr_rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), header_h),
+            egui::Sense::hover(),
+        );
+        let col_x = |frac: f32| hdr_rect.left() + hdr_rect.width() * frac;
+        let painter = ui.painter();
+        let hdr_font = egui::FontId::new(9.5, egui::FontFamily::Monospace);
+        painter.text(
+            egui::pos2(hdr_rect.left() + 8.0, hdr_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "TRK / NAME",
+            hdr_font.clone(),
+            TEXT_MUTED,
+        );
+        painter.text(
+            egui::pos2(col_x(0.32), hdr_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "METER",
+            hdr_font.clone(),
+            TEXT_MUTED,
+        );
+        painter.text(
+            egui::pos2(col_x(0.48), hdr_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "M / S / TAME",
+            hdr_font.clone(),
+            TEXT_MUTED,
+        );
+        painter.text(
+            egui::pos2(col_x(0.68), hdr_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "PAN",
+            hdr_font.clone(),
+            TEXT_MUTED,
+        );
+        painter.text(
+            egui::pos2(col_x(0.82), hdr_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "TRIM",
+            hdr_font,
+            TEXT_MUTED,
+        );
+
+        egui::ScrollArea::vertical()
+            .id_salt("player_stems_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let Some(sess) = &mut self.state.session else {
+                    return;
+                };
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let hide_silent = !self.state.include_silent_tracks
+                    && sess.tracks.iter().any(|t| !t.is_silent);
+                for (idx, track) in sess.tracks.iter_mut().enumerate() {
+                    if hide_silent && track.is_silent {
+                        continue;
+                    }
+                    let row_w = ui.available_width();
+                    let (row_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(row_w, row_h),
+                        egui::Sense::hover(),
+                    );
+                    if !ui.is_rect_visible(row_rect) {
+                        continue;
+                    }
+                    let rx = |frac: f32| row_rect.left() + row_rect.width() * frac;
+                    let base = if track.solo {
+                        blend_color(BG_PANEL, AMBER_LED, 0.06)
+                    } else {
+                        BG_PANEL
+                    };
+                    let clip = ui.painter().clip_rect().intersect(row_rect);
+                    let row_painter = ui.painter().with_clip_rect(clip);
+                    row_painter.rect(
+                        row_rect,
+                        egui::Rounding::same(2.0),
+                        base,
+                        egui::Stroke::new(1.0_f32, BORDER_DARK),
+                    );
+
+                    // Col 1: Track index + truncated name with elide tooltip
+                    let name_max_w = (row_rect.width() * 0.29).max(60.0);
+                    let label = format!("{:02} {}", track.track_index, track.name);
+                    let mut job = egui::text::LayoutJob::single_section(
+                        label,
+                        egui::TextFormat::simple(
+                            egui::FontId::new(11.0, egui::FontFamily::Proportional),
+                            if track.mute || (any_solo && !track.solo) {
+                                TEXT_MUTED
+                            } else {
+                                TEXT_PRIMARY
+                            },
+                        ),
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(name_max_w);
+                    let galley = row_painter.layout_job(job);
+                    let name_elided = galley.elided;
+                    let name_pos = egui::pos2(
+                        row_rect.left() + 8.0,
+                        row_rect.center().y - galley.size().y * 0.5,
+                    );
+                    row_painter.galley(name_pos, galley, TEXT_PRIMARY);
+                    if name_elided {
+                        let name_rect = egui::Rect::from_min_size(
+                            egui::pos2(row_rect.left() + 8.0, row_rect.top()),
+                            egui::vec2(name_max_w, row_rect.height()),
+                        );
+                        ui.interact(
+                            name_rect,
+                            ui.id().with(("player_trk_name", track.track_index)),
+                            egui::Sense::hover(),
+                        )
+                        .on_hover_text(&track.name);
+                    }
+
+                    // Col 2: Mini level meter
+                    let meter_rect = egui::Rect::from_min_max(
+                        egui::pos2(rx(0.32), row_rect.center().y - 5.0),
+                        egui::pos2((rx(0.46)).max(rx(0.32) + 20.0), row_rect.center().y + 5.0),
+                    );
+                    let peak_l = telemetry.stem_peaks_l.get(idx).copied().unwrap_or(0.0);
+                    let peak_r = telemetry.stem_peaks_r.get(idx).copied().unwrap_or(0.0);
+                    let peak = peak_l.max(peak_r).clamp(0.0, 1.0);
+                    row_painter.rect_filled(meter_rect, egui::Rounding::same(2.0), BG_RECESS);
+                    if peak > 0.0 {
+                        let fill_w = meter_rect.width() * peak;
+                        let fill_col = if peak > 0.95 { CLIP_RED } else { accent };
+                        row_painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                meter_rect.min,
+                                egui::vec2(fill_w, meter_rect.height()),
+                            ),
+                            egui::Rounding::same(2.0),
+                            fill_col,
+                        );
+                    }
+
+                    // Col 3: M / S / TAME buttons
+                    let btn_rect = egui::Rect::from_min_max(
+                        egui::pos2(rx(0.48), row_rect.top() + 5.0),
+                        egui::pos2(rx(0.67), row_rect.bottom() - 5.0),
+                    );
+                    let mut btn_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(btn_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    btn_ui.spacing_mut().item_spacing.x = 3.0;
+                    if btn_ui
+                        .selectable_label(track.mute, egui::RichText::new("M").size(10.0).strong())
+                        .clicked()
+                    {
+                        track.mute = !track.mute;
+                        mix_changed = true;
+                    }
+                    if btn_ui
+                        .selectable_label(track.solo, egui::RichText::new("S").size(10.0).strong())
+                        .clicked()
+                    {
+                        track.solo = !track.solo;
+                        solo_changed = true;
+                    }
+                    if btn_ui
+                        .selectable_label(
+                            track.tame,
+                            egui::RichText::new("T").size(10.0).strong(),
+                        )
+                        .on_hover_text("Auto Peak Tamer")
+                        .clicked()
+                        && !track.is_silent
+                    {
+                        track.tame = !track.tame;
+                        track.user_touched = true;
+                        mix_changed = true;
+                    }
+
+                    // Col 4: PAN slider
+                    let pan_rect = egui::Rect::from_min_max(
+                        egui::pos2(rx(0.68), row_rect.top() + 6.0),
+                        egui::pos2(rx(0.81), row_rect.bottom() - 6.0),
+                    );
+                    let mut pan_ui = ui.new_child(egui::UiBuilder::new().max_rect(pan_rect));
+                    pan_ui.spacing_mut().slider_width = (pan_rect.width() - 6.0).max(24.0);
+                    if pan_ui
+                        .add(
+                            egui::Slider::new(&mut track.pan, -1.0..=1.0)
+                                .show_value(false),
+                        )
+                        .on_hover_text(format!("PAN {:+.2}", track.pan))
+                        .changed()
+                    {
+                        mix_changed = true;
+                    }
+
+                    // Col 5: TRIM slider + dB readout
+                    let trim_rect = egui::Rect::from_min_max(
+                        egui::pos2(rx(0.82), row_rect.top() + 6.0),
+                        egui::pos2(row_rect.right() - 8.0, row_rect.bottom() - 6.0),
+                    );
+                    let mut trim_ui = ui.new_child(egui::UiBuilder::new().max_rect(trim_rect));
+                    trim_ui.spacing_mut().slider_width = (trim_rect.width() - 48.0).max(24.0);
+                    if trim_ui
+                        .add(
+                            egui::Slider::new(&mut track.trim_db, -24.0..=24.0)
+                                .fixed_decimals(1)
+                                .suffix(" dB"),
+                        )
+                        .changed()
+                    {
+                        track.user_touched = true;
+                        mix_changed = true;
+                    }
+                }
+            });
+
+        if mix_changed || solo_changed {
+            let tracks = self.state.live_track_params();
+            self.audio_engine.shared().set_tracks(&tracks);
+            if mix_changed {
+                self.workers.schedule_calibration(CALIBRATION_DEBOUNCE_MS);
+                self.reset_done_export_state();
+            }
+        }
+    }
+
+    fn draw_banners(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         if let Some(err) = self.audio_engine.last_error().map(str::to_owned) {
             egui::Frame::none()
                 .fill(with_alpha(CLIP_RED, 35))
@@ -1760,7 +2692,7 @@ impl RoughCutApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("RETRY").clicked() {
                                 let dev = self.audio_engine.selected_device_name().map(str::to_owned);
-                                self.select_output_device(dev);
+                                self.select_output_device(dev, ctx);
                             }
                         });
                     });
@@ -2022,8 +2954,16 @@ impl RoughCutApp {
                         } else {
                             None
                         },
-                        peak_timestamps_sec: &sess.analysis.top_energy_timestamps_sec,
-                        cue_markers: &sess.session.metadata.cue_markers,
+                        peak_timestamps_sec: sess
+                            .analysis
+                            .as_ref()
+                            .map_or(&[][..], |a| a.top_energy_timestamps_sec.as_slice()),
+                        cue_markers: sess
+                            .session
+                            .as_ref()
+                            .map_or(sess.probe.metadata.cue_markers.as_slice(), |s| {
+                                s.metadata.cue_markers.as_slice()
+                            }),
                         accent,
                         bypassed: self.state.bypass,
                         show_raw_outline: self.show_raw_outline,
@@ -2052,16 +2992,20 @@ impl RoughCutApp {
 
             if let Some(sess) = &self.state.session {
                 let total_frames = sess.raw_waveform.total_frames;
-                let sr = sess.session.metadata.sample_rate.max(1);
+                let sr = sess.sample_rate();
                 let loop_enabled = sess.loop_enabled;
                 let has_loop_range = sess.loop_range.is_some();
                 let peaks: Vec<f64> = sess
                     .analysis
-                    .top_energy_timestamps_sec
-                    .iter()
-                    .take(3)
-                    .copied()
-                    .collect();
+                    .as_ref()
+                    .map(|a| {
+                        a.top_energy_timestamps_sec
+                            .iter()
+                            .take(3)
+                            .copied()
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
                 let mut footer_ui = ui.new_child(
                     egui::UiBuilder::new()
@@ -2166,14 +3110,14 @@ impl RoughCutApp {
                     format_timecode(total_frames, sr),
                 );
                 let mut summary_parts = vec![
-                    truncate_label(&sess.session.name, 22),
-                    format!("{} kHz", format_khz(sess.session.metadata.sample_rate)),
+                    truncate_label(&sess.probe.name, 22),
+                    format!("{} kHz", format_khz(sr)),
                 ];
                 if let Some(bpm) = sess
-                    .session
+                    .probe
                     .metadata
                     .bpm_acid
-                    .or(sess.session.metadata.bpm_detected)
+                    .or(sess.probe.metadata.bpm_detected)
                 {
                     summary_parts.push(format!("{bpm:.0} BPM"));
                 }
@@ -2181,18 +3125,22 @@ impl RoughCutApp {
                 summary_parts.push(format!("CAL {cal_db:+.1} dB"));
                 let summary_text = summary_parts.join(" · ");
 
-                let raw_lufs = if sess.analysis.raw_sum_lufs.is_finite() {
-                    format!("{:.1}", sess.analysis.raw_sum_lufs)
-                } else {
-                    "-inf".to_owned()
-                };
+                let raw_lufs = sess
+                    .analysis
+                    .as_ref()
+                    .filter(|a| a.raw_sum_lufs.is_finite())
+                    .map_or_else(|| "-inf".to_owned(), |a| format!("{:.1}", a.raw_sum_lufs));
+                let raw_crest = sess
+                    .analysis
+                    .as_ref()
+                    .map_or(0.0, |a| a.raw_sum_crest_factor_db);
                 let summary_tip = format!(
                     "{} ({}) | {}-bit | RAW {} LUFS | CREST {:.1} dB | MAKEUP {:+.1} dB",
-                    sess.session.name,
-                    sess.session.source_kind.to_string().to_ascii_uppercase(),
-                    sess.session.metadata.bit_depth,
+                    sess.probe.name,
+                    sess.probe.source_kind.to_string().to_ascii_uppercase(),
+                    sess.probe.metadata.bit_depth,
                     raw_lufs,
-                    sess.analysis.raw_sum_crest_factor_db,
+                    raw_crest,
                     sess.calibration.preview_makeup_db[f_idx],
                 );
 
@@ -2326,9 +3274,9 @@ impl RoughCutApp {
                 draw_session_readout_card(
                     ui,
                     &title,
-                    self.state.loading_probe.as_ref(),
-                    self.state.loading_analysis.as_ref(),
-                    self.state.loading_size_bytes,
+                    None,
+                    None,
+                    None,
                     self.state.loading_progress.as_ref(),
                     time_sec,
                     accent,
@@ -2345,7 +3293,7 @@ impl RoughCutApp {
         let Some(sess) = &self.state.session else {
             return;
         };
-        let title = format!("SESSION INFO — {}", truncate_label(&sess.session.name, 42));
+        let title = format!("SESSION INFO — {}", truncate_label(&sess.probe.name, 42));
         let time_sec = ctx.input(|i| i.time);
         let mut close_clicked = false;
 
@@ -2357,7 +3305,7 @@ impl RoughCutApp {
                     ui,
                     &title,
                     Some(&sess.probe),
-                    Some(&sess.analysis),
+                    sess.analysis.as_ref(),
                     Some(sess.size_bytes),
                     None,
                     time_sec,
@@ -2616,10 +3564,27 @@ impl RoughCutApp {
 
         let mut action = RenderAction::None;
         let has_session = self.state.session.is_some();
+        let analysis_ready = self
+            .state
+            .session
+            .as_ref()
+            .is_some_and(crate::state::LoadedSessionState::is_analysis_ready);
 
         match &self.state.export_state {
             ExportUiState::Idle | ExportUiState::Failed(_) => {
-                if draw_metallic_render_button(ui, "RENDER", None, has_session).clicked() {
+                let can_render = has_session && analysis_ready;
+                let btn_label = if has_session && !analysis_ready {
+                    "Analyzing…"
+                } else {
+                    "RENDER"
+                };
+                let resp = draw_metallic_render_button(ui, btn_label, None, can_render);
+                let resp = if has_session && !analysis_ready {
+                    resp.on_hover_text("Waiting for background Pass 1 analysis to finish")
+                } else {
+                    resp
+                };
+                if can_render && resp.clicked() {
                     action = RenderAction::TriggerRender;
                 }
             }
@@ -2797,8 +3762,10 @@ impl RoughCutApp {
         self.handle_shortcuts(ctx, &telemetry);
 
         self.draw_top_bar(ctx, &telemetry);
-        self.draw_bottom_bar(ctx, &telemetry);
-        self.draw_stems_drawer(ctx, &telemetry);
+        if self.state.ui_mode == roughcut_core::config::UiMode::Master {
+            self.draw_bottom_bar(ctx, &telemetry);
+            self.draw_stems_drawer(ctx, &telemetry);
+        }
         self.draw_central_panel(ctx, &telemetry);
 
         let meters_active = telemetry.vu_gr_db.abs() > 1e-4
@@ -2855,6 +3822,68 @@ fn step_peak_hold(hold: &mut f32, timer: &mut f32, peak: f32, dt: f32, decay_fac
             *hold = 0.0;
         }
     }
+}
+
+fn draw_mode_segmented_toggle(
+    ui: &mut egui::Ui,
+    current: roughcut_core::config::UiMode,
+    accent: egui::Color32,
+    compact: bool,
+) -> Option<roughcut_core::config::UiMode> {
+    let mut clicked = None;
+    let is_player = current == roughcut_core::config::UiMode::Player;
+    let btn_w = if compact { 34.0 } else { 54.0 };
+    let btn_h = if compact { 22.0 } else { 24.0 };
+    let font_size = if compact { 9.0 } else { 10.0 };
+    let (player_lbl, master_lbl) = if compact {
+        ("PLR", "MST")
+    } else {
+        ("PLAYER", "MASTER")
+    };
+    let make_btn = |label: &str, active: bool| {
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(font_size)
+                .strong()
+                .color(if active { accent } else { TEXT_MUTED }),
+        )
+        .min_size(egui::vec2(btn_w, btn_h))
+        .fill(if active {
+            with_alpha(accent, 34)
+        } else {
+            BG_RECESS
+        })
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            if active {
+                with_alpha(accent, 150)
+            } else {
+                BORDER_SUBTLE
+            },
+        ))
+        .rounding(egui::Rounding::same(2.0))
+    };
+
+    let old_spacing = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = 2.0;
+    if ui
+        .add(make_btn(player_lbl, is_player))
+        .on_hover_text("PLAYER mode")
+        .clicked()
+        && !is_player
+    {
+        clicked = Some(roughcut_core::config::UiMode::Player);
+    }
+    if ui
+        .add(make_btn(master_lbl, !is_player))
+        .on_hover_text("MASTER mode")
+        .clicked()
+        && is_player
+    {
+        clicked = Some(roughcut_core::config::UiMode::Master);
+    }
+    ui.spacing_mut().item_spacing.x = old_spacing;
+    clicked
 }
 
 fn draw_tame_led_toggle(ui: &mut egui::Ui, active: bool, disabled: bool) -> egui::Response {
@@ -3109,7 +4138,7 @@ mod tests {
     use super::*;
     use crate::state::TrackUiState;
     use roughcut_core::config::{MacroSettings, MetadataOverrides};
-    use roughcut_core::dsp::{LiveCalibrationTable, WaveformBin, WaveformOverview};
+    use roughcut_core::dsp::{WaveformBin, WaveformOverview};
     use roughcut_core::ingest::{
         MultitrackSession, SessionMetadata, SessionProbe, SourceKind, StemChannels, StemTrack,
         TrackProbe,
@@ -3183,18 +4212,25 @@ mod tests {
             total_frames: frames,
             sample_rate: sr,
         };
-        app.state.load_session_bundle(
-            session,
+        let n_tracks = probe.tracks.len();
+        app.state.apply_probed_session(
             probe,
             1024 * 1024,
-            analysis,
-            resolved,
             PathBuf::from("/tmp/app_test.roughcut.toml"),
             false,
             MetadataOverrides::default(),
-            raw_wf,
-            LiveCalibrationTable::default(),
+            &vec![0.0; n_tracks],
+            &vec![false; n_tracks],
+            resolved,
+            true,
+            &vec![false; n_tracks],
         );
+        if let Some(s) = &mut app.state.session {
+            s.session = Some(session);
+            s.analysis = Some(analysis);
+            s.raw_waveform = raw_wf;
+            s.is_ram_promoted = true;
+        }
     }
 
     #[test]
@@ -3276,7 +4312,6 @@ mod tests {
             0.75,
             "Analyzing stems",
         ));
-        app.state.loading_size_bytes = Some(464_000_000);
         let _ = ctx.run(raw_input, |ctx| {
             app.update_ui(ctx);
         });
@@ -3558,6 +4593,7 @@ mod tests {
             tame: false,
             mute: false,
             solo: false,
+            user_touched: false,
         };
         assert_eq!(format_track_quick_info(&sample_track, 120.0), "ST · -18 dB · CF 12");
         assert_eq!(format_track_quick_info(&sample_track, 150.0), "ST · -18.4 dB · CF 12.1");
@@ -3721,6 +4757,230 @@ mod tests {
         assert!(saw_lim, "expected 'LIM' marking in footer VU meter");
         assert!(saw_ceil, "expected 'CEIL ...' marking in footer VU meter");
         assert!(saw_out, "expected 'OUT ...' marking in footer VU meter");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn player_layout_renders_at_min_viewport_and_master_gates_render_while_analyzing() {
+        use roughcut_core::config::UiMode;
+        use roughcut_core::ingest::{SessionMetadata, SessionProbe, SourceKind, TrackProbe};
+
+        let dir = std::env::temp_dir().join(format!(
+            "roughcut_player_layout_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::resolve(Some(&dir)).expect("config store");
+        let hub = FileOpenHub::new_with_cli_arg(None);
+        let mut app = RoughCutApp::new_for_test(store, hub);
+
+        let probe = SessionProbe {
+            source_path: dir.join("jam.wav"),
+            source_kind: SourceKind::WavFile,
+            name: "jam".to_owned(),
+            metadata: SessionMetadata {
+                sample_rate: 48_000,
+                bit_depth: 24,
+                num_frames: 48_000 * 10,
+                bpm_acid: None,
+                bpm_detected: None,
+                bwf: None,
+                cue_markers: Vec::new(),
+                raw_riff_chunks: Vec::new(),
+            },
+            tracks: vec![
+                TrackProbe {
+                    track_index: 1,
+                    source_channels: (1, 1),
+                    name: "Kick".to_owned(),
+                    is_stereo: false,
+                    is_silent: Some(false),
+                    peak_dbfs: Some(-6.0),
+                    rms_dbfs: Some(-18.0),
+                },
+                TrackProbe {
+                    track_index: 2,
+                    source_channels: (2, 3),
+                    name: "Keys".to_owned(),
+                    is_stereo: true,
+                    is_silent: Some(false),
+                    peak_dbfs: Some(-4.0),
+                    rms_dbfs: Some(-16.0),
+                },
+            ],
+        };
+        let resolved = app.state.build_resolved_config(false).expect("resolved");
+        app.state.apply_probed_session(
+            probe,
+            1024,
+            dir.join("jam.roughcut.toml"),
+            false,
+            roughcut_core::config::MetadataOverrides::default(),
+            &[0.0, 0.0],
+            &[false, false],
+            resolved,
+            false,
+            &[false, false],
+        );
+
+        let ctx = egui::Context::default();
+        // 1. `PLAYER` mode at 640x480 renders cleanly with PLAYER/MASTER toggle and STEMS mixer.
+        app.set_ui_mode(&ctx, UiMode::Player);
+        assert_eq!(app.state.ui_mode, UiMode::Player);
+        let raw_player = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let out_player = ctx.run(raw_player, |ctx| app.update_ui(ctx));
+        let mut texts = Vec::new();
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(ts) => out.push(ts.galley.text().to_owned()),
+                egui::Shape::Vec(children) => {
+                    for ch in children {
+                        collect_texts(ch, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &out_player.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t.contains("PLAYER")), "expected PLAYER toggle");
+        assert!(texts.iter().any(|t| t.contains("MASTER")), "expected MASTER toggle");
+        assert!(texts.iter().any(|t| t.contains("Kick")), "expected Kick track row in PLAYER stacked mixer");
+
+        // 2. `MASTER` mode while `analysis` is `None` shows `Analyzing…` on the disabled render button.
+        app.set_ui_mode(&ctx, UiMode::Master);
+        let mk_master_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(mk_master_input(), |ctx| app.update_ui(ctx));
+        let out_master = ctx.run(mk_master_input(), |ctx| app.update_ui(ctx));
+        let mut master_texts = Vec::new();
+        for clipped in &out_master.shapes {
+            collect_texts(&clipped.shape, &mut master_texts);
+        }
+        assert!(
+            master_texts
+                .iter()
+                .any(|t| t.to_ascii_uppercase().contains("ANALYZING")),
+            "expected MASTER [ RENDER ] button to show Analyzing… while analysis is pending (got: {master_texts:?})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_scoped_shortcuts_isolate_player_and_master() {
+        use roughcut_core::config::UiMode;
+        use roughcut_core::ingest::{SessionMetadata, SessionProbe, SourceKind, TrackProbe};
+
+        let dir = std::env::temp_dir().join(format!(
+            "roughcut_shortcuts_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::resolve(Some(&dir)).expect("config store");
+        let hub = FileOpenHub::new_with_cli_arg(None);
+        let mut app = RoughCutApp::new_for_test(store, hub);
+        let probe = SessionProbe {
+            source_path: dir.join("s.wav"),
+            source_kind: SourceKind::WavFile,
+            name: "s".to_owned(),
+            metadata: SessionMetadata {
+                sample_rate: 48_000,
+                bit_depth: 24,
+                num_frames: 48_000 * 30,
+                bpm_acid: None,
+                bpm_detected: None,
+                bwf: None,
+                cue_markers: Vec::new(),
+                raw_riff_chunks: Vec::new(),
+            },
+            tracks: vec![TrackProbe {
+                track_index: 1,
+                source_channels: (1, 1),
+                name: "Vox".to_owned(),
+                is_stereo: false,
+                is_silent: Some(false),
+                peak_dbfs: None,
+                rms_dbfs: None,
+            }],
+        };
+        let resolved = app.state.build_resolved_config(false).expect("resolved");
+        app.state.apply_probed_session(
+            probe,
+            100,
+            dir.join("s.roughcut.toml"),
+            false,
+            roughcut_core::config::MetadataOverrides::default(),
+            &[0.0],
+            &[false],
+            resolved,
+            true,
+            &[false],
+        );
+
+        let key_event = |key: egui::Key, shift: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                shift,
+                ..Default::default()
+            },
+        };
+
+        let ctx = egui::Context::default();
+        app.set_ui_mode(&ctx, UiMode::Player);
+
+        // In PLAYER: `Num1` mutes track 1 (scheduling calibration & resetting Done badge),
+        // `Shift+Num1` solos track 1, `B` is ignored.
+        app.state.export_state = ExportUiState::Failed("stale error".to_owned());
+        let mut inp = egui::RawInput::default();
+        inp.events.push(key_event(egui::Key::Num1, false));
+        inp.events.push(key_event(egui::Key::B, false));
+        let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+        assert!(app.state.session.as_ref().unwrap().tracks[0].mute);
+        assert!(!app.state.bypass, "`B` must be ignored in PLAYER mode");
+        assert!(app.workers.is_calibration_pending(), "PLAYER mute must schedule calibration");
+        assert!(matches!(app.state.export_state, ExportUiState::Idle), "PLAYER mute must reset Done export badge");
+
+        let mut inp = egui::RawInput::default();
+        inp.modifiers.shift = true;
+        inp.events.push(egui::Event::Key {
+            key: egui::Key::Num1,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        });
+        inp.events.push(key_event(egui::Key::Num1, true));
+        let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+        assert!(app.state.session.as_ref().unwrap().tracks[0].solo);
+
+        // In MASTER: `Num2` selects Tube60 and `B` toggles bypass without muting track 1.
+        app.set_ui_mode(&ctx, UiMode::Master);
+        let mut inp = egui::RawInput::default();
+        inp.events.push(key_event(egui::Key::Num2, false));
+        inp.events.push(key_event(egui::Key::B, false));
+        let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+        assert_eq!(app.state.flavor_engine, FlavorEngine::Tube60);
+        assert!(app.state.bypass);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

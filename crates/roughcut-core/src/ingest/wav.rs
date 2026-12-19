@@ -45,6 +45,146 @@ impl WavSource {
             tracks,
         })
     }
+
+    pub(crate) fn open_stream(
+        &self,
+        options: &IngestOptions,
+    ) -> Result<WavChunkReader, IngestError> {
+        WavChunkReader::open(&self.path, options.channel_grouping)
+    }
+}
+
+/// Random-access streaming reader for interleaved WAV / RF64 files.
+pub struct WavChunkReader {
+    path: PathBuf,
+    reader: BufReader<File>,
+    hdr: WavHeaderInfo,
+    grouping: ChannelGrouping,
+    probe: SessionProbe,
+    frame_bytes: usize,
+    current_frame: usize,
+    raw_buf: Vec<u8>,
+}
+
+impl WavChunkReader {
+    pub fn open(path: &Path, grouping: ChannelGrouping) -> Result<Self, IngestError> {
+        let file = File::open(path).map_err(|source| IngestError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut reader = BufReader::new(file);
+        let (hdr, meta) = riff::parse_wav_stream(&mut reader)?;
+        let num_ch = usize::from(hdr.num_channels).max(1);
+        let bytes_per_sample = usize::from(hdr.bit_depth / 8);
+        let frame_bytes = num_ch.saturating_mul(bytes_per_sample);
+        if frame_bytes == 0 {
+            return Err(IngestError::InvalidRiff("zero frame byte size".to_owned()));
+        }
+        let tracks = probe_tracks_for_channel_count(num_ch, grouping);
+        let probe = SessionProbe {
+            source_path: path.to_path_buf(),
+            source_kind: SourceKind::WavFile,
+            name: derive_session_name(path),
+            metadata: session_metadata_from_wav(&hdr, meta, None),
+            tracks,
+        };
+        reader
+            .seek(SeekFrom::Start(hdr.data_offset))
+            .map_err(|e| IngestError::InvalidRiff(format!("seek to WAV data failed: {e}")))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            reader,
+            hdr,
+            grouping,
+            probe,
+            frame_bytes,
+            current_frame: 0,
+            raw_buf: Vec::new(),
+        })
+    }
+}
+
+impl crate::ingest::stream::MultitrackChunkReader for WavChunkReader {
+    fn probe(&self) -> &SessionProbe {
+        &self.probe
+    }
+
+    fn supports_direct_seek(&self) -> bool {
+        true
+    }
+
+    fn current_frame(&self) -> usize {
+        self.current_frame
+    }
+
+    fn read_chunk(
+        &mut self,
+        max_frames: usize,
+    ) -> Result<Option<crate::ingest::stream::AudioChunk>, IngestError> {
+        if max_frames == 0 || self.current_frame >= self.hdr.num_frames {
+            return Ok(None);
+        }
+        let remaining_frames = self.hdr.num_frames - self.current_frame;
+        let frames_to_read = max_frames.min(remaining_frames);
+        let bytes_to_read = frames_to_read.saturating_mul(self.frame_bytes);
+        if self.raw_buf.len() < bytes_to_read {
+            self.raw_buf.resize(bytes_to_read, 0);
+        }
+        let mut filled = 0usize;
+        while filled < bytes_to_read {
+            match self.reader.read(&mut self.raw_buf[filled..bytes_to_read]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(source) => {
+                    return Err(IngestError::Io {
+                        path: self.path.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+        let complete_frames = filled / self.frame_bytes;
+        if complete_frames == 0 {
+            self.current_frame = self.hdr.num_frames;
+            return Ok(None);
+        }
+        let num_ch = usize::from(self.hdr.num_channels).max(1);
+        let mut channels: Vec<Vec<f32>> = (0..num_ch)
+            .map(|_| Vec::with_capacity(complete_frames))
+            .collect();
+        deinterleave_pcm_bytes(
+            &self.raw_buf[..complete_frames * self.frame_bytes],
+            num_ch,
+            self.hdr.bit_depth,
+            self.hdr.is_float,
+            &mut channels,
+        )?;
+        let start_frame = self.current_frame;
+        self.current_frame += complete_frames;
+        let tracks = crate::ingest::stream::group_chunk_channels(channels, self.grouping);
+        Ok(Some(crate::ingest::stream::AudioChunk {
+            start_frame,
+            num_frames: complete_frames,
+            tracks,
+        }))
+    }
+
+    fn seek_frame(&mut self, target_frame: usize) -> Result<(), IngestError> {
+        let clamped = target_frame.min(self.hdr.num_frames);
+        let byte_offset = self
+            .hdr
+            .data_offset
+            .saturating_add((clamped as u64).saturating_mul(self.frame_bytes as u64));
+        self.reader
+            .seek(SeekFrom::Start(byte_offset))
+            .map_err(|source| IngestError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        self.current_frame = clamped;
+        Ok(())
+    }
 }
 
 impl MultitrackSource for WavSource {

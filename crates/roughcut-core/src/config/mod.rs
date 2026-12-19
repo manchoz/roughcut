@@ -11,7 +11,7 @@ pub use types::{
     FlavorProfile, GlobalConfig, MacroOverrides, MacroSettings, MetadataConfig, MetadataOverrides,
     OutputDirectoryMode, ProcessingDefaults, ResolvedConfig, ResolvedMetadataConfig,
     ResolvedTrackConfig, RuntimeOverrides, SessionSidecar, SetupProfile, TrackOverride, UiConfig,
-    WavBitDepth, CONFIG_SCHEMA_VERSION, MAX_RECENT_SESSIONS,
+    UiMode, WavBitDepth, CONFIG_SCHEMA_VERSION, MAX_RECENT_SESSIONS,
 };
 
 #[cfg(test)]

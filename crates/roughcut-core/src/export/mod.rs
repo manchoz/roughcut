@@ -21,11 +21,13 @@ use crate::config::{
 };
 use crate::dsp::{
     limit_normalized_stereo, normalize_stereo_lufs, prepare_session_owned_with_progress,
-    render_master_bus_streaming_with_progress, render_master_bus_with_progress, DspError,
-    FinalizerReport, MasterBusRender, MasteringFlavor, PipelineOptions, PreparedSession,
-    SessionAnalysis, StereoSumMetrics, OFFLINE_LOOKAHEAD_MS,
+    render_master_bus_from_reader_with_progress, render_master_bus_streaming_with_progress,
+    render_master_bus_with_progress, DspError, FinalizerReport, MasterBusRender, MasteringFlavor,
+    PipelineOptions, PreparedSession, SessionAnalysis, StereoSumMetrics, OFFLINE_LOOKAHEAD_MS,
 };
-use crate::ingest::{MultitrackSession, PreservedRiffChunk, SessionMetadata};
+use crate::ingest::{
+    MultitrackChunkReader, MultitrackSession, PreservedRiffChunk, SessionMetadata, SessionProbe,
+};
 use crate::progress::{emit_progress, ProgressCallback, ProgressEvent, ProgressStage};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -143,6 +145,16 @@ impl ExportSessionContext {
             source_path: session.source_path.clone(),
             session_name: session.name.clone(),
             metadata: session.metadata.clone(),
+        }
+    }
+
+    /// Extracts export context from a header-only [`SessionProbe`] (for `> 15 min` streaming exports).
+    #[must_use]
+    pub fn from_probe(probe: &SessionProbe) -> Self {
+        Self {
+            source_path: probe.source_path.clone(),
+            session_name: probe.name.clone(),
+            metadata: probe.metadata.clone(),
         }
     }
 }
@@ -299,6 +311,34 @@ pub fn export_session_with_analysis(
         progress,
     )?;
     finish_export_from_bus(&ctx, session.metadata.sample_rate, bus, config, options)
+}
+
+/// Streams multitrack stems from `reader` through Pass 1 preconditioners and Pass 2 mastering,
+/// buffering only the stereo `f32` master in RAM (`~11.5 MB/min` at 48 kHz) before finalizing.
+pub fn export_stream_with_analysis(
+    reader: &mut dyn MultitrackChunkReader,
+    analysis: &SessionAnalysis,
+    flavor: &mut dyn MasteringFlavor,
+    config: &ResolvedConfig,
+    options: &ExportOptions,
+) -> Result<ExportReport, ExportError> {
+    let _ = collect_unique_formats(config)?;
+    let mut pipeline_opts =
+        PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
+    pipeline_opts.bypass = options.bypass;
+
+    let mut ctx = ExportSessionContext::from_probe(reader.probe());
+    let sr = ctx.metadata.sample_rate;
+    let progress = options.progress.as_ref();
+    let bus = render_master_bus_from_reader_with_progress(
+        reader,
+        analysis,
+        flavor,
+        &pipeline_opts,
+        progress,
+    )?;
+    ctx.metadata.num_frames = bus.left.len();
+    finish_export_from_bus(&ctx, sr, bus, config, options)
 }
 
 /// Runs Pass 1 + Pass 2 + multi-format export for `session`.

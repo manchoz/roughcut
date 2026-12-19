@@ -935,3 +935,300 @@ fn prepared_session_owned_matches_process_session_and_short_streaming_analysis()
         );
     }
 }
+
+#[test]
+fn streaming_session_analyzer_matches_analyze_session() {
+    use crate::ingest::{AudioChunk, SessionProbe, TrackProbe};
+
+    let sr = 48_000_u32;
+    let frames = 48_000_usize;
+    let sess = make_session(
+        sr,
+        vec![
+            StemTrack {
+                track_index: 1,
+                source_channels: (1, 1),
+                name: "Kick".to_owned(),
+                audio: StemChannels::Mono(sine_buffer(110.0, 0.35, sr, frames)),
+                is_silent: false,
+            },
+            StemTrack {
+                track_index: 2,
+                source_channels: (2, 3),
+                name: "Keys".to_owned(),
+                audio: StemChannels::Stereo([
+                    sine_buffer(440.0, 0.25, sr, frames),
+                    sine_buffer(660.0, 0.2, sr, frames),
+                ]),
+                is_silent: false,
+            },
+        ],
+    );
+
+    let batch = analyze_session(&sess, -18.0, 16.0);
+    let probe = SessionProbe {
+        source_path: sess.source_path.clone(),
+        source_kind: sess.source_kind,
+        name: sess.name.clone(),
+        metadata: sess.metadata.clone(),
+        tracks: sess
+            .tracks
+            .iter()
+            .map(|t| TrackProbe {
+                track_index: t.track_index,
+                source_channels: t.source_channels,
+                name: t.name.clone(),
+                is_stereo: matches!(t.audio, StemChannels::Stereo(_)),
+                is_silent: Some(t.is_silent),
+                peak_dbfs: None,
+                rms_dbfs: None,
+            })
+            .collect(),
+    };
+
+    let mut analyzer = StreamingSessionAnalyzer::new(&probe, -18.0, 16.0);
+    let chunk_size = 7_777_usize;
+    let mut pos = 0usize;
+    while pos < frames {
+        let end = (pos + chunk_size).min(frames);
+        let tracks = sess
+            .tracks
+            .iter()
+            .map(|t| match &t.audio {
+                StemChannels::Mono(ch) => StemChannels::Mono(ch[pos..end].to_vec()),
+                StemChannels::Stereo([l, r]) => {
+                    StemChannels::Stereo([l[pos..end].to_vec(), r[pos..end].to_vec()])
+                }
+            })
+            .collect();
+        analyzer.push_chunk(&AudioChunk {
+            start_frame: pos,
+            num_frames: end - pos,
+            tracks,
+        });
+        pos = end;
+    }
+    let streamed = analyzer.finish();
+
+    assert_eq!(batch.stems.len(), streamed.stems.len());
+    for (b, s) in batch.stems.iter().zip(streamed.stems.iter()) {
+        assert_eq!(b.track_index, s.track_index);
+        assert_eq!(b.is_silent, s.is_silent);
+        assert!((b.peak_dbfs - s.peak_dbfs).abs() < 1e-4);
+        assert!((b.gated_rms_dbfs - s.gated_rms_dbfs).abs() < 1e-4);
+        assert!((b.auto_trim_db - s.auto_trim_db).abs() < 1e-4);
+        assert_eq!(b.auto_tame_recommended, s.auto_tame_recommended);
+    }
+    assert!((batch.raw_sum_lufs - streamed.raw_sum_lufs).abs() < 0.05);
+    assert!((batch.raw_sum_rms_dbfs - streamed.raw_sum_rms_dbfs).abs() < 1e-4);
+    assert!((batch.raw_sum_peak_dbfs - streamed.raw_sum_peak_dbfs).abs() < 1e-4);
+}
+
+#[test]
+fn live_channel_strip_auto_trim_ramp_does_not_slow_manual_trim_and_snaps_at_zero() {
+    let sr = 48_000_u32;
+    let params = LiveTrackParams::default();
+    let mut strip = LiveChannelStrip::new(1, false, 0.0, false, sr, 35.0, params, false);
+
+    // Apply a slow 300 ms auto_trim reconciliation ramp (+6 dB).
+    strip.set_auto_trim_db(6.0, 300.0);
+    // Immediate snap at ramp_ms = 0.0 resets auto_trim_smoother directly.
+    strip.set_auto_trim_db(0.0, 0.0);
+    let (pre_snap, _, _) = strip.process_mono_pre_pan(0.5, &params, false);
+    assert!(pre_snap.is_finite());
+
+    // Now start a 300 ms auto_trim ramp while changing manual trim_db by +6 dB:
+    // manual trim_db must still track at 10 ms (~1000 frames is well past 2 time constants).
+    strip.set_auto_trim_db(0.0, 300.0);
+    let loud = LiveTrackParams {
+        trim_db: 6.0,
+        ..params
+    };
+    let mut peak = 0.0_f32;
+    for i in 0..4_800 {
+        let s = 0.25 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr as f32).sin();
+        let y = strip.process_mono_pre_pan(s, &loud, false).0;
+        if i >= 2_400 {
+            peak = peak.max(y.abs());
+        }
+    }
+    assert!(peak > 0.45, "manual +6 dB trim should reach ~0.5 quickly, got {peak}");
+}
+
+#[test]
+fn streaming_calibration_matches_ram_and_reader_error_returns_none_for_waveform() {
+    use crate::ingest::{AudioChunk, IngestError, MultitrackChunkReader, SessionProbe, TrackProbe};
+    use std::sync::atomic::AtomicBool;
+
+    let sr = 48_000_u32;
+    let frames = 24_000_usize;
+    let sess = make_session(
+        sr,
+        vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 1),
+            name: "Tone".to_owned(),
+            audio: StemChannels::Mono(sine_buffer(220.0, 0.3, sr, frames)),
+            is_silent: false,
+        }],
+    );
+    let analysis = analyze_session(&sess, -18.0, 16.0);
+    let probe = SessionProbe {
+        source_path: sess.source_path.clone(),
+        source_kind: sess.source_kind,
+        name: sess.name.clone(),
+        metadata: sess.metadata.clone(),
+        tracks: vec![TrackProbe {
+            track_index: 1,
+            source_channels: (1, 1),
+            name: "Tone".to_owned(),
+            is_stereo: false,
+            is_silent: Some(false),
+            peak_dbfs: None,
+            rms_dbfs: None,
+        }],
+    };
+
+    struct ErrReader {
+        probe: SessionProbe,
+        pos: usize,
+        fail_after: usize,
+        samples: Vec<f32>,
+    }
+    impl MultitrackChunkReader for ErrReader {
+        fn probe(&self) -> &SessionProbe {
+            &self.probe
+        }
+        fn supports_direct_seek(&self) -> bool {
+            true
+        }
+        fn current_frame(&self) -> usize {
+            self.pos
+        }
+        fn read_chunk(&mut self, max_frames: usize) -> Result<Option<AudioChunk>, IngestError> {
+            if self.pos >= self.fail_after {
+                return Err(IngestError::InvalidRiff("injected read error".to_owned()));
+            }
+            let end = (self.pos + max_frames).min(self.samples.len());
+            if self.pos >= end {
+                return Ok(None);
+            }
+            let chunk = AudioChunk {
+                start_frame: self.pos,
+                num_frames: end - self.pos,
+                tracks: vec![StemChannels::Mono(self.samples[self.pos..end].to_vec())],
+            };
+            self.pos = end;
+            Ok(Some(chunk))
+        }
+        fn seek_frame(&mut self, target_frame: usize) -> Result<(), IngestError> {
+            self.pos = target_frame;
+            Ok(())
+        }
+    }
+
+    let track_map = std::collections::BTreeMap::new();
+    let ram_cal = compute_live_calibration(&sess, &analysis, &track_map, 35.0, -14.0, true);
+    let mut ok_reader = ErrReader {
+        probe: probe.clone(),
+        pos: 0,
+        fail_after: usize::MAX,
+        samples: match &sess.tracks[0].audio {
+            StemChannels::Mono(v) => v.clone(),
+            _ => unreachable!(),
+        },
+    };
+    let cancel = AtomicBool::new(false);
+    let stream_cal = compute_live_calibration_from_reader(
+        &mut ok_reader,
+        &analysis,
+        &track_map,
+        35.0,
+        -14.0,
+        true,
+        &cancel,
+    )
+    .expect("streaming calibration");
+    for i in 0..5 {
+        assert!((ram_cal.auto_cal_db[i] - stream_cal.auto_cal_db[i]).abs() < 1e-4);
+    }
+
+    let mut bad_reader = ErrReader {
+        probe,
+        pos: 0,
+        fail_after: 4_096,
+        samples: match &sess.tracks[0].audio {
+            StemChannels::Mono(v) => v.clone(),
+            _ => unreachable!(),
+        },
+    };
+    let cfg = crate::config::ConfigStore::from_dir(std::env::temp_dir().join("rc_dsp_wf_err"))
+        .resolve_effective(None, &crate::config::RuntimeOverrides::default())
+        .expect("resolved config");
+    let wf = compute_processed_waveform_overview_from_reader_streaming(
+        &mut bad_reader,
+        &analysis,
+        &ram_cal,
+        &cfg,
+        -1.0,
+        64,
+        None,
+        &cancel,
+        |_, _, _, _| {},
+    );
+    assert!(wf.is_none(), "expected None when streaming reader returns Err");
+}
+
+#[test]
+fn preview_dsp_graph_mode_crossfade_reversal_is_finite_and_smooth() {
+    let sr = 48_000_u32;
+    let frames = 4_800_usize;
+    let sess = make_session(
+        sr,
+        vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 1),
+            name: "Sine".to_owned(),
+            audio: StemChannels::Mono(sine_buffer(440.0, 0.3, sr, frames)),
+            is_silent: false,
+        }],
+    );
+    let analysis = analyze_session(&sess, -18.0, 16.0);
+    let tracks = vec![LiveTrackParams::default()];
+    let mut graph = PreviewDspGraph::new(
+        &sess,
+        &analysis,
+        LiveCalibrationTable::default(),
+        35.0,
+        FlavorEngine::Swiss71,
+        MacroSettings::default(),
+        &tracks,
+        -1.0,
+        0,
+    );
+    graph.set_playing(true);
+
+    let mut params = LivePreviewFrameParams {
+        mode: crate::config::UiMode::Player,
+        tracks: &tracks,
+        ..LivePreviewFrameParams::default()
+    };
+    let mut prev_l = 0.0_f32;
+    for i in 0..2_000 {
+        if i == 500 {
+            params.mode = crate::config::UiMode::Master;
+        } else if i == 650 {
+            // Reverse mid-crossfade (15 ms = 720 frames @ 48 kHz)
+            params.mode = crate::config::UiMode::Player;
+        }
+        let (l, r) = graph.process_session_frame(&sess, &params);
+        assert!(l.is_finite() && r.is_finite(), "non-finite sample at {i}");
+        if i > 0 {
+            assert!(
+                (l - prev_l).abs() < 0.25,
+                "discontinuity at frame {i}: {prev_l} -> {l}"
+            );
+        }
+        prev_l = l;
+    }
+}

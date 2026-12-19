@@ -2,18 +2,19 @@
 
 use crate::audio::shared::{
     AudioCallbackProcessor, AudioCommand, AudioSharedParams, AudioTelemetry, LoadedAudioSlot,
+    PlaybackAudioSource, RetiredAudioResource, StreamingAudioSource, MAX_LIVE_TRACKS,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, FromSample, SampleFormat, SampleRate, SizedSample, Stream, StreamConfig,
     SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
 };
-use roughcut_core::config::ResolvedConfig;
+use roughcut_core::config::{ResolvedConfig, UiMode};
 use roughcut_core::dsp::analysis::SessionAnalysis;
 use roughcut_core::dsp::preview::{
-    LiveCalibrationTable, PreviewDspGraph, StereoCubicResampler,
+    LiveCalibrationTable, LiveTrackParams, PreviewDspGraph, StereoCubicResampler,
 };
-use roughcut_core::ingest::MultitrackSession;
+use roughcut_core::ingest::{MultitrackSession, SessionProbe};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ const RETIRE_RING_CAPACITY: usize = 64;
 const DEFAULT_FALLBACK_SR: u32 = 48_000;
 const PREFERRED_BUFFER_FRAMES: u32 = 256;
 
-type OpenedAudioStream = (Stream, Producer<AudioCommand>, Consumer<Box<LoadedAudioSlot>>);
+type OpenedAudioStream = (Stream, Producer<AudioCommand>, Consumer<RetiredAudioResource>);
 
 /// Enumerated audio output device descriptor for UI device selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +43,7 @@ pub struct AudioEngine {
     shared: Arc<AudioSharedParams>,
     telemetry: Arc<AudioTelemetry>,
     cmd_tx: Producer<AudioCommand>,
-    retired_rx: Consumer<Box<LoadedAudioSlot>>,
+    retired_rx: Consumer<RetiredAudioResource>,
     last_error: Option<String>,
     last_loop: Option<(usize, usize)>,
 }
@@ -199,17 +200,18 @@ impl AudioEngine {
         }
 
         let effective_device_sr = self.device_sr.max(1);
-        let graph = PreviewDspGraph::from_resolved_config(
+        let graph = PreviewDspGraph::from_resolved_config_with_mode(
             &session,
             analysis,
             calibration,
             config,
             ceiling_dbtp,
             initial_frame,
+            self.shared.mode(),
         );
         let resampler = StereoCubicResampler::new(session_sr, effective_device_sr);
         let slot = Box::new(LoadedAudioSlot {
-            session,
+            source: PlaybackAudioSource::Ram(session),
             graph: Box::new(graph),
             resampler,
         });
@@ -222,6 +224,97 @@ impl AudioEngine {
             self.device_sr > 0 && session_sr != self.device_sr,
         );
         Ok(())
+    }
+
+    /// Starts playback from a header-only [`SessionProbe`] backed by a lock-free `rtrb` streaming source.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_streaming_session(
+        &mut self,
+        probe: &SessionProbe,
+        provisional_auto_trims: &[f32],
+        streaming_source: StreamingAudioSource,
+        config: &ResolvedConfig,
+        initial_tracks: &[LiveTrackParams],
+        ceiling_dbtp: f32,
+        initial_frame: usize,
+        initial_mode: UiMode,
+    ) -> Result<(), String> {
+        self.drain_retired();
+
+        let session_sr = probe.metadata.sample_rate.max(1);
+        self.session_sr = session_sr;
+        self.shared.set_mode(initial_mode);
+        self.shared.set_flavor(config.flavor_engine);
+        self.shared.set_macros(config.macros);
+        self.shared.set_ceiling_dbtp(ceiling_dbtp);
+        self.shared.set_tracks(initial_tracks);
+
+        if self.should_reopen_stream(session_sr) {
+            if let Err(err) = self.open_stream(session_sr) {
+                self.last_error = Some(err.clone());
+                self.telemetry.set_stream_error(true);
+                return Err(err);
+            }
+        }
+
+        let effective_device_sr = self.device_sr.max(1);
+        let graph = PreviewDspGraph::from_probe(
+            probe,
+            provisional_auto_trims,
+            LiveCalibrationTable::default(),
+            config.subsonic_hpf_hz,
+            config.flavor_engine,
+            config.macros,
+            initial_tracks,
+            ceiling_dbtp,
+            initial_frame,
+            initial_mode,
+        );
+        let resampler = StereoCubicResampler::new(session_sr, effective_device_sr);
+        let slot = Box::new(LoadedAudioSlot {
+            source: PlaybackAudioSource::Streaming(streaming_source),
+            graph: Box::new(graph),
+            resampler,
+        });
+
+        self.last_loop = None;
+        self.push_command(AudioCommand::LoadSession(slot))?;
+        self.telemetry.set_stream_info(
+            session_sr,
+            self.device_sr,
+            self.device_sr > 0 && session_sr != self.device_sr,
+        );
+        Ok(())
+    }
+
+    /// Promotes an active streaming slot in place to a zero-latency RAM slab (`<= 15 min` sessions).
+    pub fn promote_to_ram(&mut self, session: Arc<MultitrackSession>) {
+        let _ = self.push_command(AudioCommand::PromoteToRam(session));
+    }
+
+    /// Updates Pass 1 `auto_trim_db` values on live strips (used for async Pass 1 reconciliation).
+    pub fn update_auto_trims(&mut self, auto_trims: &[f32], ramp_ms: f32) {
+        let mut trims = [0.0_f32; MAX_LIVE_TRACKS];
+        let len = auto_trims.len().min(MAX_LIVE_TRACKS);
+        trims[..len].copy_from_slice(&auto_trims[..len]);
+        let _ = self.push_command(AudioCommand::UpdateAutoTrims {
+            trims,
+            len,
+            ramp_ms,
+        });
+    }
+
+    /// Backfills the true total frame count once an unknown-length stream finishes scanning.
+    pub fn update_total_frames(&mut self, total_frames: usize) {
+        let _ = self.push_command(AudioCommand::UpdateTotalFrames(total_frames));
+    }
+
+    /// Pushes a calibration table update with an explicit ramp duration in ms.
+    pub fn update_calibration_with_ramp(&mut self, calib: LiveCalibrationTable, ramp_ms: f32) {
+        let _ = self.push_command(AudioCommand::UpdateCalibrationWithRamp {
+            calibration: calib,
+            ramp_ms,
+        });
     }
 
     /// Unloads the active session and clears loop state.
@@ -295,17 +388,18 @@ impl AudioEngine {
         if let Some((session, analysis, calibration, config, ceiling_dbtp)) = current_session {
             let session_sr = session.metadata.sample_rate.max(1);
             self.session_sr = session_sr;
-            let graph = PreviewDspGraph::from_resolved_config(
+            let graph = PreviewDspGraph::from_resolved_config_with_mode(
                 session,
                 analysis,
                 calibration,
                 config,
                 ceiling_dbtp,
                 resume_frame,
+                self.shared.mode(),
             );
             let resampler = StereoCubicResampler::new(session_sr, self.device_sr.max(1));
             let slot = Box::new(LoadedAudioSlot {
-                session: Arc::clone(session),
+                source: PlaybackAudioSource::Ram(Arc::clone(session)),
                 graph: Box::new(graph),
                 resampler,
             });

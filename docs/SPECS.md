@@ -144,11 +144,11 @@ Managed via `directories` in OS-standard config paths (`~/.config/roughcut/` on 
 
 * **Aesthetic:** Dark industrial hardware chassis (`#141518` / `#1E2025`), embedded monospace font (`JetBrains Mono`), dynamic accent colors per Flavor (`SWISS 71`: warm amber `#FF5500`, `TUBE 60`: vintage gold `#F5A623`, `BRIT 70`: deep cobalt `#3B82F6`, `US 2520`: electric cyan `#06B6D4`, `VCA BUS`: violet-magenta `#A855F7`).
 * **Ingest UX:**
-  * Universal drag-and-drop anywhere on the window (`.tp7/`, `.wv`, `.wav`, or stem folder).
+  * Universal drag-and-drop anywhere on the window (`.tp7/`, `.mka`, `.wv`, `.wav`/RF64, or stem folder).
   * `[ OPEN ▾ ]` (`⌘O`/`Ctrl+O`) native file/folder picker (`rfd`) + last 5 `RECENT` sessions.
   * Positional CLI path support (`roughcut-ui <path>`), macOS AppleEvent `Opened` support, and oscilloscope-grid empty state.
 * **Dual UI Modes (`PLAYER | MASTER`) & Immediate Streaming Startup:**
-  * On session open, `roughcut-ui` pre-buffers the first `~0.5–1.0 s` via `rtrb` into a ready-to-play **`Paused`** state (`< 250 ms`, no autoplay) while Pass 1 analysis and progressive waveform generation run in the background. Sessions `≤ 15 min` promote seamlessly to RAM in the background; sessions `> 15 min` continue streaming via `rtrb`.
+  * On session open, `roughcut-ui` pre-buffers the first `~0.5–1.0 s` via `rtrb` into a ready-to-play **`Paused`** state (`< 250 ms`, no autoplay) while Pass 1 analysis and progressive waveform generation run on an independent background reader (`.mka` archives share their single pre-decoded session directly without double decoding). Sessions `≤ 15 min` promote seamlessly to RAM in the background; sessions `> 15 min` stream end-to-end (playback, `compute_live_calibration_from_reader` auto-calibration, processed waveform, `export_stream_with_analysis` offline export, and seamless output-device switching).
   * **Provisional → Final `TRIM`/`TAME` Reconciliation:** `.tp7/` bundles seed provisional `TRIM` (`-18.0 dBFS` target, `-70.0 dBFS` silence guard) and auto-`TAME` (`Crest Factor > 16.0 dB`) from `manifest.json` (`rms_dbfs`, `peak_dbfs`) before the first Play; other formats start at `0.0 dB` / `TAME = off` (`35 Hz` Subsonic SVF active). When Pass 1 completes, non-`user_touched` tracks reconcile immediately if paused or via a `~300 ms` gain ramp while playing.
   * **`PLAYER` View (Compact Multitrack Player):**
     * *Top Bar:* `[OPEN ▾]` (`RECENT` last 5 sessions), `PLAYER | MASTER` toggle, Setup Profile dropdown.

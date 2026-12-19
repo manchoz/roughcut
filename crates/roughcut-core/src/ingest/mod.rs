@@ -14,9 +14,12 @@ pub mod flac;
 pub mod mka;
 pub mod riff;
 pub mod stem_dir;
+pub mod stream;
 pub mod tp7;
 pub mod wav;
 pub mod wavpack;
+
+pub use stream::{open_stream, AudioChunk, MultitrackChunkReader};
 
 #[cfg(test)]
 mod tests;

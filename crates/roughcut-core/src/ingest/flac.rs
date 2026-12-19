@@ -15,7 +15,8 @@ use symphonia::core::audio::{AudioBuffer, AudioBufferRef, Signal};
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_FLAC};
 use symphonia::core::conv::FromSample;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::codecs::Decoder;
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
@@ -226,6 +227,285 @@ fn decode_via_symphonia(
     }
 
     Ok((info, channels))
+}
+
+/// Pull-based, sample-accurately seekable FLAC reader shared by `stem_dir` and `.tp7/` streaming.
+///
+/// Uses `symphonia` for 8..=24-bit streams; for 32-bit PCM FLAC streams, falls back to the
+/// internal wide-accumulator decoder wrapped in an in-memory buffer.
+pub(crate) enum StreamingFlacReader {
+    Symphonia {
+        info: FlacStreamInfo,
+        format: Box<dyn FormatReader>,
+        decoder: Box<dyn Decoder>,
+        track_id: u32,
+        ch_count: usize,
+        pending: Vec<Vec<f32>>,
+        pending_pos: usize,
+        eof: bool,
+        current_frame: usize,
+    },
+    InMemory {
+        info: FlacStreamInfo,
+        channels: Vec<Vec<f32>>,
+        total_frames: usize,
+        current_frame: usize,
+    },
+}
+
+impl StreamingFlacReader {
+    pub(crate) fn open(path: &Path) -> Result<Self, IngestError> {
+        let info = read_flac_streaminfo_file(path)?;
+        if info.bits_per_sample <= 24 {
+            let file = File::open(path).map_err(|source| IngestError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let mss = MediaSourceStream::new(Box::new(file), Default::default());
+            let mut hint = Hint::new();
+            hint.with_extension("flac");
+            let probed = symphonia::default::get_probe()
+                .format(
+                    &hint,
+                    mss,
+                    &FormatOptions::default(),
+                    &MetadataOptions::default(),
+                )
+                .map_err(|e| IngestError::FlacDecode(format!("FLAC probe failed: {e}")))?;
+
+            let format = probed.format;
+            let track = format
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec == CODEC_TYPE_FLAC)
+                .ok_or_else(|| {
+                    IngestError::FlacDecode("no FLAC track found in container".to_owned())
+                })?;
+            let track_id = track.id;
+            let codec_params = track.codec_params.clone();
+            let decoder = symphonia::default::get_codecs()
+                .make(&codec_params, &DecoderOptions::default())
+                .map_err(|e| IngestError::FlacDecode(format!("FLAC decoder init failed: {e}")))?;
+            let ch_count = codec_params
+                .channels
+                .map_or(info.channels, |c| c.count())
+                .max(1);
+            Ok(Self::Symphonia {
+                info,
+                format,
+                decoder,
+                track_id,
+                ch_count,
+                pending: (0..ch_count).map(|_| Vec::new()).collect(),
+                pending_pos: 0,
+                eof: false,
+                current_frame: 0,
+            })
+        } else {
+            let (info, channels) = decode_flac_file(path)?;
+            let total_frames = channels.iter().map(Vec::len).max().unwrap_or(0);
+            Ok(Self::InMemory {
+                info,
+                channels,
+                total_frames,
+                current_frame: 0,
+            })
+        }
+    }
+
+    pub(crate) fn info(&self) -> FlacStreamInfo {
+        match self {
+            Self::Symphonia { info, .. } | Self::InMemory { info, .. } => *info,
+        }
+    }
+
+    pub(crate) fn channels(&self) -> usize {
+        match self {
+            Self::Symphonia { ch_count, .. } => *ch_count,
+            Self::InMemory { channels, .. } => channels.len().max(1),
+        }
+    }
+
+    /// Reads up to `max_frames` into planar `Vec<Vec<f32>>`. Returns `Ok(0)` at EOF.
+    pub(crate) fn read_frames(
+        &mut self,
+        max_frames: usize,
+        out: &mut [Vec<f32>],
+    ) -> Result<usize, IngestError> {
+        if max_frames == 0 {
+            return Ok(0);
+        }
+        match self {
+            Self::InMemory {
+                channels,
+                total_frames,
+                current_frame,
+                ..
+            } => {
+                if *current_frame >= *total_frames {
+                    return Ok(0);
+                }
+                let start = *current_frame;
+                let end = (start + max_frames).min(*total_frames);
+                let len = end - start;
+                for (c, dst) in out.iter_mut().enumerate() {
+                    if let Some(src) = channels.get(c) {
+                        if start < src.len() {
+                            let ce = end.min(src.len());
+                            dst.extend_from_slice(&src[start..ce]);
+                            if ce - start < len {
+                                dst.resize(dst.len() + (len - (ce - start)), 0.0);
+                            }
+                        } else {
+                            dst.resize(dst.len() + len, 0.0);
+                        }
+                    } else {
+                        dst.resize(dst.len() + len, 0.0);
+                    }
+                }
+                *current_frame = end;
+                Ok(len)
+            }
+            Self::Symphonia {
+                format,
+                decoder,
+                track_id,
+                pending,
+                pending_pos,
+                eof,
+                current_frame,
+                ..
+            } => {
+                let mut produced = 0usize;
+                while produced < max_frames {
+                    let avail = pending[0].len().saturating_sub(*pending_pos);
+                    if avail > 0 {
+                        let take = avail.min(max_frames - produced);
+                        let end = *pending_pos + take;
+                        for (c, dst) in out.iter_mut().enumerate() {
+                            if let Some(src) = pending.get(c) {
+                                dst.extend_from_slice(&src[*pending_pos..end]);
+                            }
+                        }
+                        *pending_pos = end;
+                        if *pending_pos >= pending[0].len() {
+                            for p in pending.iter_mut() {
+                                p.clear();
+                            }
+                            *pending_pos = 0;
+                        }
+                        produced += take;
+                        continue;
+                    }
+                    if *eof {
+                        break;
+                    }
+                    let packet = match format.next_packet() {
+                        Ok(pkt) => pkt,
+                        Err(SymphoniaError::IoError(err))
+                            if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                        {
+                            *eof = true;
+                            break;
+                        }
+                        Err(SymphoniaError::ResetRequired) => {
+                            decoder.reset();
+                            continue;
+                        }
+                        Err(err) => {
+                            return Err(IngestError::FlacDecode(format!(
+                                "FLAC packet read error: {err}"
+                            )));
+                        }
+                    };
+                    if packet.track_id() != *track_id {
+                        continue;
+                    }
+                    let decoded = match decoder.decode(&packet) {
+                        Ok(buf) => buf,
+                        Err(SymphoniaError::DecodeError(msg)) => {
+                            return Err(IngestError::FlacDecode(msg.to_owned()));
+                        }
+                        Err(err) => return Err(IngestError::FlacDecode(err.to_string())),
+                    };
+                    for p in pending.iter_mut() {
+                        p.clear();
+                    }
+                    *pending_pos = 0;
+                    append_symphonia_planar(&decoded, pending);
+                }
+                *current_frame = current_frame.saturating_add(produced);
+                Ok(produced)
+            }
+        }
+    }
+
+    pub(crate) fn seek_frame(&mut self, target_frame: usize) -> Result<(), IngestError> {
+        match self {
+            Self::InMemory {
+                total_frames,
+                current_frame,
+                ..
+            } => {
+                *current_frame = target_frame.min(*total_frames);
+                Ok(())
+            }
+            Self::Symphonia {
+                format,
+                decoder,
+                track_id,
+                pending,
+                pending_pos,
+                eof,
+                current_frame,
+                ..
+            } => {
+                for p in pending.iter_mut() {
+                    p.clear();
+                }
+                *pending_pos = 0;
+                *eof = false;
+                let seek_res = format.seek(
+                    SeekMode::Accurate,
+                    SeekTo::TimeStamp {
+                        ts: target_frame as u64,
+                        track_id: *track_id,
+                    },
+                );
+                decoder.reset();
+                match seek_res {
+                    Ok(seeked) => {
+                        let actual_ts = seeked.actual_ts as usize;
+                        *current_frame = actual_ts;
+                        if target_frame > actual_ts {
+                            let mut skip_left = target_frame - actual_ts;
+                            let mut scratch: Vec<Vec<f32>> =
+                                (0..pending.len()).map(|_| Vec::new()).collect();
+                            while skip_left > 0 {
+                                let want = skip_left.min(4_096);
+                                for s in &mut scratch {
+                                    s.clear();
+                                }
+                                let n = self.read_frames(want, &mut scratch)?;
+                                if n == 0 {
+                                    break;
+                                }
+                                skip_left -= n;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(SymphoniaError::SeekError(_)) => {
+                        // Fall back to EOF if target is beyond stream length.
+                        *eof = true;
+                        *current_frame = target_frame;
+                        Ok(())
+                    }
+                    Err(err) => Err(IngestError::FlacDecode(format!("FLAC seek failed: {err}"))),
+                }
+            }
+        }
+    }
 }
 
 fn append_symphonia_planar(decoded: &AudioBufferRef<'_>, channels: &mut [Vec<f32>]) {

@@ -82,6 +82,310 @@ impl WavPackSource {
             tracks,
         })
     }
+
+    pub(crate) fn open_stream(
+        &self,
+        options: &IngestOptions,
+    ) -> Result<WavPackChunkReader, IngestError> {
+        let info = parse_wavpack_metadata(&self.path)?;
+        let probe = self.probe_session(options)?;
+        WavPackChunkReader::open(self.path.clone(), info, probe, options.channel_grouping)
+    }
+}
+
+/// Streaming reader for `.wv` archives (`wvunpack -q -r -o -` pipe with restart-and-skip seek).
+pub struct WavPackChunkReader {
+    #[cfg_attr(has_bundled_wavpack, allow(dead_code))]
+    path: PathBuf,
+    info: WavPackProbeInfo,
+    probe: SessionProbe,
+    grouping: crate::ingest::ChannelGrouping,
+    unknown_length: bool,
+    eof: bool,
+    current_frame: usize,
+    #[cfg(not(has_bundled_wavpack))]
+    wvunpack_bin: PathBuf,
+    #[cfg(not(has_bundled_wavpack))]
+    child: Option<std::process::Child>,
+    #[cfg(not(has_bundled_wavpack))]
+    stdout: Option<std::process::ChildStdout>,
+    #[cfg(not(has_bundled_wavpack))]
+    raw_buf: Vec<u8>,
+    #[cfg(not(has_bundled_wavpack))]
+    leftover: usize,
+    #[cfg(has_bundled_wavpack)]
+    channels: Vec<Vec<f32>>,
+}
+
+impl WavPackChunkReader {
+    fn open(
+        path: PathBuf,
+        info: WavPackProbeInfo,
+        probe: SessionProbe,
+        grouping: crate::ingest::ChannelGrouping,
+    ) -> Result<Self, IngestError> {
+        let unknown_length = info.num_frames == 0;
+        #[cfg(not(has_bundled_wavpack))]
+        {
+            let wvunpack_bin = find_audio_binary("wvunpack").ok_or(IngestError::WavPackToolMissing)?;
+            let (child, stdout) = Self::spawn_wvunpack(&wvunpack_bin, &path)?;
+            Ok(Self {
+                path,
+                info,
+                probe,
+                grouping,
+                unknown_length,
+                eof: false,
+                current_frame: 0,
+                wvunpack_bin,
+                child: Some(child),
+                stdout: Some(stdout),
+                raw_buf: vec![0u8; 64 * 1024],
+                leftover: 0,
+            })
+        }
+        #[cfg(has_bundled_wavpack)]
+        {
+            let channels = decode_wavpack_samples(&path, &info)?;
+            let actual_frames = channels.first().map_or(info.num_frames, Vec::len);
+            let mut info = info;
+            info.num_frames = actual_frames;
+            Ok(Self {
+                path,
+                info,
+                probe,
+                grouping,
+                unknown_length: false,
+                eof: false,
+                current_frame: 0,
+                channels,
+            })
+        }
+    }
+
+    #[cfg(not(has_bundled_wavpack))]
+    fn spawn_wvunpack(
+        wvunpack_bin: &Path,
+        path: &Path,
+    ) -> Result<(std::process::Child, std::process::ChildStdout), IngestError> {
+        let mut child = Command::new(wvunpack_bin)
+            .args(["-q", "-r", "-o", "-"])
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| IngestError::WavPackDecode(format!("failed to spawn `wvunpack`: {e}")))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| IngestError::WavPackDecode("missing `wvunpack` stdout pipe".to_owned()))?;
+        Ok((child, stdout))
+    }
+
+    #[cfg(not(has_bundled_wavpack))]
+    fn reap_child_abort(&mut self) {
+        self.stdout.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.leftover = 0;
+    }
+
+    #[cfg(not(has_bundled_wavpack))]
+    fn finish_child_at_eof(&mut self) -> Result<(), IngestError> {
+        self.stdout.take();
+        let leftover = self.leftover;
+        self.leftover = 0;
+        if let Some(mut child) = self.child.take() {
+            let status = child.wait().map_err(|e| {
+                IngestError::WavPackDecode(format!("waiting for `wvunpack` failed: {e}"))
+            })?;
+            if !status.success() {
+                return Err(IngestError::WavPackDecode(format!(
+                    "`wvunpack` failed ({status})"
+                )));
+            }
+        }
+        if leftover > 0 {
+            return Err(IngestError::WavPackDecode(format!(
+                "`wvunpack` stream ended mid-frame ({leftover} trailing bytes)"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WavPackChunkReader {
+    fn drop(&mut self) {
+        #[cfg(not(has_bundled_wavpack))]
+        self.reap_child_abort();
+    }
+}
+
+impl crate::ingest::stream::MultitrackChunkReader for WavPackChunkReader {
+    fn probe(&self) -> &SessionProbe {
+        &self.probe
+    }
+
+    fn supports_direct_seek(&self) -> bool {
+        false
+    }
+
+    fn current_frame(&self) -> usize {
+        self.current_frame
+    }
+
+    fn read_chunk(
+        &mut self,
+        max_frames: usize,
+    ) -> Result<Option<crate::ingest::stream::AudioChunk>, IngestError> {
+        if max_frames == 0
+            || self.eof
+            || (!self.unknown_length && self.current_frame >= self.info.num_frames)
+        {
+            return Ok(None);
+        }
+        #[cfg(not(has_bundled_wavpack))]
+        {
+            let num_ch = self.info.num_channels.max(1);
+            let bps = usize::from(self.info.bit_depth / 8).max(1);
+            let frame_bytes = num_ch * bps;
+            let want_frames = if self.unknown_length {
+                max_frames
+            } else {
+                max_frames.min(self.info.num_frames - self.current_frame)
+            };
+            let want_bytes = want_frames.saturating_mul(frame_bytes);
+            if self.raw_buf.len() < want_bytes.max(frame_bytes) {
+                self.raw_buf.resize(want_bytes.max(frame_bytes), 0);
+            }
+            let Some(stdout) = self.stdout.as_mut() else {
+                return Ok(None);
+            };
+            let mut filled = self.leftover;
+            while filled < want_bytes {
+                let target_end = (filled + 64 * 1024).min(want_bytes);
+                match stdout.read(&mut self.raw_buf[filled..target_end]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(IngestError::WavPackDecode(format!(
+                            "reading `wvunpack` stdout failed: {e}"
+                        )));
+                    }
+                }
+            }
+            let complete_bytes = (filled / frame_bytes) * frame_bytes;
+            let complete_frames = complete_bytes / frame_bytes;
+            if complete_frames == 0 {
+                self.finish_child_at_eof()?;
+                self.eof = true;
+                self.info.num_frames = self.current_frame;
+                return Ok(None);
+            }
+            let mut channels: Vec<Vec<f32>> = (0..num_ch)
+                .map(|_| Vec::with_capacity(complete_frames))
+                .collect();
+            wav::deinterleave_pcm_bytes(
+                &self.raw_buf[..complete_bytes],
+                num_ch,
+                self.info.bit_depth,
+                self.info.is_float,
+                &mut channels,
+            )?;
+            self.leftover = filled - complete_bytes;
+            if self.leftover > 0 {
+                self.raw_buf.copy_within(complete_bytes..filled, 0);
+            }
+            let start_frame = self.current_frame;
+            self.current_frame += complete_frames;
+            if self.unknown_length {
+                self.info.num_frames = self.info.num_frames.max(self.current_frame);
+            }
+            let tracks = crate::ingest::stream::group_chunk_channels(channels, self.grouping);
+            Ok(Some(crate::ingest::stream::AudioChunk {
+                start_frame,
+                num_frames: complete_frames,
+                tracks,
+            }))
+        }
+        #[cfg(has_bundled_wavpack)]
+        {
+            let start_frame = self.current_frame;
+            let end = (start_frame + max_frames).min(self.info.num_frames);
+            let len = end - start_frame;
+            let mut channels = Vec::with_capacity(self.channels.len());
+            for src in &self.channels {
+                let mut dst = vec![0.0_f32; len];
+                if start_frame < src.len() {
+                    let ce = end.min(src.len());
+                    dst[..ce - start_frame].copy_from_slice(&src[start_frame..ce]);
+                }
+                channels.push(dst);
+            }
+            self.current_frame = end;
+            let tracks = crate::ingest::stream::group_chunk_channels(channels, self.grouping);
+            Ok(Some(crate::ingest::stream::AudioChunk {
+                start_frame,
+                num_frames: len,
+                tracks,
+            }))
+        }
+    }
+
+    fn seek_frame(&mut self, target_frame: usize) -> Result<(), IngestError> {
+        let clamped = if !self.unknown_length || self.eof {
+            target_frame.min(self.info.num_frames)
+        } else {
+            target_frame
+        };
+        #[cfg(not(has_bundled_wavpack))]
+        {
+            let num_ch = self.info.num_channels.max(1) as u64;
+            let bps = u64::from((self.info.bit_depth / 8).max(1));
+            let frame_bytes = num_ch * bps;
+            if clamped < self.current_frame || self.stdout.is_none() {
+                self.reap_child_abort();
+                let (child, mut stdout) = Self::spawn_wvunpack(&self.wvunpack_bin, &self.path)?;
+                let skip_bytes = (clamped as u64).saturating_mul(frame_bytes);
+                crate::ingest::stream::skip_bytes_streaming(&mut stdout, skip_bytes, |e| {
+                    IngestError::WavPackDecode(format!("skipping `wvunpack` stdout failed: {e}"))
+                })?;
+                self.child = Some(child);
+                self.stdout = Some(stdout);
+                self.leftover = 0;
+                self.current_frame = clamped;
+                self.eof = false;
+            } else if clamped > self.current_frame {
+                let skip_total = ((clamped - self.current_frame) as u64).saturating_mul(frame_bytes);
+                let consume_leftover = skip_total.min(self.leftover as u64) as usize;
+                if consume_leftover > 0 {
+                    self.raw_buf.copy_within(consume_leftover..self.leftover, 0);
+                    self.leftover -= consume_leftover;
+                }
+                let rem = skip_total - consume_leftover as u64;
+                if rem > 0 {
+                    if let Some(stdout) = self.stdout.as_mut() {
+                        crate::ingest::stream::skip_bytes_streaming(stdout, rem, |e| {
+                            IngestError::WavPackDecode(format!(
+                                "skipping `wvunpack` stdout failed: {e}"
+                            ))
+                        })?;
+                    }
+                }
+                self.current_frame = clamped;
+            }
+            Ok(())
+        }
+        #[cfg(has_bundled_wavpack)]
+        {
+            self.current_frame = clamped;
+            self.eof = false;
+            Ok(())
+        }
+    }
 }
 
 impl MultitrackSource for WavPackSource {

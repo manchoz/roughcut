@@ -1,29 +1,50 @@
 //! Background worker threads for session loading, solo-locked calibration, waveform rendering, and export.
 
+use crate::audio::{StreamSeekControl, StreamingAudioSource};
 use crate::state::RecentSessionMeta;
 use roughcut_core::config::{
     ConfigStore, MetadataOverrides, ResolvedConfig, ResolvedTrackConfig, RuntimeOverrides,
 };
+use roughcut_core::dsp::analysis::SILENCE_THRESHOLD_DBFS;
 use roughcut_core::dsp::{
-    analyze_session, compute_live_calibration, compute_processed_waveform_overview_streaming,
-    compute_raw_waveform_overview, LiveCalibrationTable, SessionAnalysis, WaveformBin,
-    WaveformOverview,
+    analyze_session, compute_live_calibration, compute_live_calibration_from_reader,
+    compute_processed_waveform_overview_from_reader_streaming,
+    compute_processed_waveform_overview_streaming, compute_raw_waveform_overview,
+    LiveCalibrationTable, ProgressiveWaveformBuilder, SessionAnalysis, StreamingSessionAnalyzer,
+    WaveformBin, WaveformOverview,
 };
-use roughcut_core::export::{export_session_with_analysis, ExportOptions, ExportReport};
+use roughcut_core::export::{
+    export_session_with_analysis, export_stream_with_analysis, ExportOptions, ExportReport,
+};
 use roughcut_core::flavors::create_flavor;
 use roughcut_core::ingest::{
-    load_session, probe_session, IngestOptions, MultitrackSession, SessionProbe, StemChannels,
-    TrackProbe,
+    open_stream, probe_session, AudioChunk, IngestOptions, MultitrackSession, SessionProbe,
+    StemChannels, StemTrack,
 };
-use roughcut_core::progress::{ProgressCallback, ProgressEvent, ProgressStage};
+use roughcut_core::progress::{ProgressCallback, ProgressEvent};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Number of visual bins computed for dual-layer waveform overviews.
 pub const OVERVIEW_BINS: usize = 1200;
+
+/// Sessions up to 15 minutes are promoted into a zero-latency RAM slab after streaming startup.
+pub const RAM_PROMOTION_MAX_SEC: f64 = 15.0 * 60.0;
+
+/// Chunk size (frames) used by background streaming analysis & RAM promotion.
+const STREAM_ANALYSIS_CHUNK_FRAMES: usize = 16_384;
+
+/// Chunk size (frames) used by the Disk Streamer thread to top up `rtrb` rings.
+const STREAM_DISK_CHUNK_FRAMES: usize = 4_096;
+
+/// Target ring capacity (seconds) per active channel on the Disk Streamer thread.
+const STREAM_RING_SECONDS: usize = 8;
+
+/// Pre-fill duration (seconds) before emitting `WorkerEvent::StreamReady`.
+const STREAM_PREFILL_SECONDS: f64 = 0.5;
 
 /// Default debounce delay for background auto-calibration recalculations.
 pub const CALIBRATION_DEBOUNCE_MS: u64 = 150;
@@ -31,40 +52,49 @@ pub const CALIBRATION_DEBOUNCE_MS: u64 = 150;
 /// Default debounce delay for cancellable processed-waveform rendering.
 pub const WAVEFORM_DEBOUNCE_MS: u64 = 300;
 
-/// Complete payload produced when loading and analyzing a multitrack session off the UI thread.
-#[derive(Debug, Clone)]
-pub struct LoadedSessionBundle {
-    pub session: Arc<MultitrackSession>,
-    pub probe: SessionProbe,
-    pub size_bytes: u64,
-    pub analysis: SessionAnalysis,
-    pub resolved_config: ResolvedConfig,
-    pub sidecar_path: PathBuf,
-    pub has_sidecar: bool,
-    pub sidecar_metadata: MetadataOverrides,
-    pub raw_waveform: WaveformOverview,
-    pub calibration: LiveCalibrationTable,
-}
-
 /// Typed events emitted from background worker threads back to the UI controller.
 #[derive(Debug)]
 pub enum WorkerEvent {
-    LoadProgress {
-        generation: u64,
-        event: ProgressEvent,
-    },
-    LoadProbe {
+    SessionProbed {
         generation: u64,
         probe: Box<SessionProbe>,
         size_bytes: u64,
+        sidecar_path: PathBuf,
+        has_sidecar: bool,
+        sidecar_metadata: MetadataOverrides,
+        resolved_config: Box<ResolvedConfig>,
+        provisional_auto_trims: Vec<f32>,
+        provisional_tames: Vec<bool>,
+        explicit_user_touched: Vec<bool>,
+        supports_direct_seek: bool,
     },
-    LoadAnalysis {
+    StreamReady {
+        generation: u64,
+        streaming_source: StreamingAudioSource,
+    },
+    StreamReopened {
+        generation: u64,
+        streaming_source: StreamingAudioSource,
+        initial_frame: usize,
+        was_playing: bool,
+    },
+    WaveformProgress {
+        generation: u64,
+        overview: WaveformOverview,
+        scanned_frames: usize,
+    },
+    RamPromoted {
+        generation: u64,
+        session: Arc<MultitrackSession>,
+    },
+    AnalysisReady {
         generation: u64,
         analysis: SessionAnalysis,
+        total_frames: usize,
     },
-    SessionLoaded {
+    StreamOpenFailed {
         generation: u64,
-        result: Result<Box<LoadedSessionBundle>, String>,
+        error: String,
     },
     RecentMetaReady {
         path: PathBuf,
@@ -101,6 +131,7 @@ pub struct CalibrationScheduler {
     generation: u64,
     dirty: bool,
     due_at: Option<Instant>,
+    cancel_flag: Arc<AtomicBool>,
     in_flight: bool,
 }
 
@@ -113,11 +144,12 @@ impl Default for CalibrationScheduler {
 impl CalibrationScheduler {
     /// Creates an idle calibration scheduler.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             generation: 0,
             dirty: false,
             due_at: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
             in_flight: false,
         }
     }
@@ -136,6 +168,8 @@ impl CalibrationScheduler {
 
     /// Schedules a debounced calibration recalculation after `delay_ms` milliseconds.
     pub fn schedule(&mut self, delay_ms: u64) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
         self.generation = self.generation.wrapping_add(1);
         self.dirty = true;
         self.due_at = Some(Instant::now() + Duration::from_millis(delay_ms));
@@ -144,6 +178,8 @@ impl CalibrationScheduler {
 
     /// Cancels any pending or in-flight calibration results.
     pub fn cancel(&mut self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
         self.generation = self.generation.wrapping_add(1);
         self.dirty = false;
         self.due_at = None;
@@ -151,7 +187,7 @@ impl CalibrationScheduler {
     }
 
     /// Checks whether a debounced pass should spawn; freezes cleanly while `solo_active` is `true`.
-    fn poll_ready(&mut self, solo_active: bool, ctx: &egui::Context) -> Option<u64> {
+    fn poll_ready(&mut self, solo_active: bool, ctx: &egui::Context) -> Option<(u64, Arc<AtomicBool>)> {
         if !self.dirty || solo_active {
             return None;
         }
@@ -166,7 +202,7 @@ impl CalibrationScheduler {
         self.due_at = None;
         self.generation = self.generation.wrapping_add(1);
         self.in_flight = true;
-        Some(self.generation)
+        Some((self.generation, Arc::clone(&self.cancel_flag)))
     }
 
     fn mark_finished(&mut self, generation: u64) {
@@ -267,6 +303,7 @@ pub struct WorkerManager {
     tx: mpsc::Sender<WorkerEvent>,
     rx: mpsc::Receiver<WorkerEvent>,
     load_generation: u64,
+    active_load_gen_atomic: Arc<AtomicU64>,
     export_generation: u64,
     calibration: CalibrationScheduler,
     waveform: ProcessedWaveformScheduler,
@@ -287,6 +324,7 @@ impl WorkerManager {
             tx,
             rx,
             load_generation: 0,
+            active_load_gen_atomic: Arc::new(AtomicU64::new(0)),
             export_generation: 0,
             calibration: CalibrationScheduler::new(),
             waveform: ProcessedWaveformScheduler::new(),
@@ -298,10 +336,13 @@ impl WorkerManager {
         let mut events = Vec::new();
         for ev in self.rx.try_iter() {
             match &ev {
-                WorkerEvent::LoadProgress { generation, .. }
-                | WorkerEvent::LoadProbe { generation, .. }
-                | WorkerEvent::LoadAnalysis { generation, .. }
-                | WorkerEvent::SessionLoaded { generation, .. } => {
+                WorkerEvent::SessionProbed { generation, .. }
+                | WorkerEvent::StreamReady { generation, .. }
+                | WorkerEvent::StreamReopened { generation, .. }
+                | WorkerEvent::WaveformProgress { generation, .. }
+                | WorkerEvent::RamPromoted { generation, .. }
+                | WorkerEvent::AnalysisReady { generation, .. }
+                | WorkerEvent::StreamOpenFailed { generation, .. } => {
                     if *generation != self.load_generation {
                         continue;
                     }
@@ -336,8 +377,10 @@ impl WorkerManager {
         events
     }
 
-    /// Spawns background session loading, Pass 1 analysis, raw waveform, and initial calibration.
-    pub fn spawn_load_session(
+    /// Opens a session immediately via `probe_session` + `rtrb` Disk Streamer (`< 250 ms` to
+    /// `Paused (Ready)`) and runs progressive waveform scanning, Pass 1 analysis, and optional
+    /// `<= 15 min` RAM promotion in the background.
+    pub fn spawn_open_session_streaming(
         &mut self,
         path: PathBuf,
         store: ConfigStore,
@@ -347,16 +390,489 @@ impl WorkerManager {
         self.cancel_background_jobs();
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
+        self.active_load_gen_atomic
+            .store(generation, Ordering::Release);
+        let active_gen = Arc::clone(&self.active_load_gen_atomic);
         let tx = self.tx.clone();
 
         std::thread::spawn(move || {
-            let result =
-                load_session_bundle(path, &store, setup_override, generation, &tx, &ctx);
-            let _ = tx.send(WorkerEvent::SessionLoaded { generation, result });
+            let size_bytes = compute_path_size_bytes(&path);
+            let sidecar_path = ConfigStore::sidecar_path_for_source(&path);
+            let sidecar = match ConfigStore::load_sidecar(&sidecar_path) {
+                Ok(sc) => sc,
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::StreamOpenFailed {
+                        generation,
+                        error: e.to_string(),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            let has_sidecar = sidecar.is_some();
+            let runtime = RuntimeOverrides {
+                setup: setup_override,
+                ..RuntimeOverrides::default()
+            };
+            let resolved_config = match store.resolve_effective(sidecar.as_ref(), &runtime) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::StreamOpenFailed {
+                        generation,
+                        error: e.to_string(),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            let setup = resolved_config
+                .setup_name
+                .as_deref()
+                .and_then(|name| store.load_setup(name).ok());
+
+            let ingest_opts = IngestOptions {
+                include_silent: resolved_config.include_silent_tracks,
+                ..IngestOptions::default()
+            };
+            let probe = match probe_session(&path, &ingest_opts) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::StreamOpenFailed {
+                        generation,
+                        error: e.to_string(),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            if active_gen.load(Ordering::Acquire) != generation {
+                return;
+            }
+
+            // Compute `.tp7/` provisional `TRIM` & `TAME` from header metrics, and track which
+            // tracks were explicitly set by Setup Profile or session sidecar (`user_touched`).
+            let mut provisional_auto_trims = Vec::with_capacity(probe.tracks.len());
+            let mut provisional_tames = Vec::with_capacity(probe.tracks.len());
+            let mut explicit_user_touched = Vec::with_capacity(probe.tracks.len());
+            for tp in &probe.tracks {
+                let is_silent = tp.is_silent.unwrap_or(false);
+                let (prov_trim, prov_tame) = if is_silent {
+                    (0.0, false)
+                } else {
+                    match tp.rms_dbfs {
+                        Some(rms) if rms.is_finite() && rms > SILENCE_THRESHOLD_DBFS => {
+                            let trim = (resolved_config.auto_gain_target_dbfs - rms)
+                                .clamp(-24.0, 24.0);
+                            let tame = tp
+                                .peak_dbfs
+                                .filter(|p| p.is_finite())
+                                .is_some_and(|p| (p - rms) > resolved_config.tame_crest_threshold_db);
+                            (trim, tame)
+                        }
+                        _ => (0.0, false),
+                    }
+                };
+                provisional_auto_trims.push(prov_trim);
+                provisional_tames.push(prov_tame);
+
+                let setup_touched = setup.as_ref().is_some_and(|s| {
+                    s.tracks
+                        .iter()
+                        .any(|ov| ov.track_index == tp.track_index && (ov.trim_db.is_some() || ov.tame.is_some()))
+                });
+                let sidecar_touched = sidecar.as_ref().is_some_and(|sc| {
+                    sc.tracks
+                        .iter()
+                        .any(|ov| ov.track_index == tp.track_index && (ov.trim_db.is_some() || ov.tame.is_some()))
+                });
+                explicit_user_touched.push(setup_touched || sidecar_touched);
+            }
+
+            let mut reader = match open_stream(&path, &ingest_opts) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::StreamOpenFailed {
+                        generation,
+                        error: e.to_string(),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            let supports_direct_seek = reader.supports_direct_seek();
+            let sidecar_metadata = sidecar
+                .as_ref()
+                .map(|sc| sc.metadata.clone())
+                .unwrap_or_default();
+            let ag_target_dbfs = resolved_config.auto_gain_target_dbfs;
+            let tame_threshold_db = resolved_config.tame_crest_threshold_db;
+
+            let _ = tx.send(WorkerEvent::SessionProbed {
+                generation,
+                probe: Box::new(probe.clone()),
+                size_bytes,
+                sidecar_path,
+                has_sidecar,
+                sidecar_metadata,
+                resolved_config: Box::new(resolved_config),
+                provisional_auto_trims,
+                provisional_tames,
+                explicit_user_touched,
+                supports_direct_seek,
+            });
             ctx.request_repaint();
+
+            // If the container was already decoded into memory (e.g. `.mka`), share it directly
+            // with Pass 1 analysis and RAM promotion without a second decode or ring overhead.
+            if let Some(predecoded) = reader.predecoded_session() {
+                let analysis = analyze_session(&predecoded, ag_target_dbfs, tame_threshold_db);
+                let overview = compute_raw_waveform_overview(&predecoded, OVERVIEW_BINS);
+                let total_frames = predecoded
+                    .tracks
+                    .iter()
+                    .map(|t| t.audio.len())
+                    .max()
+                    .unwrap_or(predecoded.metadata.num_frames);
+                if active_gen.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                let _ = tx.send(WorkerEvent::WaveformProgress {
+                    generation,
+                    overview,
+                    scanned_frames: total_frames,
+                });
+                let _ = tx.send(WorkerEvent::RamPromoted {
+                    generation,
+                    session: predecoded,
+                });
+                let _ = tx.send(WorkerEvent::AnalysisReady {
+                    generation,
+                    analysis,
+                    total_frames,
+                });
+                ctx.request_repaint();
+                return;
+            }
+
+            let sr = probe.metadata.sample_rate.max(1);
+            let total_frames = probe.metadata.num_frames;
+            let duration_sec = total_frames as f64 / f64::from(sr);
+            let promote_to_ram = total_frames > 0 && duration_sec <= RAM_PROMOTION_MAX_SEC;
+            let ring_cap = (sr as usize)
+                .saturating_mul(STREAM_RING_SECONDS)
+                .max(STREAM_DISK_CHUNK_FRAMES * 2);
+            let prefill_frames = if total_frames > 0 {
+                ((f64::from(sr) * STREAM_PREFILL_SECONDS).round() as usize)
+                    .min(total_frames)
+                    .max(1)
+            } else {
+                ((f64::from(sr) * STREAM_PREFILL_SECONDS).round() as usize).max(1)
+            };
+
+            let mut producers = Vec::with_capacity(probe.tracks.len());
+            let mut consumers = Vec::with_capacity(probe.tracks.len());
+            for tp in &probe.tracks {
+                let (pl, cl) = rtrb::RingBuffer::<f32>::new(ring_cap);
+                if tp.is_stereo {
+                    let (pr, cr) = rtrb::RingBuffer::<f32>::new(ring_cap);
+                    producers.push((pl, Some(pr)));
+                    consumers.push((cl, Some(cr)));
+                } else {
+                    producers.push((pl, None));
+                    consumers.push((cl, None));
+                }
+            }
+            let seek_ctrl = Arc::new(StreamSeekControl::new(supports_direct_seek));
+            let mut pending_streaming_source =
+                Some(StreamingAudioSource::new(consumers, Arc::clone(&seek_ctrl), sr));
+
+            // Always run Pass 1 / progressive waveform / optional RAM promotion on an independent
+            // reader so user seeks or full `rtrb` rings while Paused never truncate or stall analysis.
+            {
+                let analysis_path = path.clone();
+                let analysis_opts = ingest_opts.clone();
+                let analysis_probe = probe.clone();
+                let analysis_tx = tx.clone();
+                let analysis_ctx = ctx.clone();
+                let analysis_gen = Arc::clone(&active_gen);
+                let analysis_seek = Arc::clone(&seek_ctrl);
+                std::thread::spawn(move || {
+                    run_analysis_from_stream(
+                        generation,
+                        analysis_gen,
+                        analysis_path,
+                        analysis_opts,
+                        analysis_probe,
+                        ag_target_dbfs,
+                        tame_threshold_db,
+                        analysis_seek,
+                        promote_to_ram,
+                        analysis_tx,
+                        analysis_ctx,
+                    );
+                });
+            }
+
+            // Pre-fill `~0.5 s` before emitting `StreamReady`, then keep rings filled until shutdown.
+            let mut prefilled = 0usize;
+            let mut last_seek_gen = seek_ctrl.seek_generation.load(Ordering::Acquire);
+
+            while active_gen.load(Ordering::Acquire) == generation
+                && !seek_ctrl.shutdown.load(Ordering::Acquire)
+            {
+                let cur_seek_gen = seek_ctrl.seek_generation.load(Ordering::Acquire);
+                if cur_seek_gen != last_seek_gen {
+                    last_seek_gen = cur_seek_gen;
+                    let mut target = seek_ctrl.seek_target.load(Ordering::Relaxed) as usize;
+                    if !supports_direct_seek && promote_to_ram {
+                        let wm = seek_ctrl.watermark_frame.load(Ordering::Acquire) as usize;
+                        target = target.min(wm);
+                    }
+                    let _ = reader.seek_frame(target);
+                    seek_ctrl.eof_reached.store(false, Ordering::Relaxed);
+                }
+
+                let min_slots = producers
+                    .iter()
+                    .map(|(pl, pr)| {
+                        let l_free = pl.slots();
+                        pr.as_ref().map_or(l_free, |r| l_free.min(r.slots()))
+                    })
+                    .min()
+                    .unwrap_or(0);
+
+                if min_slots < STREAM_DISK_CHUNK_FRAMES && pending_streaming_source.is_none() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+
+                let want = min_slots.min(STREAM_DISK_CHUNK_FRAMES);
+                if want == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+
+                match reader.read_chunk(want) {
+                    Ok(Some(chunk)) => {
+                        let n = chunk.num_frames;
+                        if !supports_direct_seek {
+                            let end = chunk.start_frame.saturating_add(n) as u64;
+                            seek_ctrl.watermark_frame.fetch_max(end, Ordering::Release);
+                        }
+                        for (t_idx, stem) in chunk.tracks.iter().enumerate() {
+                            let Some((pl, pr)) = producers.get_mut(t_idx) else {
+                                continue;
+                            };
+                            match stem {
+                                StemChannels::Mono(ch) => {
+                                    for &s in ch {
+                                        let _ = pl.push(s);
+                                    }
+                                }
+                                StemChannels::Stereo([l, r]) => {
+                                    for (&sl, &sr_s) in l.iter().zip(r.iter()) {
+                                        let _ = pl.push(sl);
+                                        if let Some(r_tx) = pr.as_mut() {
+                                            let _ = r_tx.push(sr_s);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        prefilled = prefilled.saturating_add(n);
+                        if prefilled >= prefill_frames {
+                            if let Some(src) = pending_streaming_source.take() {
+                                let _ = tx.send(WorkerEvent::StreamReady {
+                                    generation,
+                                    streaming_source: src,
+                                });
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        seek_ctrl.eof_reached.store(true, Ordering::Release);
+                        if let Some(src) = pending_streaming_source.take() {
+                            let _ = tx.send(WorkerEvent::StreamReady {
+                                generation,
+                                streaming_source: src,
+                            });
+                            ctx.request_repaint();
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(e) => {
+                        if pending_streaming_source.is_some() {
+                            let _ = tx.send(WorkerEvent::StreamOpenFailed {
+                                generation,
+                                error: e.to_string(),
+                            });
+                            ctx.request_repaint();
+                        }
+                        return;
+                    }
+                }
+            }
         });
 
         generation
+    }
+
+    /// Reopens only the playback `rtrb` Disk Streamer thread at `initial_frame` (used when
+    /// switching audio output devices during a streaming session without re-running Pass 1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_reopen_playback_stream(
+        &mut self,
+        path: PathBuf,
+        ingest_opts: IngestOptions,
+        probe: SessionProbe,
+        initial_frame: usize,
+        was_playing: bool,
+        ctx: egui::Context,
+    ) {
+        let generation = self.load_generation;
+        let active_gen = Arc::clone(&self.active_load_gen_atomic);
+        let tx = self.tx.clone();
+
+        std::thread::spawn(move || {
+            let mut reader = match open_stream(&path, &ingest_opts) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(WorkerEvent::StreamOpenFailed {
+                        generation,
+                        error: e.to_string(),
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            };
+            let supports_direct_seek = reader.supports_direct_seek();
+            let _ = reader.seek_frame(initial_frame);
+            let sr = probe.metadata.sample_rate.max(1);
+            let total_frames = probe.metadata.num_frames;
+            let ring_cap = (sr as usize)
+                .saturating_mul(STREAM_RING_SECONDS)
+                .max(STREAM_DISK_CHUNK_FRAMES * 2);
+            let prefill_frames = if total_frames > 0 {
+                ((f64::from(sr) * STREAM_PREFILL_SECONDS).round() as usize)
+                    .min(total_frames)
+                    .max(1)
+            } else {
+                ((f64::from(sr) * STREAM_PREFILL_SECONDS).round() as usize).max(1)
+            };
+
+            let mut producers = Vec::with_capacity(probe.tracks.len());
+            let mut consumers = Vec::with_capacity(probe.tracks.len());
+            for tp in &probe.tracks {
+                let (pl, cl) = rtrb::RingBuffer::<f32>::new(ring_cap);
+                if tp.is_stereo {
+                    let (pr, cr) = rtrb::RingBuffer::<f32>::new(ring_cap);
+                    producers.push((pl, Some(pr)));
+                    consumers.push((cl, Some(cr)));
+                } else {
+                    producers.push((pl, None));
+                    consumers.push((cl, None));
+                }
+            }
+            let seek_ctrl = Arc::new(StreamSeekControl::new(supports_direct_seek));
+            let mut pending = Some(StreamingAudioSource::new(
+                consumers,
+                Arc::clone(&seek_ctrl),
+                sr,
+            ));
+            let mut prefilled = 0usize;
+            let mut last_seek_gen = seek_ctrl.seek_generation.load(Ordering::Acquire);
+
+            while active_gen.load(Ordering::Acquire) == generation
+                && !seek_ctrl.shutdown.load(Ordering::Acquire)
+            {
+                let cur_seek_gen = seek_ctrl.seek_generation.load(Ordering::Acquire);
+                if cur_seek_gen != last_seek_gen {
+                    last_seek_gen = cur_seek_gen;
+                    let target = seek_ctrl.seek_target.load(Ordering::Relaxed) as usize;
+                    let _ = reader.seek_frame(target);
+                    seek_ctrl.eof_reached.store(false, Ordering::Relaxed);
+                }
+
+                let min_slots = producers
+                    .iter()
+                    .map(|(pl, pr)| {
+                        let l_free = pl.slots();
+                        pr.as_ref().map_or(l_free, |r| l_free.min(r.slots()))
+                    })
+                    .min()
+                    .unwrap_or(0);
+                if min_slots < STREAM_DISK_CHUNK_FRAMES && pending.is_none() {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                let want = min_slots.min(STREAM_DISK_CHUNK_FRAMES);
+                if want == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                match reader.read_chunk(want) {
+                    Ok(Some(chunk)) => {
+                        let n = chunk.num_frames;
+                        for (t_idx, stem) in chunk.tracks.iter().enumerate() {
+                            let Some((pl, pr)) = producers.get_mut(t_idx) else {
+                                continue;
+                            };
+                            match stem {
+                                StemChannels::Mono(ch) => {
+                                    for &s in ch {
+                                        let _ = pl.push(s);
+                                    }
+                                }
+                                StemChannels::Stereo([l, r]) => {
+                                    for (&sl, &sr_s) in l.iter().zip(r.iter()) {
+                                        let _ = pl.push(sl);
+                                        if let Some(r_tx) = pr.as_mut() {
+                                            let _ = r_tx.push(sr_s);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        prefilled = prefilled.saturating_add(n);
+                        if prefilled >= prefill_frames {
+                            if let Some(src) = pending.take() {
+                                let _ = tx.send(WorkerEvent::StreamReopened {
+                                    generation,
+                                    streaming_source: src,
+                                    initial_frame,
+                                    was_playing,
+                                });
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        seek_ctrl.eof_reached.store(true, Ordering::Release);
+                        if let Some(src) = pending.take() {
+                            let _ = tx.send(WorkerEvent::StreamReopened {
+                                generation,
+                                streaming_source: src,
+                                initial_frame,
+                                was_playing,
+                            });
+                            ctx.request_repaint();
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(e) => {
+                        if pending.is_some() {
+                            let _ = tx.send(WorkerEvent::StreamOpenFailed {
+                                generation,
+                                error: e.to_string(),
+                            });
+                            ctx.request_repaint();
+                        }
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     /// Spawns a lightweight background thread that probes `paths` (header-only) and emits
@@ -392,7 +908,7 @@ impl WorkerManager {
         target_lufs: f32,
         ctx: &egui::Context,
     ) {
-        let Some(generation) = self.calibration.poll_ready(solo_active, ctx) else {
+        let Some((generation, _cancel)) = self.calibration.poll_ready(solo_active, ctx) else {
             return;
         };
 
@@ -416,6 +932,52 @@ impl WorkerManager {
                 calibration,
             });
             ctx.request_repaint();
+        });
+    }
+
+    /// Advances the calibration scheduler for `> 15 min` streaming-only sessions without a RAM slab.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_calibration_streaming(
+        &mut self,
+        solo_active: bool,
+        source_path: PathBuf,
+        ingest_options: IngestOptions,
+        analysis: &SessionAnalysis,
+        track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+        subsonic_hpf_hz: f32,
+        target_lufs: f32,
+        ctx: &egui::Context,
+    ) {
+        let Some((generation, cancel)) = self.calibration.poll_ready(solo_active, ctx) else {
+            return;
+        };
+
+        let analysis = analysis.clone();
+        let track_configs = track_configs.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let Ok(mut reader) = open_stream(&source_path, &ingest_options) else {
+                return;
+            };
+            if let Some(calibration) = compute_live_calibration_from_reader(
+                &mut *reader,
+                &analysis,
+                &track_configs,
+                subsonic_hpf_hz,
+                target_lufs,
+                true,
+                &cancel,
+            ) {
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(WorkerEvent::CalibrationReady {
+                        generation,
+                        calibration,
+                    });
+                    ctx.request_repaint();
+                }
+            }
         });
     }
 
@@ -478,10 +1040,75 @@ impl WorkerManager {
         });
     }
 
+    /// Spawns a streaming processed-waveform pass from disk for `> 15 min` sessions without a RAM slab.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_processed_waveform_streaming(
+        &mut self,
+        source_path: PathBuf,
+        ingest_options: IngestOptions,
+        analysis: &SessionAnalysis,
+        calibration: LiveCalibrationTable,
+        config: ResolvedConfig,
+        ceiling_dbtp: f32,
+        known_total_frames: Option<usize>,
+        ctx: &egui::Context,
+    ) {
+        let Some((generation, cancel)) = self.waveform.poll_ready(ctx) else {
+            return;
+        };
+
+        let analysis = analysis.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let Ok(mut reader) = open_stream(&source_path, &ingest_options) else {
+                return;
+            };
+            let chunk_tx = tx.clone();
+            let chunk_ctx = ctx.clone();
+            if let Some(overview) = compute_processed_waveform_overview_from_reader_streaming(
+                &mut *reader,
+                &analysis,
+                &calibration,
+                &config,
+                ceiling_dbtp,
+                OVERVIEW_BINS,
+                known_total_frames,
+                &cancel,
+                |start_bin, b, l, r| {
+                    if !cancel.load(Ordering::Relaxed) {
+                        let _ = chunk_tx.send(WorkerEvent::ProcessedWaveformChunk {
+                            generation,
+                            start_bin,
+                            bins: b.to_vec(),
+                            left_bins: l.to_vec(),
+                            right_bins: r.to_vec(),
+                        });
+                        chunk_ctx.request_repaint();
+                    }
+                },
+            ) {
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(WorkerEvent::ProcessedWaveformReady {
+                        generation,
+                        overview,
+                    });
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
     /// Returns `true` if a processed-waveform render is debouncing or running.
     #[must_use]
     pub const fn is_waveform_updating(&self) -> bool {
         self.waveform.is_updating()
+    }
+
+    /// Cancels any pending or active processed-waveform job without touching calibration or export.
+    pub fn cancel_processed_waveform(&mut self) {
+        self.waveform.cancel();
     }
 
     /// Returns `true` if an auto-calibration pass is queued or running.
@@ -498,9 +1125,14 @@ impl WorkerManager {
     }
 
     /// Spawns a multi-format export pass on a background thread with progress reporting.
+    /// Reuses `session` in RAM when available (`<= 15 min`), or streams chunk-by-chunk via
+    /// `export_stream_with_analysis` for `> 15 min` marathon sessions.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_export(
         &mut self,
-        session: Arc<MultitrackSession>,
+        session: Option<Arc<MultitrackSession>>,
+        source_path: PathBuf,
+        ingest_options: IngestOptions,
         analysis: Option<SessionAnalysis>,
         config: ResolvedConfig,
         bypass: bool,
@@ -526,14 +1158,28 @@ impl WorkerManager {
                 progress: Some(progress_cb),
             };
             let mut flavor = create_flavor(config.flavor_engine);
-            let result = export_session_with_analysis(
-                &session,
-                analysis.as_ref(),
-                flavor.as_mut(),
-                &config,
-                &export_opts,
-            )
-            .map_err(|err| err.to_string());
+            let result = match (session, analysis) {
+                (Some(session), analysis_opt) => export_session_with_analysis(
+                    &session,
+                    analysis_opt.as_ref(),
+                    flavor.as_mut(),
+                    &config,
+                    &export_opts,
+                )
+                .map_err(|err| err.to_string()),
+                (None, Some(analysis)) => match open_stream(&source_path, &ingest_options) {
+                    Ok(mut reader) => export_stream_with_analysis(
+                        &mut *reader,
+                        &analysis,
+                        flavor.as_mut(),
+                        &config,
+                        &export_opts,
+                    )
+                    .map_err(|err| err.to_string()),
+                    Err(err) => Err(err.to_string()),
+                },
+                (None, None) => Err("Pass 1 analysis must finish before streaming export".to_owned()),
+            };
             let _ = tx.send(WorkerEvent::ExportFinished { generation, result });
             ctx.request_repaint();
         });
@@ -542,134 +1188,222 @@ impl WorkerManager {
     }
 }
 
-fn synthesize_probe_from_session(session: &MultitrackSession) -> SessionProbe {
-    let tracks = session
-        .tracks
-        .iter()
-        .map(|track| TrackProbe {
-            track_index: track.track_index,
-            source_channels: track.source_channels,
-            name: track.name.clone(),
-            is_stereo: matches!(track.audio, StemChannels::Stereo(_)),
-            is_silent: Some(track.is_silent),
-            peak_dbfs: None,
-            rms_dbfs: None,
-        })
-        .collect();
-    SessionProbe {
-        source_path: session.source_path.clone(),
-        source_kind: session.source_kind,
-        name: session.name.clone(),
-        metadata: session.metadata.clone(),
-        tracks,
+struct StreamingAnalysisLoop {
+    generation: u64,
+    active_gen: Arc<AtomicU64>,
+    probe: SessionProbe,
+    analyzer: StreamingSessionAnalyzer,
+    waveform: ProgressiveWaveformBuilder,
+    ram_tracks: Option<Vec<StemChannels>>,
+    seek_ctrl: Arc<StreamSeekControl>,
+    tx: mpsc::Sender<WorkerEvent>,
+    ctx: egui::Context,
+    last_emit: Instant,
+    scanned_frames: usize,
+}
+
+impl StreamingAnalysisLoop {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        generation: u64,
+        active_gen: Arc<AtomicU64>,
+        probe: SessionProbe,
+        ag_target_dbfs: f32,
+        tame_threshold_db: f32,
+        seek_ctrl: Arc<StreamSeekControl>,
+        promote_to_ram: bool,
+        tx: mpsc::Sender<WorkerEvent>,
+        ctx: egui::Context,
+    ) -> Self {
+        let total_frames = probe.metadata.num_frames;
+        let sr = probe.metadata.sample_rate.max(1);
+        let ram_tracks = promote_to_ram.then(|| {
+            probe
+                .tracks
+                .iter()
+                .map(|tp| {
+                    let cap = total_frames.min(sr as usize * 120);
+                    if tp.is_stereo {
+                        StemChannels::Stereo([Vec::with_capacity(cap), Vec::with_capacity(cap)])
+                    } else {
+                        StemChannels::Mono(Vec::with_capacity(cap))
+                    }
+                })
+                .collect()
+        });
+        Self {
+            generation,
+            active_gen,
+            analyzer: StreamingSessionAnalyzer::new(&probe, ag_target_dbfs, tame_threshold_db),
+            waveform: ProgressiveWaveformBuilder::new(total_frames, sr, OVERVIEW_BINS),
+            probe,
+            ram_tracks,
+            seek_ctrl,
+            tx,
+            ctx,
+            last_emit: Instant::now(),
+            scanned_frames: 0,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.active_gen.load(Ordering::Acquire) != self.generation
+    }
+
+    fn push_chunk(&mut self, chunk: AudioChunk) {
+        let end = chunk.start_frame.saturating_add(chunk.num_frames);
+        self.scanned_frames = self.scanned_frames.max(end);
+        self.seek_ctrl
+            .watermark_frame
+            .fetch_max(self.scanned_frames as u64, Ordering::Release);
+
+        self.analyzer.push_chunk(&chunk);
+        self.waveform.push_chunk(&chunk);
+
+        if let Some(ref mut ram) = self.ram_tracks {
+            for (dst, src) in ram.iter_mut().zip(chunk.tracks) {
+                match (dst, src) {
+                    (StemChannels::Mono(d), StemChannels::Mono(s)) => d.extend_from_slice(&s),
+                    (StemChannels::Stereo([dl, dr]), StemChannels::Stereo([sl, sr])) => {
+                        dl.extend_from_slice(&sl);
+                        dr.extend_from_slice(&sr);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if self.last_emit.elapsed() >= Duration::from_millis(60) {
+            let overview = self.waveform.snapshot();
+            let _ = self.tx.send(WorkerEvent::WaveformProgress {
+                generation: self.generation,
+                overview,
+                scanned_frames: self.scanned_frames,
+            });
+            self.ctx.request_repaint();
+            self.last_emit = Instant::now();
+        }
+    }
+
+    fn finish(mut self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let mut overview = self.waveform.finish();
+        let analysis = self.analyzer.finish();
+
+        if let Some(mut ram_tracks) = self.ram_tracks.take() {
+            let mut tracks = Vec::with_capacity(ram_tracks.len());
+            for (idx, (tp, mut audio)) in self
+                .probe
+                .tracks
+                .iter()
+                .zip(ram_tracks.drain(..))
+                .enumerate()
+            {
+                match &mut audio {
+                    StemChannels::Mono(v) => v.shrink_to_fit(),
+                    StemChannels::Stereo([l, r]) => {
+                        l.shrink_to_fit();
+                        r.shrink_to_fit();
+                    }
+                }
+                let is_silent = analysis
+                    .stems
+                    .get(idx)
+                    .map_or(tp.is_silent.unwrap_or(false), |s| s.is_silent);
+                tracks.push(StemTrack {
+                    track_index: tp.track_index,
+                    source_channels: tp.source_channels,
+                    name: tp.name.clone(),
+                    audio,
+                    is_silent,
+                });
+            }
+            let actual_frames = tracks
+                .iter()
+                .map(|t| t.audio.len())
+                .max()
+                .unwrap_or(self.scanned_frames);
+            let mut metadata = self.probe.metadata.clone();
+            if metadata.num_frames == 0 && actual_frames > 0 {
+                metadata.num_frames = actual_frames;
+            }
+            let session = Arc::new(MultitrackSession {
+                source_path: self.probe.source_path.clone(),
+                source_kind: self.probe.source_kind,
+                name: self.probe.name.clone(),
+                metadata,
+                tracks,
+            });
+            if overview.bins.is_empty() && actual_frames > 0 {
+                overview = compute_raw_waveform_overview(&session, OVERVIEW_BINS);
+            }
+            let _ = self.tx.send(WorkerEvent::WaveformProgress {
+                generation: self.generation,
+                overview,
+                scanned_frames: self.scanned_frames.max(actual_frames),
+            });
+            let _ = self.tx.send(WorkerEvent::RamPromoted {
+                generation: self.generation,
+                session,
+            });
+        } else {
+            let _ = self.tx.send(WorkerEvent::WaveformProgress {
+                generation: self.generation,
+                overview,
+                scanned_frames: self.scanned_frames,
+            });
+        }
+
+        let _ = self.tx.send(WorkerEvent::AnalysisReady {
+            generation: self.generation,
+            analysis,
+            total_frames: self.scanned_frames,
+        });
+        self.ctx.request_repaint();
     }
 }
 
-fn load_session_bundle(
-    path: PathBuf,
-    store: &ConfigStore,
-    setup_override: Option<String>,
+#[allow(clippy::too_many_arguments)]
+fn run_analysis_from_stream(
     generation: u64,
-    tx: &mpsc::Sender<WorkerEvent>,
-    ctx: &egui::Context,
-) -> Result<Box<LoadedSessionBundle>, String> {
-    let label = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("session")
-        .to_owned();
-    let emit_load = |event: ProgressEvent| {
-        let _ = tx.send(WorkerEvent::LoadProgress { generation, event });
-        ctx.request_repaint();
+    active_gen: Arc<AtomicU64>,
+    path: PathBuf,
+    opts: IngestOptions,
+    probe: SessionProbe,
+    ag_target_dbfs: f32,
+    tame_threshold_db: f32,
+    seek_ctrl: Arc<StreamSeekControl>,
+    promote_to_ram: bool,
+    tx: mpsc::Sender<WorkerEvent>,
+    ctx: egui::Context,
+) {
+    let Ok(mut reader) = open_stream(&path, &opts) else {
+        return;
     };
-    emit_load(ProgressEvent::indeterminate(
-        ProgressStage::Ingest,
-        format!("Decoding {label}"),
-    ));
-
-    let sidecar_path = ConfigStore::sidecar_path_for_source(&path);
-    let sidecar_opt = ConfigStore::load_sidecar(&sidecar_path).map_err(|err| err.to_string())?;
-    let has_sidecar = sidecar_opt.is_some();
-    let sidecar_metadata = sidecar_opt
-        .as_ref()
-        .map(|s| s.metadata.clone())
-        .unwrap_or_default();
-    let runtime = RuntimeOverrides {
-        setup: setup_override,
-        ..RuntimeOverrides::default()
-    };
-    let resolved_config = store
-        .resolve_effective(sidecar_opt.as_ref(), &runtime)
-        .map_err(|err| err.to_string())?;
-
-    let ingest_opts = IngestOptions {
-        include_silent: resolved_config.include_silent_tracks,
-        ..IngestOptions::default()
-    };
-
-    let size_bytes = compute_path_size_bytes(&path);
-    let probe_opt = probe_session(&path, &ingest_opts).ok();
-    if let Some(ref probe_ref) = probe_opt {
-        let _ = tx.send(WorkerEvent::LoadProbe {
-            generation,
-            probe: Box::new(probe_ref.clone()),
-            size_bytes,
-        });
-        ctx.request_repaint();
-    }
-
-    let session = Arc::new(load_session(&path, &ingest_opts).map_err(|err| err.to_string())?);
-    let probe = probe_opt.unwrap_or_else(|| synthesize_probe_from_session(&session));
-
-    emit_load(ProgressEvent::determinate(
-        ProgressStage::Analysis,
-        0.62,
-        "Analyzing stems",
-    ));
-    let analysis = analyze_session(
-        &session,
-        resolved_config.auto_gain_target_dbfs,
-        resolved_config.tame_crest_threshold_db,
-    );
-    let _ = tx.send(WorkerEvent::LoadAnalysis {
+    let mut state = StreamingAnalysisLoop::new(
         generation,
-        analysis: analysis.clone(),
-    });
-    ctx.request_repaint();
-
-    emit_load(ProgressEvent::determinate(
-        ProgressStage::Analysis,
-        0.80,
-        "Building waveform overview",
-    ));
-    let raw_waveform = compute_raw_waveform_overview(&session, OVERVIEW_BINS);
-
-    emit_load(ProgressEvent::determinate(
-        ProgressStage::Analysis,
-        0.92,
-        "Calibrating analog bus",
-    ));
-    let calibration = compute_live_calibration(
-        &session,
-        &analysis,
-        &resolved_config.tracks,
-        resolved_config.subsonic_hpf_hz,
-        resolved_config.export.target_lufs,
-        true,
-    );
-
-    Ok(Box::new(LoadedSessionBundle {
-        session,
+        active_gen,
         probe,
-        size_bytes,
-        analysis,
-        resolved_config,
-        sidecar_path,
-        has_sidecar,
-        sidecar_metadata,
-        raw_waveform,
-        calibration,
-    }))
+        ag_target_dbfs,
+        tame_threshold_db,
+        seek_ctrl,
+        promote_to_ram,
+        tx,
+        ctx,
+    );
+    loop {
+        if state.is_cancelled() {
+            return;
+        }
+        match reader.read_chunk(STREAM_ANALYSIS_CHUNK_FRAMES) {
+            Ok(Some(chunk)) => state.push_chunk(chunk),
+            Ok(None) => break,
+            Err(_) => return,
+        }
+    }
+    state.finish();
 }
 
 /// Computes total on-disk byte size for a single audio file or a `.tp7`/stem directory.
@@ -766,6 +1500,7 @@ pub fn probe_recent_session_meta(path: &Path) -> RecentSessionMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roughcut_core::progress::ProgressStage;
     use roughcut_core::config::{
         ExportConfig, FlavorEngine, MacroSettings, ResolvedMetadataConfig, UiConfig,
     };
@@ -914,76 +1649,39 @@ mod tests {
     }
 
     #[test]
-    fn worker_manager_drops_stale_load_progress_events() {
-        let mut mgr = WorkerManager::new();
-        mgr.load_generation = 2;
-
-        mgr.tx
-            .send(WorkerEvent::LoadProgress {
-                generation: 1,
-                event: ProgressEvent::determinate(ProgressStage::Analysis, 0.50, "Stale"),
-            })
-            .expect("send stale");
-        mgr.tx
-            .send(WorkerEvent::LoadProgress {
-                generation: 2,
-                event: ProgressEvent::determinate(ProgressStage::Analysis, 0.80, "Current"),
-            })
-            .expect("send current");
-
-        let events = mgr.poll_events();
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            WorkerEvent::LoadProgress { generation, event } => {
-                assert_eq!(*generation, 2);
-                assert_eq!(event.detail, "Current");
-                assert_eq!(event.fraction, Some(0.80));
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn worker_manager_drops_stale_probe_and_analysis_events() {
+    fn worker_manager_drops_stale_stream_and_analysis_events() {
         let mut mgr = WorkerManager::new();
         mgr.load_generation = 3;
         let (_sess, analysis, _) = make_test_session();
-        let probe = SessionProbe {
-            source_path: PathBuf::from("test.wav"),
-            source_kind: roughcut_core::ingest::SourceKind::WavFile,
-            name: "test".to_owned(),
-            metadata: _sess.metadata.clone(),
-            tracks: Vec::new(),
-        };
 
         mgr.tx
-            .send(WorkerEvent::LoadProbe {
-                generation: 2,
-                probe: Box::new(probe.clone()),
-                size_bytes: 128,
-            })
-            .expect("send stale probe");
-        mgr.tx
-            .send(WorkerEvent::LoadAnalysis {
+            .send(WorkerEvent::AnalysisReady {
                 generation: 2,
                 analysis: analysis.clone(),
+                total_frames: 128,
             })
             .expect("send stale analysis");
         mgr.tx
-            .send(WorkerEvent::LoadProbe {
-                generation: 3,
-                probe: Box::new(probe),
-                size_bytes: 256,
+            .send(WorkerEvent::StreamOpenFailed {
+                generation: 2,
+                error: "stale".to_owned(),
             })
-            .expect("send current probe");
+            .expect("send stale open error");
+        mgr.tx
+            .send(WorkerEvent::AnalysisReady {
+                generation: 3,
+                analysis,
+                total_frames: 256,
+            })
+            .expect("send current analysis");
 
         let events = mgr.poll_events();
         assert_eq!(events.len(), 1);
         assert!(matches!(
             events[0],
-            WorkerEvent::LoadProbe {
+            WorkerEvent::AnalysisReady {
                 generation: 3,
-                size_bytes: 256,
+                total_frames: 256,
                 ..
             }
         ));
@@ -1091,7 +1789,7 @@ mod tests {
         assert_eq!(gen_after_cancel, 2);
         assert!(mgr.poll_events().is_empty());
 
-        // Emitting events at the current generation delivers them; spawn_load_session bumps it again.
+        // Emitting events at the current generation delivers them; spawn_open_session_streaming bumps it again.
         let ctx = egui::Context::default();
         let root = std::env::temp_dir().join("rc_test_export_gen");
         let _ = std::fs::remove_dir_all(&root);
@@ -1110,7 +1808,7 @@ mod tests {
             })
             .expect("send gen-2 finished");
 
-        let _ = mgr.spawn_load_session(root.join("missing.wav"), store, None, ctx);
+        let _ = mgr.spawn_open_session_streaming(root.join("missing.wav"), store, None, ctx);
         assert_eq!(mgr.export_generation, 3);
 
         mgr.tx
@@ -1138,5 +1836,85 @@ mod tests {
             }
             other => panic!("unexpected export event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn streaming_open_completes_waveform_ram_promotion_and_analysis_while_paused() {
+        let dir = std::env::temp_dir().join(format!(
+            "roughcut_stream_open_wf_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Write a 2-second 48 kHz stereo 16-bit WAV file.
+        let wav_path = dir.join("paused_open.wav");
+        let sr = 48_000_u32;
+        let frames = sr as usize * 2;
+        let mut wav_bytes = Vec::new();
+        let data_bytes = (frames * 2 * 2) as u32;
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVE");
+        wav_bytes.extend_from_slice(b"fmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&2u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&sr.to_le_bytes());
+        wav_bytes.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav_bytes.extend_from_slice(&4u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = ((0.4 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin())
+                * 32767.0) as i16;
+            wav_bytes.extend_from_slice(&s.to_le_bytes());
+            wav_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&wav_path, wav_bytes).unwrap();
+
+        let store = ConfigStore::resolve(Some(&dir.join("cfg"))).unwrap();
+        let ctx = egui::Context::default();
+        let mut mgr = WorkerManager::new();
+        mgr.spawn_open_session_streaming(wav_path, store, None, ctx);
+
+        let mut saw_probed = false;
+        let mut saw_stream_ready = false;
+        let mut saw_waveform = false;
+        let mut saw_ram = false;
+        let mut saw_analysis = false;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !(saw_stream_ready && saw_ram && saw_analysis) {
+            for ev in mgr.poll_events() {
+                match ev {
+                    WorkerEvent::SessionProbed { .. } => saw_probed = true,
+                    WorkerEvent::StreamReady { streaming_source, .. } => {
+                        // Never pop rings (simulates Paused state); shutdown cleanly on drop.
+                        streaming_source.seek_ctrl.shutdown.store(true, Ordering::Release);
+                        saw_stream_ready = true;
+                    }
+                    WorkerEvent::WaveformProgress { overview, .. } => {
+                        if !overview.bins.is_empty() {
+                            saw_waveform = true;
+                        }
+                    }
+                    WorkerEvent::RamPromoted { .. } => saw_ram = true,
+                    WorkerEvent::AnalysisReady { .. } => saw_analysis = true,
+                    WorkerEvent::StreamOpenFailed { error, .. } => panic!("open failed: {error}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(saw_probed, "expected SessionProbed");
+        assert!(saw_stream_ready, "expected StreamReady");
+        assert!(saw_waveform, "expected non-empty WaveformProgress");
+        assert!(saw_ram, "expected RamPromoted");
+        assert!(saw_analysis, "expected AnalysisReady");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -72,7 +72,34 @@ fn defaults_match_frozen_specs() {
     assert!(cfg.export.embed_cover_art);
     assert!(cfg.metadata.preserve_riff_chunks);
     assert!(cfg.ui.stems_drawer_open);
+    assert_eq!(cfg.ui.mode, UiMode::Master);
     assert!(cfg.ui.recent_sessions.is_empty());
+}
+
+#[test]
+fn ui_mode_round_trips_and_defaults_to_master() {
+    let mut cfg = GlobalConfig::default();
+    assert_eq!(cfg.ui.mode, UiMode::Master);
+
+    cfg.ui.mode = UiMode::Player;
+    let toml_player = toml::to_string(&cfg).expect("serialize player mode");
+    assert!(toml_player.contains("mode = \"player\""), "{toml_player}");
+    let decoded_player: GlobalConfig =
+        toml::from_str(&toml_player).expect("deserialize player mode");
+    assert_eq!(decoded_player.ui.mode, UiMode::Player);
+
+    cfg.ui.mode = UiMode::Master;
+    let toml_master = toml::to_string(&cfg).expect("serialize master mode");
+    assert!(toml_master.contains("mode = \"master\""), "{toml_master}");
+    let decoded_master: GlobalConfig =
+        toml::from_str(&toml_master).expect("deserialize master mode");
+    assert_eq!(decoded_master.ui.mode, UiMode::Master);
+
+    let legacy_toml = "[ui]\nstems_drawer_open = false\n";
+    let decoded_legacy: GlobalConfig =
+        toml::from_str(legacy_toml).expect("deserialize legacy config without mode");
+    assert!(!decoded_legacy.ui.stems_drawer_open);
+    assert_eq!(decoded_legacy.ui.mode, UiMode::Master);
 }
 
 #[test]

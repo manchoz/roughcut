@@ -1,7 +1,7 @@
 //! Real-time zero-allocation preview DSP graph, solo-frozen calibration, cubic output resampler,
 //! and dual-layer waveform overview builders (`docs/SPECS.md` §6, `docs/FEASIBILITY.md` §4 & §6).
 
-use crate::config::{FlavorEngine, MacroSettings, ResolvedConfig, ResolvedTrackConfig};
+use crate::config::{FlavorEngine, MacroSettings, ResolvedConfig, ResolvedTrackConfig, UiMode};
 use crate::dsp::ab_bypass::LoudnessMatchedBypass;
 use crate::dsp::analysis::{SessionAnalysis, StemAnalysis};
 use crate::dsp::calibrate::{
@@ -10,6 +10,7 @@ use crate::dsp::calibrate::{
 use crate::dsp::flavor::{FlavorParams, MasteringFlavor};
 use crate::dsp::limiter::{TruePeakLimiter, LOSSLESS_CEILING_DBTP, PREVIEW_LOOKAHEAD_MS};
 use crate::dsp::master_macros::{ToneTiltEq, WidthBassMono};
+use crate::dsp::pipeline::{build_active_reader_stems, mix_reader_chunk_into_stereo};
 use crate::dsp::precondition::{
     balance_gains_stereo, pan_gains_mono, AutoPeakTamer, ChannelPreconditioner,
 };
@@ -18,7 +19,7 @@ use crate::dsp::primitives::{
     SvfMode, VuBallistics,
 };
 use crate::flavors::create_flavor;
-use crate::ingest::{MultitrackSession, StemChannels};
+use crate::ingest::{AudioChunk, MultitrackChunkReader, MultitrackSession, SessionProbe, StemChannels};
 use std::collections::BTreeMap;
 use std::f32::consts::FRAC_1_SQRT_2 as FRAC_1_SQRT_2_F32;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
@@ -29,6 +30,7 @@ const STRIP_SMOOTH_SEC: f64 = 0.010;
 const CALIBRATION_SMOOTH_SEC: f64 = 0.050;
 const MONITOR_SMOOTH_SEC: f64 = 0.015;
 const FLAVOR_XFADE_SEC: f64 = 0.020;
+const MODE_XFADE_SEC: f64 = 0.015;
 const TRANSPORT_FADE_SEC: f64 = 0.008;
 const METER_RELEASE_SEC: f64 = 0.150;
 const CALIBRATION_CHUNK_FRAMES: usize = 16_384;
@@ -86,6 +88,7 @@ impl Default for LiveTrackParams {
 /// Per-frame real-time master and stem parameters passed to [`PreviewDspGraph::process_session_frame`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LivePreviewFrameParams<'a> {
+    pub mode: UiMode,
     pub flavor: FlavorEngine,
     pub macros: MacroSettings,
     pub bypass: bool,
@@ -97,6 +100,7 @@ pub struct LivePreviewFrameParams<'a> {
 impl Default for LivePreviewFrameParams<'_> {
     fn default() -> Self {
         Self {
+            mode: UiMode::Master,
             flavor: FlavorEngine::Swiss71,
             macros: MacroSettings::default(),
             bypass: false,
@@ -104,6 +108,63 @@ impl Default for LivePreviewFrameParams<'_> {
             monitor_gain_db: 0.0,
             tracks: &[],
         }
+    }
+}
+
+/// Equal-power `15 ms` crossfader between `PLAYER` (dry Pass 1 sum, `mix = 0.0`) and
+/// `MASTER` (full bus chain, `mix = 1.0`). Separate from [`LoudnessMatchedBypass`].
+#[derive(Debug, Clone)]
+pub struct ModeCrossfader {
+    mix: f64,
+    step: f64,
+}
+
+impl ModeCrossfader {
+    #[must_use]
+    pub fn new(sample_rate: u32, initial_mode: UiMode) -> Self {
+        let sr = f64::from(sample_rate.max(1));
+        Self {
+            mix: match initial_mode {
+                UiMode::Player => 0.0,
+                UiMode::Master => 1.0,
+            },
+            step: 1.0 / (MODE_XFADE_SEC * sr).max(1.0),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn mix(&self) -> f64 {
+        self.mix
+    }
+
+    #[inline]
+    pub fn reset(&mut self, mode: UiMode) {
+        self.mix = match mode {
+            UiMode::Player => 0.0,
+            UiMode::Master => 1.0,
+        };
+    }
+
+    #[inline]
+    pub fn step_toward(&mut self, target_mode: UiMode) -> f64 {
+        match target_mode {
+            UiMode::Player => self.mix = (self.mix - self.step).max(0.0),
+            UiMode::Master => self.mix = (self.mix + self.step).min(1.0),
+        }
+        self.mix
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn mix_stereo(&self, player_l: f32, player_r: f32, master_l: f32, master_r: f32) -> (f32, f32) {
+        let theta = self.mix * FRAC_PI_2;
+        let w_player = theta.cos();
+        let w_master = theta.sin();
+        (
+            (w_player * f64::from(player_l) + w_master * f64::from(master_l)) as f32,
+            (w_player * f64::from(player_r) + w_master * f64::from(master_r)) as f32,
+        )
     }
 }
 
@@ -136,10 +197,12 @@ fn snap_zero_smoother(smoother: &mut OnePoleSmoother, target: f64) -> f64 {
 pub struct LiveChannelStrip {
     track_index: usize,
     is_stereo: bool,
+    sample_rate: u32,
     auto_trim_db: f32,
     is_silent: bool,
     hpf: [CytomicSvf64; 2],
     tamer: AutoPeakTamer,
+    auto_trim_smoother: OnePoleSmoother,
     trim_smoother: OnePoleSmoother,
     gain_l_smoother: OnePoleSmoother,
     gain_r_smoother: OnePoleSmoother,
@@ -171,11 +234,13 @@ impl LiveChannelStrip {
             sanitize_finite(auto_trim_db, 0.0)
         };
         let (init_trim, init_gl, init_gr, init_tame) =
-            Self::compute_targets(clean_auto_trim, is_stereo, &initial, any_solo);
+            Self::compute_targets(is_stereo, &initial, any_solo);
+        let init_auto_trim = db_to_lin(f64::from(clean_auto_trim));
 
         Self {
             track_index,
             is_stereo,
+            sample_rate: sr,
             auto_trim_db: clean_auto_trim,
             is_silent,
             hpf: [
@@ -183,6 +248,7 @@ impl LiveChannelStrip {
                 CytomicSvf64::new(SvfMode::HighPass, sr, fc, FRAC_1_SQRT_2, 0.0),
             ],
             tamer: AutoPeakTamer::new(sr),
+            auto_trim_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init_auto_trim),
             trim_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init_trim),
             gain_l_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init_gl),
             gain_r_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init_gr),
@@ -195,14 +261,12 @@ impl LiveChannelStrip {
 
     #[inline]
     fn compute_targets(
-        auto_trim_db: f32,
         is_stereo: bool,
         params: &LiveTrackParams,
         any_solo: bool,
     ) -> (f64, f64, f64, f64) {
         let user_trim = sanitize_finite(params.trim_db, 0.0).clamp(-24.0, 24.0);
-        let total_trim_db = f64::from(auto_trim_db + user_trim);
-        let trim_lin = db_to_lin(total_trim_db);
+        let trim_lin = db_to_lin(f64::from(user_trim));
 
         let active = !(params.mute || (any_solo && !params.solo));
         let (pan_l, pan_r) = if is_stereo {
@@ -227,9 +291,9 @@ impl LiveChannelStrip {
         any_solo: bool,
     ) -> (f32, f32, f32) {
         let (trim_target, gl_target, gr_target, tame_target) =
-            Self::compute_targets(self.auto_trim_db, false, params, any_solo);
+            Self::compute_targets(false, params, any_solo);
         self.trim_smoother.set_target(trim_target);
-        let trim = self.trim_smoother.step();
+        let trim = self.auto_trim_smoother.step() * self.trim_smoother.step();
         let gl = snap_zero_smoother(&mut self.gain_l_smoother, gl_target) as f32;
         let gr = snap_zero_smoother(&mut self.gain_r_smoother, gr_target) as f32;
         let tame_mix = snap_zero_smoother(&mut self.tame_mix_smoother, tame_target);
@@ -257,9 +321,9 @@ impl LiveChannelStrip {
         any_solo: bool,
     ) -> (f32, f32, f32, f32) {
         let (trim_target, gl_target, gr_target, tame_target) =
-            Self::compute_targets(self.auto_trim_db, true, params, any_solo);
+            Self::compute_targets(true, params, any_solo);
         self.trim_smoother.set_target(trim_target);
-        let trim = self.trim_smoother.step();
+        let trim = self.auto_trim_smoother.step() * self.trim_smoother.step();
         let gl = snap_zero_smoother(&mut self.gain_l_smoother, gl_target) as f32;
         let gr = snap_zero_smoother(&mut self.gain_r_smoother, gr_target) as f32;
         let tame_mix = snap_zero_smoother(&mut self.tame_mix_smoother, tame_target);
@@ -372,13 +436,37 @@ impl LiveChannelStrip {
         self.is_silent
     }
 
+    /// Updates the strip's Pass 1 `auto_trim_db` (used for live reconciliation after async Pass 1).
+    /// When `ramp_ms > 0.0`, adjusts the dedicated `auto_trim_smoother` time constant for a
+    /// click-free ramp without slowing manual `trim_db` edits; when `ramp_ms <= 0.0`, snaps immediately.
+    pub fn set_auto_trim_db(&mut self, auto_trim_db: f32, ramp_ms: f32) {
+        let clean = if self.is_silent {
+            0.0
+        } else {
+            sanitize_finite(auto_trim_db, self.auto_trim_db)
+        };
+        self.auto_trim_db = clean;
+        let target = db_to_lin(f64::from(clean));
+        if ramp_ms > 0.0 && ramp_ms.is_finite() {
+            self.auto_trim_smoother
+                .set_time_constant(f64::from(ramp_ms) * 0.001, self.sample_rate);
+            self.auto_trim_smoother.set_target(target);
+        } else {
+            self.auto_trim_smoother
+                .set_time_constant(STRIP_SMOOTH_SEC, self.sample_rate);
+            self.auto_trim_smoother.reset(target);
+        }
+    }
+
     /// Resets filter, tamer, smoother, and peak envelope states cleanly.
     pub fn reset(&mut self, initial: &LiveTrackParams, any_solo: bool) {
         self.hpf[0].reset();
         self.hpf[1].reset();
         self.tamer.reset();
         let (trim_lin, gl, gr, tame_mix) =
-            Self::compute_targets(self.auto_trim_db, self.is_stereo, initial, any_solo);
+            Self::compute_targets(self.is_stereo, initial, any_solo);
+        self.auto_trim_smoother
+            .reset(db_to_lin(f64::from(self.auto_trim_db)));
         self.trim_smoother.reset(trim_lin);
         self.gain_l_smoother.reset(gl);
         self.gain_r_smoother.reset(gr);
@@ -506,6 +594,110 @@ fn build_active_stems<'a>(
 ///
 /// When `ignore_solo` is `true`, all non-muted stems are included regardless of `solo`, keeping
 /// calibration locked while soloing stems in live preview.
+fn calibration_table_from_sum_metrics(
+    sum_metrics: StereoSumMetrics,
+    target_lufs: f32,
+) -> LiveCalibrationTable {
+    let integrated_lufs = sum_metrics.integrated_lufs;
+    let crest_factor_db = sum_metrics.crest_factor_db;
+
+    let mut auto_cal_db = [0.0_f32; 5];
+    let mut preview_makeup_db = [0.0_f32; 5];
+    for engine in FlavorEngine::all() {
+        let idx = flavor_engine_index(engine);
+        let cal_db = calc_auto_calibrate_gain_db(integrated_lufs, crest_factor_db, engine);
+        auto_cal_db[idx] = cal_db;
+        preview_makeup_db[idx] = if integrated_lufs.is_finite() {
+            (target_lufs - (integrated_lufs + cal_db)).clamp(-6.0, 9.0)
+        } else {
+            0.0
+        };
+    }
+
+    LiveCalibrationTable {
+        sum_metrics,
+        auto_cal_db,
+        preview_makeup_db,
+    }
+}
+
+/// Computes solo-frozen live auto-calibration and static preview makeup by streaming chunks from
+/// a [`MultitrackChunkReader`] (used for `> 15 min` sessions without holding stems in RAM).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_live_calibration_from_reader(
+    reader: &mut dyn MultitrackChunkReader,
+    analysis: &SessionAnalysis,
+    track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
+    subsonic_hpf_hz: f32,
+    target_lufs: f32,
+    ignore_solo: bool,
+    cancel: &AtomicBool,
+) -> Option<LiveCalibrationTable> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let probe = reader.probe().clone();
+    let sample_rate = probe.metadata.sample_rate.max(1);
+    let (mut active_stems, _) = build_active_reader_stems(
+        &probe,
+        analysis,
+        track_configs,
+        sample_rate,
+        subsonic_hpf_hz,
+        ignore_solo,
+    );
+    if active_stems.is_empty() {
+        return Some(LiveCalibrationTable::default());
+    }
+    if reader.seek_frame(0).is_err() {
+        return None;
+    }
+
+    let mut chunk_l = vec![0.0_f32; CALIBRATION_CHUNK_FRAMES];
+    let mut chunk_r = vec![0.0_f32; CALIBRATION_CHUNK_FRAMES];
+    let mut sum_acc = StereoSumAccumulator::new(sample_rate);
+    let mut total_frames = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let chunk_opt = reader.read_chunk(CALIBRATION_CHUNK_FRAMES).ok()?;
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        let len = chunk.num_frames;
+        if len == 0 {
+            continue;
+        }
+        if chunk_l.len() < len {
+            chunk_l.resize(len, 0.0);
+            chunk_r.resize(len, 0.0);
+        }
+        chunk_l[..len].fill(0.0);
+        chunk_r[..len].fill(0.0);
+
+        mix_reader_chunk_into_stereo(
+            &chunk,
+            len,
+            &mut active_stems,
+            None,
+            &mut chunk_l[..len],
+            &mut chunk_r[..len],
+            None,
+        );
+        sum_acc.push_chunk(&chunk_l[..len], &chunk_r[..len]);
+        total_frames = total_frames.saturating_add(len);
+    }
+
+    if total_frames == 0 {
+        return Some(LiveCalibrationTable::default());
+    }
+    let sum_metrics = sum_acc.finish(total_frames);
+    Some(calibration_table_from_sum_metrics(sum_metrics, target_lufs))
+}
+
 #[must_use]
 pub fn compute_live_calibration(
     session: &MultitrackSession,
@@ -584,27 +776,7 @@ pub fn compute_live_calibration(
     }
 
     let sum_metrics = sum_acc.finish(n_frames);
-    let integrated_lufs = sum_metrics.integrated_lufs;
-    let crest_factor_db = sum_metrics.crest_factor_db;
-
-    let mut auto_cal_db = [0.0_f32; 5];
-    let mut preview_makeup_db = [0.0_f32; 5];
-    for engine in FlavorEngine::all() {
-        let idx = flavor_engine_index(engine);
-        let cal_db = calc_auto_calibrate_gain_db(integrated_lufs, crest_factor_db, engine);
-        auto_cal_db[idx] = cal_db;
-        preview_makeup_db[idx] = if integrated_lufs.is_finite() {
-            (target_lufs - (integrated_lufs + cal_db)).clamp(-6.0, 9.0)
-        } else {
-            0.0
-        };
-    }
-
-    LiveCalibrationTable {
-        sum_metrics,
-        auto_cal_db,
-        preview_makeup_db,
-    }
+    calibration_table_from_sum_metrics(sum_metrics, target_lufs)
 }
 
 /// Telemetry snapshot read out of [`PreviewDspGraph`] for 60 Hz UI metering.
@@ -641,14 +813,19 @@ impl<'a> PreviewTelemetrySnapshot<'a> {
 pub struct PreviewDspGraph {
     sample_rate: u32,
     strips: Vec<LiveChannelStrip>,
+    track_indices: Vec<usize>,
+    track_is_stereo: Vec<bool>,
     flavors: [Box<dyn MasteringFlavor>; 5],
     active_flavor: usize,
     prev_flavor: Option<usize>,
     flavor_xfade: f64,
     flavor_xfade_step: f64,
+    mode_xfade: ModeCrossfader,
+    master_branch_active: bool,
     calibration: LiveCalibrationTable,
     auto_cal_smoother: OnePoleSmoother,
     makeup_smoother: OnePoleSmoother,
+    cal_ramp_frames_left: usize,
     monitor_gain_smoother: OnePoleSmoother,
     tone_eq: ToneTiltEq,
     width_ms: WidthBassMono,
@@ -663,6 +840,7 @@ pub struct PreviewDspGraph {
     out_peak_r: f64,
     out_peak_release_alpha: f64,
     total_frames: usize,
+    total_frames_known: bool,
     playhead_frame: usize,
     target_playing: bool,
     loop_range: Option<(usize, usize)>,
@@ -719,7 +897,6 @@ impl PreviewDspGraph {
         initial_frame: usize,
     ) -> Self {
         let sr = session.metadata.sample_rate.max(1);
-        let sr_f = f64::from(sr);
         let total_frames = session
             .tracks
             .iter()
@@ -727,37 +904,117 @@ impl PreviewDspGraph {
             .max()
             .unwrap_or(session.metadata.num_frames);
 
+        let track_specs: Vec<(usize, bool, f32, bool)> = session
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, track)| {
+                let is_stereo = matches!(&track.audio, StemChannels::Stereo(_));
+                let stem_analysis = find_stem_analysis(analysis, i, track.track_index);
+                let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
+                let auto_trim_db = if is_silent {
+                    0.0
+                } else {
+                    stem_analysis.map_or(0.0, |a| a.auto_trim_db)
+                };
+                (track.track_index, is_stereo, auto_trim_db, is_silent)
+            })
+            .collect();
+
+        Self::from_track_specs(
+            sr,
+            total_frames,
+            &track_specs,
+            calibration,
+            subsonic_hpf_hz,
+            initial_flavor,
+            initial_macros,
+            initial_tracks,
+            ceiling_dbtp,
+            initial_frame,
+            UiMode::Master,
+        )
+    }
+
+    /// Allocates and prepares a live preview graph from a header-only [`SessionProbe`]
+    /// (for immediate `rtrb` streaming startup before async Pass 1 completes).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_probe(
+        probe: &SessionProbe,
+        provisional_auto_trims: &[f32],
+        calibration: LiveCalibrationTable,
+        subsonic_hpf_hz: f32,
+        initial_flavor: FlavorEngine,
+        initial_macros: MacroSettings,
+        initial_tracks: &[LiveTrackParams],
+        ceiling_dbtp: f32,
+        initial_frame: usize,
+        initial_mode: UiMode,
+    ) -> Self {
+        let sr = probe.metadata.sample_rate.max(1);
+        let total_frames = probe.metadata.num_frames;
+        let track_specs: Vec<(usize, bool, f32, bool)> = probe
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let is_silent = t.is_silent.unwrap_or(false);
+                let auto_trim_db = if is_silent {
+                    0.0
+                } else {
+                    provisional_auto_trims.get(i).copied().unwrap_or(0.0)
+                };
+                (t.track_index, t.is_stereo, auto_trim_db, is_silent)
+            })
+            .collect();
+
+        Self::from_track_specs(
+            sr,
+            total_frames,
+            &track_specs,
+            calibration,
+            subsonic_hpf_hz,
+            initial_flavor,
+            initial_macros,
+            initial_tracks,
+            ceiling_dbtp,
+            initial_frame,
+            initial_mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_track_specs(
+        sr: u32,
+        total_frames: usize,
+        track_specs: &[(usize, bool, f32, bool)],
+        calibration: LiveCalibrationTable,
+        subsonic_hpf_hz: f32,
+        initial_flavor: FlavorEngine,
+        initial_macros: MacroSettings,
+        initial_tracks: &[LiveTrackParams],
+        ceiling_dbtp: f32,
+        initial_frame: usize,
+        initial_mode: UiMode,
+    ) -> Self {
+        let sr = sr.max(1);
+        let sr_f = f64::from(sr);
         let any_solo = initial_tracks.iter().any(|t| t.solo);
-        let mut strips = Vec::with_capacity(session.tracks.len());
+        let mut strips = Vec::with_capacity(track_specs.len());
+        let mut track_indices = Vec::with_capacity(track_specs.len());
+        let mut track_is_stereo = Vec::with_capacity(track_specs.len());
         let mut channel_slots = 0usize;
 
-        for (i, track) in session.tracks.iter().enumerate() {
-            let is_stereo = match &track.audio {
-                StemChannels::Mono(_) => {
-                    channel_slots += 1;
-                    false
-                }
-                StemChannels::Stereo(_) => {
-                    channel_slots += 2;
-                    true
-                }
-            };
-            let stem_analysis = find_stem_analysis(analysis, i, track.track_index);
-            let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
-            let auto_trim_db = if is_silent {
-                0.0
-            } else {
-                stem_analysis.map_or(0.0, |a| a.auto_trim_db)
-            };
-            let init_params = initial_tracks.get(i).copied().unwrap_or_else(|| {
-                LiveTrackParams {
-                    tame: !is_silent && stem_analysis.is_some_and(|a| a.auto_tame_recommended),
-                    ..LiveTrackParams::default()
-                }
-            });
-
+        for (i, &(track_index, is_stereo, auto_trim_db, is_silent)) in
+            track_specs.iter().enumerate()
+        {
+            channel_slots += if is_stereo { 2 } else { 1 };
+            let init_params = initial_tracks.get(i).copied().unwrap_or_default();
+            track_indices.push(track_index);
+            track_is_stereo.push(is_stereo);
             strips.push(LiveChannelStrip::new(
-                track.track_index,
+                track_index,
                 is_stereo,
                 auto_trim_db,
                 is_silent,
@@ -792,20 +1049,27 @@ impl PreviewDspGraph {
         let mut width_ms = WidthBassMono::new(sr, clamped_macros.width);
         width_ms.set_width_immediate(clamped_macros.width);
 
+        let master_branch_active = matches!(initial_mode, UiMode::Master);
+
         Self {
             sample_rate: sr,
             stem_peaks: vec![0.0_f32; strips.len()],
             stem_peaks_l: vec![0.0_f32; strips.len()],
             stem_peaks_r: vec![0.0_f32; strips.len()],
             strips,
+            track_indices,
+            track_is_stereo,
             flavors,
             active_flavor,
             prev_flavor: None,
             flavor_xfade: 1.0,
             flavor_xfade_step: 1.0 / (FLAVOR_XFADE_SEC * sr_f).max(1.0),
+            mode_xfade: ModeCrossfader::new(sr, initial_mode),
+            master_branch_active,
             calibration,
             auto_cal_smoother: OnePoleSmoother::new(CALIBRATION_SMOOTH_SEC, sr, init_auto_cal),
             makeup_smoother: OnePoleSmoother::new(CALIBRATION_SMOOTH_SEC, sr, init_makeup),
+            cal_ramp_frames_left: 0,
             monitor_gain_smoother: OnePoleSmoother::new(MONITOR_SMOOTH_SEC, sr, 1.0),
             tone_eq,
             width_ms,
@@ -817,7 +1081,12 @@ impl PreviewDspGraph {
             out_peak_r: 0.0,
             out_peak_release_alpha: one_pole_coeff(METER_RELEASE_SEC, sr_f),
             total_frames,
-            playhead_frame: initial_frame.min(total_frames),
+            total_frames_known: total_frames > 0,
+            playhead_frame: if total_frames > 0 {
+                initial_frame.min(total_frames)
+            } else {
+                initial_frame
+            },
             target_playing: false,
             loop_range: None,
             pending_seek: None,
@@ -852,9 +1121,75 @@ impl PreviewDspGraph {
         )
     }
 
+    /// Convenience constructor deriving initial track parameters from [`ResolvedConfig`] with
+    /// an explicit initial [`UiMode`].
+    #[must_use]
+    pub fn from_resolved_config_with_mode(
+        session: &MultitrackSession,
+        analysis: &SessionAnalysis,
+        calibration: LiveCalibrationTable,
+        config: &ResolvedConfig,
+        ceiling_dbtp: f32,
+        initial_frame: usize,
+        initial_mode: UiMode,
+    ) -> Self {
+        let sr = session.metadata.sample_rate.max(1);
+        let total_frames = session
+            .tracks
+            .iter()
+            .map(|t| t.audio.len())
+            .max()
+            .unwrap_or(session.metadata.num_frames);
+        let initial_tracks = live_track_params_from_resolved(session, analysis, config);
+        let track_specs: Vec<(usize, bool, f32, bool)> = session
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, track)| {
+                let is_stereo = matches!(&track.audio, StemChannels::Stereo(_));
+                let stem_analysis = find_stem_analysis(analysis, i, track.track_index);
+                let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
+                let auto_trim_db = if is_silent {
+                    0.0
+                } else {
+                    stem_analysis.map_or(0.0, |a| a.auto_trim_db)
+                };
+                (track.track_index, is_stereo, auto_trim_db, is_silent)
+            })
+            .collect();
+
+        Self::from_track_specs(
+            sr,
+            total_frames,
+            &track_specs,
+            calibration,
+            config.subsonic_hpf_hz,
+            config.flavor_engine,
+            config.macros,
+            &initial_tracks,
+            ceiling_dbtp,
+            initial_frame,
+            initial_mode,
+        )
+    }
+
+    /// Backfills the true session length once an unknown-length stream finishes scanning or hits EOF.
+    pub fn set_total_frames(&mut self, total_frames: usize) {
+        self.total_frames = total_frames;
+        self.total_frames_known = true;
+        if self.playhead_frame > total_frames {
+            self.playhead_frame = total_frames;
+        }
+        self.loop_range = self.loop_range.and_then(|(start, end)| {
+            let s = start.min(total_frames);
+            let e = end.min(total_frames);
+            (s < e).then_some((s, e))
+        });
+    }
+
     /// Starts or pauses transport playback with an `8 ms` anti-click envelope.
     pub fn set_playing(&mut self, playing: bool) {
-        if playing && self.total_frames == 0 {
+        if playing && self.total_frames_known && self.total_frames == 0 {
             self.target_playing = false;
             return;
         }
@@ -863,7 +1198,7 @@ impl PreviewDspGraph {
                 if self.playhead_frame < start || self.playhead_frame >= end {
                     self.playhead_frame = start;
                 }
-            } else if self.playhead_frame >= self.total_frames {
+            } else if self.total_frames_known && self.playhead_frame >= self.total_frames {
                 self.playhead_frame = 0;
             }
         }
@@ -872,12 +1207,16 @@ impl PreviewDspGraph {
 
     /// Requests a click-free seek (`8 ms` fade-out -> jump -> `8 ms` fade-in when playing).
     pub fn request_seek(&mut self, frame: usize) {
-        let clamped = frame.min(self.total_frames.saturating_sub(1));
-        if self.total_frames == 0 {
+        if self.total_frames_known && self.total_frames == 0 {
             self.playhead_frame = 0;
             self.pending_seek = None;
             return;
         }
+        let clamped = if self.total_frames_known {
+            frame.min(self.total_frames.saturating_sub(1))
+        } else {
+            frame
+        };
         if !self.target_playing && self.transport_fade <= 0.0 {
             self.playhead_frame = clamped;
             self.pending_seek = None;
@@ -898,12 +1237,39 @@ impl PreviewDspGraph {
 
     /// Updates the solo-frozen auto-calibration and static preview makeup table (`50 ms` ramp).
     pub fn set_calibration(&mut self, calibration: LiveCalibrationTable) {
+        self.set_calibration_with_ramp(calibration, (CALIBRATION_SMOOTH_SEC * 1000.0) as f32);
+    }
+
+    /// Updates auto-calibration and static preview makeup with an explicit ramp duration in ms.
+    /// When `ramp_ms <= 0.0`, snaps immediately.
+    pub fn set_calibration_with_ramp(&mut self, calibration: LiveCalibrationTable, ramp_ms: f32) {
         self.calibration = calibration;
-        self.auto_cal_smoother
-            .set_target(db_to_lin(f64::from(calibration.auto_cal_db[self.active_flavor])));
-        self.makeup_smoother.set_target(db_to_lin(f64::from(
-            calibration.preview_makeup_db[self.active_flavor],
-        )));
+        let auto_target = db_to_lin(f64::from(calibration.auto_cal_db[self.active_flavor]));
+        let makeup_target = db_to_lin(f64::from(calibration.preview_makeup_db[self.active_flavor]));
+        if ramp_ms > 0.0 && ramp_ms.is_finite() {
+            let tau = f64::from(ramp_ms) * 0.001;
+            self.auto_cal_smoother.set_time_constant(tau, self.sample_rate);
+            self.makeup_smoother.set_time_constant(tau, self.sample_rate);
+            self.auto_cal_smoother.set_target(auto_target);
+            self.makeup_smoother.set_target(makeup_target);
+            self.cal_ramp_frames_left =
+                ((tau * 5.0 * f64::from(self.sample_rate)).round() as usize).max(1);
+        } else {
+            self.auto_cal_smoother
+                .set_time_constant(CALIBRATION_SMOOTH_SEC, self.sample_rate);
+            self.makeup_smoother
+                .set_time_constant(CALIBRATION_SMOOTH_SEC, self.sample_rate);
+            self.auto_cal_smoother.reset(auto_target);
+            self.makeup_smoother.reset(makeup_target);
+            self.cal_ramp_frames_left = 0;
+        }
+    }
+
+    /// Updates Pass 1 `auto_trim_db` values across live channel strips (used for async Pass 1 reconciliation).
+    pub fn update_auto_trims(&mut self, auto_trims: &[f32], ramp_ms: f32) {
+        for (strip, &trim_db) in self.strips.iter_mut().zip(auto_trims.iter()) {
+            strip.set_auto_trim_db(trim_db, ramp_ms);
+        }
     }
 
     #[inline]
@@ -1036,6 +1402,13 @@ impl PreviewDspGraph {
             self.active_flavor = new_idx;
             self.flavor_xfade = 0.0;
         }
+        if self.cal_ramp_frames_left > 0 {
+            self.auto_cal_smoother
+                .set_time_constant(CALIBRATION_SMOOTH_SEC, self.sample_rate);
+            self.makeup_smoother
+                .set_time_constant(CALIBRATION_SMOOTH_SEC, self.sample_rate);
+            self.cal_ramp_frames_left = 0;
+        }
         self.auto_cal_smoother
             .set_target(db_to_lin(f64::from(self.calibration.auto_cal_db[new_idx])));
         self.makeup_smoother.set_target(db_to_lin(f64::from(
@@ -1050,9 +1423,38 @@ impl PreviewDspGraph {
         session: &MultitrackSession,
         params: &LivePreviewFrameParams<'_>,
     ) -> (f32, f32) {
-        if self.total_frames == 0 || (!self.target_playing && self.transport_fade <= 0.0) {
+        let frame_idx = self.playhead_frame;
+        let tracks = &session.tracks;
+        self.process_frame_with_samples(
+            |i, _is_stereo| match tracks.get(i).map(|t| &t.audio) {
+                Some(StemChannels::Mono(ch)) => (ch.get(frame_idx).copied().unwrap_or(0.0), 0.0),
+                Some(StemChannels::Stereo([l, r])) => (
+                    l.get(frame_idx).copied().unwrap_or(0.0),
+                    r.get(frame_idx).copied().unwrap_or(0.0),
+                ),
+                None => (0.0, 0.0),
+            },
+            params,
+        )
+    }
+
+    /// Processes a single frame using caller-supplied per-track samples (zero allocs, locks, or syscalls).
+    /// Supports both RAM sessions and `rtrb` streaming sources identically.
+    #[inline]
+    pub fn process_frame_with_samples(
+        &mut self,
+        mut read_track: impl FnMut(usize, bool) -> (f32, f32),
+        params: &LivePreviewFrameParams<'_>,
+    ) -> (f32, f32) {
+        if (self.total_frames_known && self.total_frames == 0)
+            || (!self.target_playing && self.transport_fade <= 0.0)
+        {
             if let Some(seek) = self.pending_seek.take() {
-                self.playhead_frame = seek.min(self.total_frames.saturating_sub(1));
+                self.playhead_frame = if self.total_frames_known {
+                    seek.min(self.total_frames.saturating_sub(1))
+                } else {
+                    seek
+                };
                 self.reset_transient_tails();
             }
             self.decay_meters_idle();
@@ -1062,7 +1464,11 @@ impl PreviewDspGraph {
         // Handle pending seek completion when fade-out has hit zero.
         if let Some(seek) = self.pending_seek {
             if self.transport_fade <= 0.0 {
-                self.playhead_frame = seek.min(self.total_frames.saturating_sub(1));
+                self.playhead_frame = if self.total_frames_known {
+                    seek.min(self.total_frames.saturating_sub(1))
+                } else {
+                    seek
+                };
                 self.pending_seek = None;
                 self.reset_transient_tails();
             }
@@ -1084,8 +1490,9 @@ impl PreviewDspGraph {
                 near_loop_end = true;
             }
         }
-        let near_eof =
-            self.loop_range.is_none() && frame_idx + self.transport_fade_frames >= self.total_frames;
+        let near_eof = self.total_frames_known
+            && self.loop_range.is_none()
+            && frame_idx + self.transport_fade_frames >= self.total_frames;
 
         let fading_out =
             !self.target_playing || self.pending_seek.is_some() || near_loop_end || near_eof;
@@ -1096,13 +1503,36 @@ impl PreviewDspGraph {
         }
         let transport_gain = self.transport_fade as f32;
 
-        // Flavor crossfade switch check & smoothers.
-        self.switch_flavor_if_needed(params.flavor);
+        // Mode crossfade lifecycle (`PLAYER` <-> `MASTER`, 15 ms equal-power):
+        // - Entering `MASTER` from steady `PLAYER`: reset all skipped stages immediately before fading in.
+        // - Returning to `MASTER` mid-fade-out: reverse crossfade without resetting live state.
+        if params.mode == UiMode::Master && !self.master_branch_active {
+            for flavor in &mut self.flavors {
+                flavor.reset();
+            }
+            self.prev_flavor = None;
+            self.flavor_xfade = 1.0;
+            self.tone_eq.reset();
+            self.width_ms.reset();
+            self.ab_bypass.reset(params.bypass);
+            self.vu.reset();
+            self.master_branch_active = true;
+        }
+        let run_master = self.master_branch_active;
 
-        let cur_idx = self.active_flavor;
-        let prev_idx_opt = self.prev_flavor;
-        let cur_per_ch = self.flavors[cur_idx].has_per_channel_stage();
-        let prev_per_ch = prev_idx_opt.is_some_and(|p| self.flavors[p].has_per_channel_stage());
+        let (cur_idx, prev_idx_opt, cur_per_ch, prev_per_ch) = if run_master {
+            self.switch_flavor_if_needed(params.flavor);
+            let cur_idx = self.active_flavor;
+            let prev_idx_opt = self.prev_flavor;
+            (
+                cur_idx,
+                prev_idx_opt,
+                self.flavors[cur_idx].has_per_channel_stage(),
+                prev_idx_opt.is_some_and(|p| self.flavors[p].has_per_channel_stage()),
+            )
+        } else {
+            (self.active_flavor, None, false, false)
+        };
 
         let macros = params.macros.clamped();
         let flavor_params = FlavorParams {
@@ -1111,7 +1541,7 @@ impl PreviewDspGraph {
         };
 
         // Strict solo semantics (`AGENTS.md` §3.6): `any_solo` depends strictly on `solo`.
-        let strip_count = self.strips.len().min(session.tracks.len());
+        let strip_count = self.strips.len();
         let mut any_solo = false;
         for i in 0..strip_count {
             if params.tracks.get(i).is_some_and(|t| t.solo) {
@@ -1129,21 +1559,22 @@ impl PreviewDspGraph {
         let mut slot = 0usize;
 
         for i in 0..strip_count {
-            let track = &session.tracks[i];
+            let is_stereo = self.track_is_stereo[i];
+            let track_index = self.track_indices[i];
             let strip = &mut self.strips[i];
             let track_params = params.tracks.get(i).copied().unwrap_or_default();
+            let (sl, sr_s) = read_track(i, is_stereo);
 
-            match &track.audio {
-                StemChannels::Mono(ch) => {
-                    let s = ch.get(frame_idx).copied().unwrap_or(0.0);
-                    let (pre_pan, gl, gr) = strip.process_mono_pre_pan(s, &track_params, any_solo);
-                    dry_l += pre_pan * gl;
-                    dry_r += pre_pan * gr;
+            if !is_stereo {
+                let (pre_pan, gl, gr) = strip.process_mono_pre_pan(sl, &track_params, any_solo);
+                dry_l += pre_pan * gl;
+                dry_r += pre_pan * gr;
 
+                if run_master {
                     if cur_per_ch {
                         let fc = self.flavors[cur_idx].process_channel_sample(
                             slot,
-                            track.track_index,
+                            track_index,
                             0,
                             pre_pan,
                             flavor_params,
@@ -1159,7 +1590,7 @@ impl PreviewDspGraph {
                         if prev_per_ch {
                             let fp = self.flavors[p_idx].process_channel_sample(
                                 slot,
-                                track.track_index,
+                                track_index,
                                 0,
                                 pre_pan,
                                 flavor_params,
@@ -1171,31 +1602,29 @@ impl PreviewDspGraph {
                             prev_r += pre_pan * gr;
                         }
                     }
-
-                    slot += 1;
                 }
-                StemChannels::Stereo([l, r]) => {
-                    let sl = l.get(frame_idx).copied().unwrap_or(0.0);
-                    let sr_s = r.get(frame_idx).copied().unwrap_or(0.0);
-                    let (pre_l, pre_r, gl, gr) =
-                        strip.process_stereo_pre_pan(sl, sr_s, &track_params, any_solo);
-                    dry_l += pre_l * gl;
-                    dry_r += pre_r * gr;
+                slot += 1;
+            } else {
+                let (pre_l, pre_r, gl, gr) =
+                    strip.process_stereo_pre_pan(sl, sr_s, &track_params, any_solo);
+                dry_l += pre_l * gl;
+                dry_r += pre_r * gr;
 
+                if run_master {
                     let slot_l = slot;
                     let slot_r = slot + 1;
 
                     if cur_per_ch {
                         let fl_ch = self.flavors[cur_idx].process_channel_sample(
                             slot_l,
-                            track.track_index,
+                            track_index,
                             0,
                             pre_l,
                             flavor_params,
                         );
                         let fr_ch = self.flavors[cur_idx].process_channel_sample(
                             slot_r,
-                            track.track_index,
+                            track_index,
                             1,
                             pre_r,
                             flavor_params,
@@ -1211,14 +1640,14 @@ impl PreviewDspGraph {
                         if prev_per_ch {
                             let pl_ch = self.flavors[p_idx].process_channel_sample(
                                 slot_l,
-                                track.track_index,
+                                track_index,
                                 0,
                                 pre_l,
                                 flavor_params,
                             );
                             let pr_ch = self.flavors[p_idx].process_channel_sample(
                                 slot_r,
-                                track.track_index,
+                                track_index,
                                 1,
                                 pre_r,
                                 flavor_params,
@@ -1230,9 +1659,8 @@ impl PreviewDspGraph {
                             prev_r += pre_r * gr;
                         }
                     }
-
-                    slot += 2;
                 }
+                slot += 2;
             }
 
             let (pl, pr) = strip.current_peaks();
@@ -1241,59 +1669,87 @@ impl PreviewDspGraph {
             self.stem_peaks[i] = pl.max(pr);
         }
 
-        // Auto-calibrate + active flavor bus (with 20 ms equal-power crossfade when switching).
-        let auto_cal = self.auto_cal_smoother.step() as f32;
-        let (cur_bus_l, cur_bus_r) =
-            self.flavors[cur_idx].process_bus_sample(cur_l * auto_cal, cur_r * auto_cal, flavor_params);
-        let cur_gr = self.flavors[cur_idx].gain_reduction_db().max(0.0);
-
-        let (fl, fr, gr_db) = if let Some(p_idx) = prev_idx_opt {
-            let (prev_bus_l, prev_bus_r) = self.flavors[p_idx].process_bus_sample(
-                prev_l * auto_cal,
-                prev_r * auto_cal,
+        let (pre_lim_l, pre_lim_r) = if run_master {
+            // Auto-calibrate + active flavor bus (with 20 ms equal-power crossfade when switching).
+            let auto_cal = self.auto_cal_smoother.step() as f32;
+            let (cur_bus_l, cur_bus_r) = self.flavors[cur_idx].process_bus_sample(
+                cur_l * auto_cal,
+                cur_r * auto_cal,
                 flavor_params,
             );
-            let prev_gr = self.flavors[p_idx].gain_reduction_db().max(0.0);
-            self.flavor_xfade = (self.flavor_xfade + self.flavor_xfade_step).min(1.0);
-            if self.flavor_xfade >= 1.0 {
-                self.flavors[p_idx].reset();
-                self.prev_flavor = None;
-                (cur_bus_l, cur_bus_r, f64::from(cur_gr))
+            let cur_gr = self.flavors[cur_idx].gain_reduction_db().max(0.0);
+
+            let (fl, fr, gr_db) = if let Some(p_idx) = prev_idx_opt {
+                let (prev_bus_l, prev_bus_r) = self.flavors[p_idx].process_bus_sample(
+                    prev_l * auto_cal,
+                    prev_r * auto_cal,
+                    flavor_params,
+                );
+                let prev_gr = self.flavors[p_idx].gain_reduction_db().max(0.0);
+                self.flavor_xfade = (self.flavor_xfade + self.flavor_xfade_step).min(1.0);
+                if self.flavor_xfade >= 1.0 {
+                    self.flavors[p_idx].reset();
+                    self.prev_flavor = None;
+                    (cur_bus_l, cur_bus_r, f64::from(cur_gr))
+                } else {
+                    let theta = self.flavor_xfade * FRAC_PI_2;
+                    let w_prev = theta.cos();
+                    let w_cur = theta.sin();
+                    (
+                        (w_prev * f64::from(prev_bus_l) + w_cur * f64::from(cur_bus_l)) as f32,
+                        (w_prev * f64::from(prev_bus_r) + w_cur * f64::from(cur_bus_r)) as f32,
+                        w_prev * f64::from(prev_gr) + w_cur * f64::from(cur_gr),
+                    )
+                }
             } else {
-                let theta = self.flavor_xfade * FRAC_PI_2;
-                let w_prev = theta.cos();
-                let w_cur = theta.sin();
-                (
-                    (w_prev * f64::from(prev_bus_l) + w_cur * f64::from(cur_bus_l)) as f32,
-                    (w_prev * f64::from(prev_bus_r) + w_cur * f64::from(cur_bus_r)) as f32,
-                    w_prev * f64::from(prev_gr) + w_cur * f64::from(cur_gr),
-                )
+                (cur_bus_l, cur_bus_r, f64::from(cur_gr))
+            };
+
+            let _ = self.vu.process(gr_db);
+
+            // Master macros -> static preview makeup -> A/B bypass.
+            let (tl, tr) = self.tone_eq.process_stereo(fl, fr, macros.tone);
+            let (wl, wr) = self.width_ms.process_stereo(tl, tr, macros.width);
+
+            let makeup = self.makeup_smoother.step() as f32;
+            if self.cal_ramp_frames_left > 0 {
+                self.cal_ramp_frames_left -= 1;
+                if self.cal_ramp_frames_left == 0 {
+                    self.auto_cal_smoother
+                        .set_time_constant(CALIBRATION_SMOOTH_SEC, self.sample_rate);
+                    self.makeup_smoother
+                        .set_time_constant(CALIBRATION_SMOOTH_SEC, self.sample_rate);
+                }
             }
+            let wet_l = wl * makeup;
+            let wet_r = wr * makeup;
+
+            let (bl, br) = self
+                .ab_bypass
+                .process_stereo(dry_l, dry_r, wet_l, wet_r, params.bypass);
+
+            let mix = self.mode_xfade.step_toward(params.mode);
+            let mixed = self.mode_xfade.mix_stereo(dry_l, dry_r, bl, br);
+            if params.mode == UiMode::Player && mix <= 0.0 {
+                self.master_branch_active = false;
+                self.vu.reset();
+            }
+            mixed
         } else {
-            (cur_bus_l, cur_bus_r, f64::from(cur_gr))
+            let _ = self.vu.process(0.0);
+            (dry_l, dry_r)
         };
 
-        let _ = self.vu.process(gr_db);
-
-        // Master macros -> static preview makeup -> A/B bypass -> True-Peak limiter -> monitor gain -> transport fade.
-        let (tl, tr) = self.tone_eq.process_stereo(fl, fr, macros.tone);
-        let (wl, wr) = self.width_ms.process_stereo(tl, tr, macros.width);
-
-        let makeup = self.makeup_smoother.step() as f32;
-        let wet_l = wl * makeup;
-        let wet_r = wr * makeup;
-
-        let (bl, br) = self
-            .ab_bypass
-            .process_stereo(dry_l, dry_r, wet_l, wet_r, params.bypass);
-
-        let clean_ceiling =
-            sanitize_finite(params.ceiling_dbtp, self.last_ceiling_dbtp).clamp(-6.0, 0.0);
-        if (clean_ceiling - self.last_ceiling_dbtp).abs() > 1e-6 {
-            self.limiter.set_ceiling_dbtp(clean_ceiling);
-            self.last_ceiling_dbtp = clean_ceiling;
+        let target_ceiling = if params.mode == UiMode::Player && !self.master_branch_active {
+            LOSSLESS_CEILING_DBTP
+        } else {
+            sanitize_finite(params.ceiling_dbtp, self.last_ceiling_dbtp).clamp(-6.0, 0.0)
+        };
+        if (target_ceiling - self.last_ceiling_dbtp).abs() > 1e-6 {
+            self.limiter.set_ceiling_dbtp(target_ceiling);
+            self.last_ceiling_dbtp = target_ceiling;
         }
-        let (lim_l, lim_r) = self.limiter.process_sample(bl, br);
+        let (lim_l, lim_r) = self.limiter.process_sample(pre_lim_l, pre_lim_r);
 
         let mon_db = f64::from(sanitize_finite(params.monitor_gain_db, 0.0).clamp(-48.0, 12.0));
         self.monitor_gain_smoother.set_target(db_to_lin(mon_db));
@@ -1306,11 +1762,19 @@ impl PreviewDspGraph {
         // Advance playhead & handle wraparound / EOF / deferred seek.
         if let Some(seek) = self.pending_seek {
             if self.transport_fade <= 0.0 {
-                self.playhead_frame = seek.min(self.total_frames.saturating_sub(1));
+                self.playhead_frame = if self.total_frames_known {
+                    seek.min(self.total_frames.saturating_sub(1))
+                } else {
+                    seek
+                };
                 self.pending_seek = None;
                 self.reset_transient_tails();
             } else {
-                self.playhead_frame = (frame_idx + 1).min(self.total_frames);
+                self.playhead_frame = if self.total_frames_known {
+                    (frame_idx + 1).min(self.total_frames)
+                } else {
+                    frame_idx + 1
+                };
             }
         } else if !self.target_playing && self.transport_fade <= 0.0 {
             // Pause fade finished cleanly.
@@ -1325,7 +1789,7 @@ impl PreviewDspGraph {
                 } else {
                     self.playhead_frame = next_frame;
                 }
-            } else if next_frame >= self.total_frames {
+            } else if self.total_frames_known && next_frame >= self.total_frames {
                 self.playhead_frame = self.total_frames;
                 self.target_playing = false;
                 self.transport_fade = 0.0;
@@ -1469,6 +1933,166 @@ pub struct WaveformOverview {
     pub sample_rate: u32,
 }
 
+/// Incremental raw stereo-sum waveform overview builder fed chunk-by-chunk during streaming decode.
+#[derive(Debug, Clone)]
+pub struct ProgressiveWaveformBuilder {
+    accs: Vec<BinAcc>,
+    left_accs: Vec<BinAcc>,
+    right_accs: Vec<BinAcc>,
+    dynamic_chunks: Vec<(usize, usize, BinAcc, BinAcc, BinAcc)>,
+    chunk_l: Vec<f32>,
+    chunk_r: Vec<f32>,
+    total_frames: usize,
+    scanned_frames: usize,
+    sample_rate: u32,
+    num_bins: usize,
+}
+
+impl ProgressiveWaveformBuilder {
+    #[must_use]
+    pub fn new(total_frames: usize, sample_rate: u32, num_bins: usize) -> Self {
+        let cap = if total_frames == 0 || num_bins == 0 {
+            0
+        } else {
+            num_bins
+        };
+        Self {
+            accs: vec![BinAcc::default(); cap],
+            left_accs: vec![BinAcc::default(); cap],
+            right_accs: vec![BinAcc::default(); cap],
+            dynamic_chunks: Vec::new(),
+            chunk_l: Vec::new(),
+            chunk_r: Vec::new(),
+            total_frames,
+            scanned_frames: 0,
+            sample_rate: sample_rate.max(1),
+            num_bins: cap,
+        }
+    }
+
+    pub fn push_chunk(&mut self, chunk: &AudioChunk) {
+        if chunk.num_frames == 0 {
+            return;
+        }
+        let len = chunk.num_frames;
+        if self.chunk_l.len() < len {
+            self.chunk_l.resize(len, 0.0);
+            self.chunk_r.resize(len, 0.0);
+        }
+        self.chunk_l[..len].fill(0.0);
+        self.chunk_r[..len].fill(0.0);
+
+        for stem in &chunk.tracks {
+            match stem {
+                StemChannels::Mono(ch) => {
+                    for (i, &s) in ch.iter().take(len).enumerate() {
+                        let v = s * FRAC_1_SQRT_2_F32;
+                        self.chunk_l[i] += v;
+                        self.chunk_r[i] += v;
+                    }
+                }
+                StemChannels::Stereo([l, r]) => {
+                    for (i, (&sl, &sr_s)) in l.iter().zip(r.iter()).take(len).enumerate() {
+                        self.chunk_l[i] += sl;
+                        self.chunk_r[i] += sr_s;
+                    }
+                }
+            }
+        }
+
+        self.scanned_frames = self.scanned_frames.max(chunk.start_frame.saturating_add(len));
+
+        if self.total_frames == 0 {
+            let mut acc = BinAcc::default();
+            let mut l_acc = BinAcc::default();
+            let mut r_acc = BinAcc::default();
+            for i in 0..len {
+                let sl = self.chunk_l[i];
+                let sr_s = self.chunk_r[i];
+                acc.push(sl, sr_s);
+                l_acc.push(sl, sl);
+                r_acc.push(sr_s, sr_s);
+            }
+            self.dynamic_chunks
+                .push((chunk.start_frame, len, acc, l_acc, r_acc));
+            return;
+        }
+
+        if self.num_bins == 0 {
+            return;
+        }
+
+        for i in 0..len {
+            let abs_frame = chunk.start_frame.saturating_add(i);
+            let b = frame_to_bin(abs_frame, self.total_frames, self.num_bins);
+            let sl = self.chunk_l[i];
+            let sr_s = self.chunk_r[i];
+            self.accs[b].push(sl, sr_s);
+            self.left_accs[b].push(sl, sl);
+            self.right_accs[b].push(sr_s, sr_s);
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> WaveformOverview {
+        if self.total_frames == 0 {
+            let total = self.scanned_frames;
+            if total == 0 || self.dynamic_chunks.is_empty() {
+                return WaveformOverview {
+                    bins: Vec::new(),
+                    left_bins: Vec::new(),
+                    right_bins: Vec::new(),
+                    total_frames: 0,
+                    sample_rate: self.sample_rate,
+                };
+            }
+            let num_bins = self.dynamic_chunks.len().clamp(1, 1200);
+            let mut accs = vec![BinAcc::default(); num_bins];
+            let mut left_accs = vec![BinAcc::default(); num_bins];
+            let mut right_accs = vec![BinAcc::default(); num_bins];
+            for &(start, len, acc, l_acc, r_acc) in &self.dynamic_chunks {
+                let b = frame_to_bin(start.saturating_add(len / 2), total, num_bins);
+                accs[b].merge(acc);
+                left_accs[b].merge(l_acc);
+                right_accs[b].merge(r_acc);
+            }
+            return WaveformOverview {
+                bins: accs.into_iter().map(BinAcc::finish).collect(),
+                left_bins: left_accs.into_iter().map(BinAcc::finish).collect(),
+                right_bins: right_accs.into_iter().map(BinAcc::finish).collect(),
+                total_frames: total,
+                sample_rate: self.sample_rate,
+            };
+        }
+        if self.num_bins == 0 {
+            return WaveformOverview {
+                bins: Vec::new(),
+                left_bins: Vec::new(),
+                right_bins: Vec::new(),
+                total_frames: self.total_frames,
+                sample_rate: self.sample_rate,
+            };
+        }
+        WaveformOverview {
+            bins: self.accs.iter().copied().map(BinAcc::finish).collect(),
+            left_bins: self.left_accs.iter().copied().map(BinAcc::finish).collect(),
+            right_bins: self.right_accs.iter().copied().map(BinAcc::finish).collect(),
+            total_frames: self.total_frames,
+            sample_rate: self.sample_rate,
+        }
+    }
+
+    #[must_use]
+    pub fn finish(mut self) -> WaveformOverview {
+        if self.num_bins > 0 && self.total_frames > 0 && self.total_frames < self.num_bins {
+            fill_sparse_bins(&mut self.accs);
+            fill_sparse_bins(&mut self.left_accs);
+            fill_sparse_bins(&mut self.right_accs);
+        }
+        self.snapshot()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BinAcc {
     min: f32,
@@ -1497,6 +2121,17 @@ impl BinAcc {
         let fr = f64::from(right);
         self.sq_sum += 0.5 * (fl * fl + fr * fr);
         self.count += 1;
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        if other.count == 0 {
+            return;
+        }
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        self.sq_sum += other.sq_sum;
+        self.count += other.count;
     }
 
     fn finish(self) -> WaveformBin {
@@ -1863,6 +2498,192 @@ pub fn compute_processed_waveform_overview_streaming(
     Some(overview)
 }
 
+/// Computes the exact processed Flavor-colored waveform overview directly from a
+/// [`MultitrackChunkReader`] in `4096`-frame cancellable chunks (for `> 15 min` streaming-only
+/// sessions without holding multitrack stems in RAM).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_processed_waveform_overview_from_reader_streaming(
+    reader: &mut dyn MultitrackChunkReader,
+    analysis: &SessionAnalysis,
+    calibration: &LiveCalibrationTable,
+    config: &ResolvedConfig,
+    ceiling_dbtp: f32,
+    num_bins: usize,
+    known_total_frames: Option<usize>,
+    cancel: &AtomicBool,
+    mut on_chunk: impl FnMut(usize, &[WaveformBin], &[WaveformBin], &[WaveformBin]),
+) -> Option<WaveformOverview> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let probe = reader.probe().clone();
+    let sample_rate = probe.metadata.sample_rate.max(1);
+    let total_frames = known_total_frames
+        .filter(|&n| n > 0)
+        .unwrap_or(probe.metadata.num_frames);
+
+    if total_frames == 0 || num_bins == 0 {
+        return Some(WaveformOverview {
+            bins: Vec::new(),
+            left_bins: Vec::new(),
+            right_bins: Vec::new(),
+            total_frames,
+            sample_rate,
+        });
+    }
+
+    let (mut active_stems, channel_slots) = build_active_reader_stems(
+        &probe,
+        analysis,
+        &config.tracks,
+        sample_rate,
+        config.subsonic_hpf_hz,
+        false,
+    );
+
+    reader.seek_frame(0).ok()?;
+
+    let flavor_idx = flavor_engine_index(config.flavor_engine);
+    let mut flavor = create_flavor(config.flavor_engine);
+    flavor.prepare(sample_rate, channel_slots);
+    flavor.reset();
+    let per_channel = flavor.has_per_channel_stage();
+
+    let macros = config.macros.clamped();
+    let flavor_params = FlavorParams {
+        drive: macros.drive,
+        glue: macros.glue,
+    };
+    let auto_cal_lin = db_to_lin_f32(calibration.auto_cal_db[flavor_idx]);
+    let makeup_lin = db_to_lin_f32(calibration.preview_makeup_db[flavor_idx]);
+
+    let mut tone_eq = ToneTiltEq::new(sample_rate, macros.tone);
+    tone_eq.set_tone_immediate(macros.tone);
+    let mut width_ms = WidthBassMono::new(sample_rate, macros.width);
+    width_ms.set_width_immediate(macros.width);
+    let clean_ceiling = sanitize_finite(ceiling_dbtp, LOSSLESS_CEILING_DBTP).clamp(-6.0, 0.0);
+    let mut limiter = TruePeakLimiter::new(sample_rate, clean_ceiling, PREVIEW_LOOKAHEAD_MS);
+
+    let mut accs = vec![BinAcc::default(); num_bins];
+    let mut left_accs = vec![BinAcc::default(); num_bins];
+    let mut right_accs = vec![BinAcc::default(); num_bins];
+    let chunk_cap = total_frames.min(WAVEFORM_CANCEL_STRIDE);
+    let mut chunk_l = vec![0.0_f32; chunk_cap];
+    let mut chunk_r = vec![0.0_f32; chunk_cap];
+
+    let mut emitted_up_to = 0usize;
+    let mut last_emit = Instant::now();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let chunk_opt = reader.read_chunk(chunk_cap).ok()?;
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        let pos = chunk.start_frame;
+        if pos >= total_frames {
+            break;
+        }
+        let len = chunk.num_frames.min(total_frames - pos);
+        if len == 0 {
+            continue;
+        }
+        let end = pos + len;
+        if chunk_l.len() < len {
+            chunk_l.resize(len, 0.0);
+            chunk_r.resize(len, 0.0);
+        }
+        chunk_l[..len].fill(0.0);
+        chunk_r[..len].fill(0.0);
+
+        mix_reader_chunk_into_stereo(
+            &chunk,
+            len,
+            &mut active_stems,
+            Some((flavor.as_mut(), per_channel, flavor_params)),
+            &mut chunk_l[..len],
+            &mut chunk_r[..len],
+            None,
+        );
+
+        for i in 0..len {
+            let (fl, fr) = flavor.process_bus_sample(
+                chunk_l[i] * auto_cal_lin,
+                chunk_r[i] * auto_cal_lin,
+                flavor_params,
+            );
+            let (tl, tr) = tone_eq.process_stereo(fl, fr, macros.tone);
+            let (wl, wr) = width_ms.process_stereo(tl, tr, macros.width);
+            let (lim_l, lim_r) = limiter.process_sample(wl * makeup_lin, wr * makeup_lin);
+            let b = frame_to_bin(pos + i, total_frames, num_bins);
+            accs[b].push(lim_l, lim_r);
+            left_accs[b].push(lim_l, lim_l);
+            right_accs[b].push(lim_r, lim_r);
+        }
+
+        if total_frames >= num_bins && !cancel.load(Ordering::Relaxed) {
+            let completed_bin = if end >= total_frames {
+                num_bins
+            } else {
+                frame_to_bin(end, total_frames, num_bins)
+            };
+            if completed_bin > emitted_up_to
+                && (completed_bin - emitted_up_to >= 20
+                    || end >= total_frames
+                    || last_emit.elapsed() >= Duration::from_millis(25))
+            {
+                let chunk_bins: Vec<WaveformBin> = accs[emitted_up_to..completed_bin]
+                    .iter()
+                    .copied()
+                    .map(BinAcc::finish)
+                    .collect();
+                let chunk_left: Vec<WaveformBin> = left_accs[emitted_up_to..completed_bin]
+                    .iter()
+                    .copied()
+                    .map(BinAcc::finish)
+                    .collect();
+                let chunk_right: Vec<WaveformBin> = right_accs[emitted_up_to..completed_bin]
+                    .iter()
+                    .copied()
+                    .map(BinAcc::finish)
+                    .collect();
+                on_chunk(emitted_up_to, &chunk_bins, &chunk_left, &chunk_right);
+                emitted_up_to = completed_bin;
+                last_emit = Instant::now();
+            }
+        }
+    }
+
+    if total_frames < num_bins {
+        fill_sparse_bins(&mut accs);
+        fill_sparse_bins(&mut left_accs);
+        fill_sparse_bins(&mut right_accs);
+    }
+
+    let overview = WaveformOverview {
+        bins: accs.into_iter().map(BinAcc::finish).collect(),
+        left_bins: left_accs.into_iter().map(BinAcc::finish).collect(),
+        right_bins: right_accs.into_iter().map(BinAcc::finish).collect(),
+        total_frames,
+        sample_rate,
+    };
+
+    if emitted_up_to < overview.bins.len() && !cancel.load(Ordering::Relaxed) {
+        on_chunk(
+            emitted_up_to,
+            &overview.bins[emitted_up_to..],
+            &overview.left_bins[emitted_up_to..],
+            &overview.right_bins[emitted_up_to..],
+        );
+    }
+
+    Some(overview)
+}
+
 fn fill_sparse_bins(accs: &mut [BinAcc]) {
     let mut last_valid: Option<BinAcc> = None;
     for acc in accs.iter_mut() {
@@ -2166,6 +2987,7 @@ mod tests {
             }
             let engine = engines[(i / 2_000) % engines.len()];
             let frame_params = LivePreviewFrameParams {
+                mode: UiMode::Master,
                 flavor: engine,
                 macros: MacroSettings::default(),
                 bypass: (i / 3_500) % 2 == 1,
@@ -2469,6 +3291,7 @@ mod tests {
         );
         graph.set_playing(true);
         let frame_params = LivePreviewFrameParams {
+            mode: UiMode::Master,
             flavor: FlavorEngine::Swiss71,
             macros: cfg.macros,
             bypass: false,
@@ -2513,5 +3336,220 @@ mod tests {
             left_rms_max > 0.15 && right_rms_max < 0.02 && left_rms_max > right_rms_max * 20.0,
             "expected left_bins active and right_bins near zero (L={left_rms_max}, R={right_rms_max})"
         );
+    }
+
+    #[test]
+    fn mode_crossfader_transitions_and_mid_fade_reversal_are_click_free() {
+        let sr = 48_000_u32;
+        let session = make_two_track_session(sr, 1);
+        let analysis = analyze_session(&session, -18.0, 16.0);
+        let cfg = make_resolved_config(FlavorEngine::Tube60);
+        let cal = compute_live_calibration(
+            &session,
+            &analysis,
+            &cfg.tracks,
+            35.0,
+            DEFAULT_TARGET_LUFS,
+            true,
+        );
+        let tracks = vec![LiveTrackParams::default(); session.tracks.len()];
+
+        let mut graph = PreviewDspGraph::new(
+            &session,
+            &analysis,
+            cal,
+            35.0,
+            FlavorEngine::Tube60,
+            MacroSettings {
+                drive: 0.85,
+                glue: 0.75,
+                tone: 0.4,
+                width: 1.3,
+            },
+            &tracks,
+            LOSSLESS_CEILING_DBTP,
+            0,
+        );
+        graph.mode_xfade.reset(UiMode::Player);
+        graph.master_branch_active = false;
+        graph.set_playing(true);
+
+        let player_params = LivePreviewFrameParams {
+            mode: UiMode::Player,
+            flavor: FlavorEngine::Tube60,
+            macros: MacroSettings {
+                drive: 0.85,
+                glue: 0.75,
+                tone: 0.4,
+                width: 1.3,
+            },
+            tracks: &tracks,
+            ..Default::default()
+        };
+        let mut master_params = player_params;
+        master_params.mode = UiMode::Master;
+
+        // Warm up in steady PLAYER mode.
+        let mut prev_l = 0.0_f32;
+        let mut prev_r = 0.0_f32;
+        for _ in 0..1_200 {
+            let (l, r) = graph.process_session_frame(&session, &player_params);
+            prev_l = l;
+            prev_r = r;
+        }
+        assert!(!graph.master_branch_active);
+        assert_eq!(graph.vu_gr_db(), 0.0);
+
+        // PLAYER -> MASTER transition (15 ms = 720 samples).
+        let mut max_delta = 0.0_f32;
+        for _ in 0..1_000 {
+            let (l, r) = graph.process_session_frame(&session, &master_params);
+            max_delta = max_delta.max((l - prev_l).abs()).max((r - prev_r).abs());
+            prev_l = l;
+            prev_r = r;
+        }
+        assert!(graph.master_branch_active);
+        assert!(
+            max_delta < 0.25,
+            "PLAYER->MASTER discontinuity too large: max_delta={max_delta}"
+        );
+
+        // MASTER -> PLAYER then mid-fade reversal at < 5 ms (180 samples < 720).
+        max_delta = 0.0;
+        for i in 0..1_000 {
+            let p = if i < 180 {
+                &player_params
+            } else {
+                &master_params
+            };
+            let (l, r) = graph.process_session_frame(&session, p);
+            max_delta = max_delta.max((l - prev_l).abs()).max((r - prev_r).abs());
+            prev_l = l;
+            prev_r = r;
+        }
+        assert!(graph.master_branch_active);
+        assert!(
+            max_delta < 0.25,
+            "mid-fade reversal discontinuity too large: max_delta={max_delta}"
+        );
+
+        // Complete MASTER -> PLAYER fade-out.
+        for _ in 0..1_200 {
+            let _ = graph.process_session_frame(&session, &player_params);
+        }
+        assert!(!graph.master_branch_active);
+        assert_eq!(graph.vu_gr_db(), 0.0);
+    }
+
+    #[test]
+    fn player_mode_limits_eight_hot_stems_and_reports_zero_gr() {
+        use crate::ingest::{SessionMetadata, SourceKind, StemTrack};
+        use std::path::PathBuf;
+
+        let sr = 48_000_u32;
+        let len = 4_800_usize;
+        let tracks: Vec<StemTrack> = (1..=8)
+            .map(|idx| {
+                let sig: Vec<f32> = (0..len)
+                    .map(|i| {
+                        0.85 * (2.0 * std::f32::consts::PI * (110.0 * idx as f32) * i as f32
+                            / sr as f32)
+                            .sin()
+                    })
+                    .collect();
+                StemTrack {
+                    track_index: idx,
+                    source_channels: (idx - 1, idx - 1),
+                    name: format!("T{idx}"),
+                    audio: StemChannels::Mono(sig),
+                    is_silent: false,
+                }
+            })
+            .collect();
+        let session = MultitrackSession {
+            source_path: PathBuf::from("hot.wav"),
+            source_kind: SourceKind::WavFile,
+            name: "hot".to_string(),
+            metadata: SessionMetadata {
+                sample_rate: sr,
+                bit_depth: 24,
+                num_frames: len,
+                bpm_acid: None,
+                bpm_detected: None,
+                bwf: None,
+                cue_markers: Vec::new(),
+                raw_riff_chunks: Vec::new(),
+            },
+            tracks,
+        };
+        let analysis = SessionAnalysis {
+            stems: (1..=8)
+                .map(|idx| StemAnalysis {
+                    track_index: idx,
+                    is_silent: false,
+                    gated_rms_dbfs: -12.0,
+                    peak_linear: 0.85,
+                    peak_dbfs: -1.4,
+                    crest_factor_db: 10.6,
+                    integrated_lufs: -12.0,
+                    auto_trim_db: 0.0,
+                    auto_tame_recommended: false,
+                })
+                .collect(),
+            raw_sum_lufs: -6.0,
+            raw_sum_rms_dbfs: -6.0,
+            raw_sum_peak_dbfs: 6.0,
+            raw_sum_crest_factor_db: 12.0,
+            top_energy_timestamps_sec: Vec::new(),
+        };
+        let cal = LiveCalibrationTable::default();
+        let track_params = vec![LiveTrackParams::default(); 8];
+        let mut graph = PreviewDspGraph::new(
+            &session,
+            &analysis,
+            cal,
+            35.0,
+            FlavorEngine::VcaBus,
+            MacroSettings {
+                drive: 1.0,
+                glue: 1.0,
+                tone: 0.0,
+                width: 1.0,
+            },
+            &track_params,
+            -0.5, // Even if MASTER ceiling is higher, PLAYER enforces -1.0 dBTP.
+            0,
+        );
+        graph.mode_xfade.reset(UiMode::Player);
+        graph.master_branch_active = false;
+        graph.set_playing(true);
+
+        let params = LivePreviewFrameParams {
+            mode: UiMode::Player,
+            flavor: FlavorEngine::VcaBus,
+            macros: MacroSettings {
+                drive: 1.0,
+                glue: 1.0,
+                tone: 0.0,
+                width: 1.0,
+            },
+            ceiling_dbtp: -0.5,
+            monitor_gain_db: 0.0,
+            tracks: &track_params,
+            ..Default::default()
+        };
+
+        let ceiling_lin = db_to_lin_f32(LOSSLESS_CEILING_DBTP) + 0.01;
+        let mut peak = 0.0_f32;
+        for _ in 0..len {
+            let (l, r) = graph.process_session_frame(&session, &params);
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        assert!(
+            peak <= ceiling_lin,
+            "8 hot stems in PLAYER exceeded -1.0 dBTP ceiling: peak={peak}, ceil={ceiling_lin}"
+        );
+        assert_eq!(graph.vu_gr_db(), 0.0);
+        assert!(!graph.master_branch_active);
     }
 }

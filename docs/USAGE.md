@@ -225,7 +225,12 @@ cargo run --release -p roughcut-ui -- path/to/session.tp7
 ### Opening & Inspecting Sessions
 * **`OPEN SESSION` / Drag-and-Drop:** Opens any `.tp7/` bundle (including iCloud Drive bundles), `.mka` Matroska Audio archive, `.wv` WavPack archive, interleaved `.wav`/RF64 file, or stem directory via the native macOS `NSOpenPanel` (or file/folder pickers on Linux/Windows) or by dropping directly onto the window / macOS Dock icon.
 * **Recent Sessions:** The empty-state **`RECENT`** list and **`OPEN`** menu display background-probed metadata (`FORMAT · SIZE · MM:SS · N TRK · SR`) plus a **`SC`** badge when a `<session>.roughcut.toml` sidecar exists.
-* **Live Loading & `INFO` Readout:** While loading, the readout card transitions live from header-only `--probe` metadata into full Pass 1 stem analysis (`TRK`, `CH`, `NAME`, `PEAK`, `RMS`, `GAIN`, `STATE`). Click **`INFO`** in the bottom transport footer any time to reopen the readout card (press `Esc` or `×` to dismiss).
+* **Immediate Streaming Startup & `INFO` Readout:** Opening a session pre-buffers via lock-free `rtrb` streaming into a ready-to-play `Paused` state (`< 250 ms`, no autoplay) while Pass 1 analysis and progressive waveform scanning run in the background. Sessions `≤ 15 min` promote seamlessly into RAM; sessions `> 15 min` stream end-to-end (playback, auto-calibration, processed waveform, and offline export) with bounded memory. Click **`INFO`** in the bottom transport footer any time to open the full session probe & Pass 1 stem readout (`TRK`, `CH`, `NAME`, `PEAK`, `RMS`, `GAIN`, `STATE`; press `Esc` or `×` to dismiss).
+
+### `PLAYER | MASTER` Modes
+* **Top-Bar Mode Toggle:** Switch between **`PLAYER`** and **`MASTER`** any time without reloading audio or losing stem edits (`ui.mode` persists in `config.toml`, defaulting to `master`). Switching executes a click-free `15 ms` equal-power crossfade.
+* **`PLAYER` Mode (Compact Multitrack Mixer):** Relaxes the minimum window size to `640 × 480` in a stacked vertical layout: raw progressive waveform (with a buffer watermark on sequential `.wv` / `.wav.xz` streams), transport bar (`PLAY/PAUSE`, `LOOP`, timecode, `MON` gain), and a full-width **`STEMS`** mixer (`M`, `S`, `T` Auto-Peak Tamer, `PAN`, `TRIM`, with hover tooltips on truncated names). Routes the Pass 1 stem sum directly through the `-1.0 dBTP` safety True-Peak limiter, bypassing mastering flavors and macros.
+* **`MASTER` Mode (Full Mastering Console):** Enforces a `1020 × 640` minimum window with the collapsible left `STEMS` drawer, 5 analog flavor pills, 4 macro knobs, backlit `GR` VU meter, `A/B BYPASS`, and the **`RENDER`** deck (displays `Analyzing…` until background Pass 1 completes). Switching audio output devices in the **`AUDIO`** menu seamlessly resumes playback at the current playhead for both RAM-promoted and streaming sessions.
 
 ### Waveform, Mixer & Mastering Rack
 * **Progressive Oscilloscope:** Renders the processed split-stereo (`L`/`R`) waveform progressively left-to-right on a fixed **`0 dBFS`** scale (`0 dB`, `-6`, `-inf` symmetric right-axis ticks) with a Flavor-accented edge gradient and a dedicated top marker bar. Toggle **`RAW`** in the transport footer to overlay the pre-processed reference outline without rescaling (raw peaks above `0 dBFS` highlight in red at the rail), click **`PK 1`–`PK 3`** or WAV cue triangles in the top marker bar to jump directly to peaks/cues, or `Shift`+drag across the waveform to set an **`[A]`/`[B]`** loop region.
@@ -235,15 +240,21 @@ cargo run --release -p roughcut-ui -- path/to/session.tp7
 
 ### Keyboard Shortcuts
 
-| Shortcut | Action |
-| :--- | :--- |
-| `Cmd+O` / `Ctrl+O` | Open session |
-| `Cmd+S` / `Ctrl+S` | Save `<session>.roughcut.toml` sidecar |
-| `Space` | Play / Pause |
-| `B` | Toggle loudness-matched `A/B BYPASS` |
-| `L` | Toggle loop playback |
-| `1` – `5` | Switch mastering flavor (`SWISS 71` → `VCA BUS`) |
-| `Esc` | Close `SESSION INFO` overlay |
+Shortcuts are suppressed while a text input has focus.
+
+| Shortcut | Scope | Action |
+| :--- | :--- | :--- |
+| `Cmd+O` / `Ctrl+O` | Global | Open session |
+| `Cmd+S` / `Ctrl+S` | Global | Save `<session>.roughcut.toml` sidecar |
+| `Space` | Global | Play / Pause |
+| `L` | Global | Toggle loop playback |
+| `←` / `→` | Global | Seek backward / forward `5 s` |
+| `Shift+←` / `Shift+→` | Global | Seek backward / forward `15 s` |
+| `Esc` | Global | Close `SESSION INFO` overlay |
+| `1` – `8` | `PLAYER` | Mute / unmute visible stem `1`–`8` |
+| `Shift+1` – `Shift+8` | `PLAYER` | Solo / unsolo visible stem `1`–`8` |
+| `1` – `5` | `MASTER` | Switch mastering flavor (`SWISS 71` → `VCA BUS`) |
+| `B` | `MASTER` | Toggle loudness-matched `A/B BYPASS` |
 
 ---
 

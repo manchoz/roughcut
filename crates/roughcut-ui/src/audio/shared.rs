@@ -2,7 +2,7 @@
 //! real-time callback processor for `roughcut-ui` (`AGENTS.md` §3.3 & §3.6).
 
 use portable_atomic::AtomicF32;
-use roughcut_core::config::{FlavorEngine, MacroSettings};
+use roughcut_core::config::{FlavorEngine, MacroSettings, UiMode};
 use roughcut_core::dsp::limiter::LOSSLESS_CEILING_DBTP;
 use roughcut_core::dsp::preview::{
     flavor_engine_from_index, flavor_engine_index, LiveCalibrationTable, LivePreviewFrameParams,
@@ -74,6 +74,7 @@ impl Default for AtomicTrackParams {
 /// Lock-free shared parameter block written by the UI thread and read on the audio thread.
 #[derive(Debug)]
 pub struct AudioSharedParams {
+    mode: AtomicU8,
     flavor_idx: AtomicU8,
     drive: AtomicF32,
     glue: AtomicF32,
@@ -92,6 +93,7 @@ impl AudioSharedParams {
     pub fn new() -> Self {
         let macros = MacroSettings::default();
         Self {
+            mode: AtomicU8::new(1), // UiMode::Master
             flavor_idx: AtomicU8::new(flavor_engine_index(FlavorEngine::Swiss71) as u8),
             drive: AtomicF32::new(macros.drive),
             glue: AtomicF32::new(macros.glue),
@@ -102,6 +104,27 @@ impl AudioSharedParams {
             bypass: AtomicBool::new(false),
             track_count: AtomicUsize::new(0),
             tracks: std::array::from_fn(|_| AtomicTrackParams::default()),
+        }
+    }
+
+    /// Sets the active operating mode (`PLAYER` vs. `MASTER`).
+    #[inline]
+    pub fn set_mode(&self, mode: UiMode) {
+        let val = match mode {
+            UiMode::Player => 0,
+            UiMode::Master => 1,
+        };
+        self.mode.store(val, Ordering::Relaxed);
+    }
+
+    /// Returns the active operating mode (`PLAYER` vs. `MASTER`).
+    #[inline]
+    #[must_use]
+    pub fn mode(&self) -> UiMode {
+        if self.mode.load(Ordering::Relaxed) == 0 {
+            UiMode::Player
+        } else {
+            UiMode::Master
         }
     }
 
@@ -193,6 +216,7 @@ impl AudioSharedParams {
         }
 
         LivePreviewFrameParams {
+            mode: self.mode(),
             flavor,
             macros,
             bypass,
@@ -385,34 +409,144 @@ impl Default for AudioTelemetry {
     }
 }
 
+/// Shared lock-free coordination block between the real-time audio callback and the Disk Streamer thread.
+#[derive(Debug)]
+pub struct StreamSeekControl {
+    pub seek_generation: AtomicU64,
+    pub seek_target: AtomicU64,
+    pub watermark_frame: AtomicU64,
+    pub supports_direct_seek: AtomicBool,
+    pub eof_reached: AtomicBool,
+    pub shutdown: AtomicBool,
+}
+
+impl StreamSeekControl {
+    #[must_use]
+    pub fn new(supports_direct_seek: bool) -> Self {
+        Self {
+            seek_generation: AtomicU64::new(0),
+            seek_target: AtomicU64::new(0),
+            watermark_frame: AtomicU64::new(0),
+            supports_direct_seek: AtomicBool::new(supports_direct_seek),
+            eof_reached: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Lock-free `rtrb` streaming audio source fed by the Disk Streamer thread.
+pub struct StreamingAudioSource {
+    /// Per-track `(left_consumer, optional_right_consumer)` matching `PreviewDspGraph` track order.
+    pub track_rings: Vec<(Consumer<f32>, Option<Consumer<f32>>)>,
+    pub seek_ctrl: Arc<StreamSeekControl>,
+    pub underrun_fade: f64,
+    pub underrun_fade_step: f64,
+}
+
+impl std::fmt::Debug for StreamingAudioSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingAudioSource")
+            .field("tracks", &self.track_rings.len())
+            .field("underrun_fade", &self.underrun_fade)
+            .finish()
+    }
+}
+
+impl Drop for StreamingAudioSource {
+    fn drop(&mut self) {
+        self.seek_ctrl.shutdown.store(true, Ordering::Release);
+    }
+}
+
+impl StreamingAudioSource {
+    #[must_use]
+    pub fn new(
+        track_rings: Vec<(Consumer<f32>, Option<Consumer<f32>>)>,
+        seek_ctrl: Arc<StreamSeekControl>,
+        sample_rate: u32,
+    ) -> Self {
+        let sr = f64::from(sample_rate.max(1));
+        Self {
+            track_rings,
+            seek_ctrl,
+            underrun_fade: 1.0,
+            underrun_fade_step: 1.0 / (0.008 * sr).max(1.0),
+        }
+    }
+
+    #[inline]
+    pub fn drain_all(&mut self) {
+        for (l_rx, r_rx) in &mut self.track_rings {
+            while l_rx.pop().is_ok() {}
+            if let Some(r) = r_rx {
+                while r.pop().is_ok() {}
+            }
+        }
+    }
+
+    #[inline]
+    pub fn all_tracks_have_frame(&self) -> bool {
+        self.track_rings.iter().all(|(l_rx, r_rx)| {
+            !l_rx.is_empty() && r_rx.as_ref().is_none_or(|r| !r.is_empty())
+        })
+    }
+}
+
+/// Audio sample source inside a [`LoadedAudioSlot`].
+pub enum PlaybackAudioSource {
+    /// Unified startup path & `> 15 min` marathon sessions.
+    Streaming(StreamingAudioSource),
+    /// Promoted zero-latency RAM slab (`<= 15 min` sessions).
+    Ram(Arc<MultitrackSession>),
+}
+
 /// Pre-allocated live audio bundle transferred over the SPSC command ring.
 pub struct LoadedAudioSlot {
-    pub session: Arc<MultitrackSession>,
+    pub source: PlaybackAudioSource,
     pub graph: Box<PreviewDspGraph>,
     pub resampler: StereoCubicResampler,
 }
 
+/// Resources retired from the audio thread so `Drop`/`free` always executes on the UI thread.
+pub enum RetiredAudioResource {
+    Slot(Box<LoadedAudioSlot>),
+    Streaming(StreamingAudioSource),
+}
+
 /// Control commands sent from the UI/control thread to the real-time audio callback.
+/// `UpdateAutoTrims` carries an inline fixed-capacity array so the audio thread never drops a `Box`.
+#[allow(clippy::large_enum_variant)]
 pub enum AudioCommand {
     LoadSession(Box<LoadedAudioSlot>),
+    PromoteToRam(Arc<MultitrackSession>),
     UnloadSession,
     SetPlaying(bool),
     Seek(usize),
     SetLoop(Option<(usize, usize)>),
     UpdateCalibration(LiveCalibrationTable),
+    UpdateCalibrationWithRamp {
+        calibration: LiveCalibrationTable,
+        ramp_ms: f32,
+    },
+    UpdateAutoTrims {
+        trims: [f32; MAX_LIVE_TRACKS],
+        len: usize,
+        ramp_ms: f32,
+    },
+    UpdateTotalFrames(usize),
 }
 
 /// Zero-allocation, zero-deallocation callback processor executed on the audio thread.
 ///
-/// Any replaced [`LoadedAudioSlot`] is returned through `retired_tx` so `Drop`/`free`
-/// never executes on the real-time audio thread.
+/// Any replaced [`LoadedAudioSlot`] or retired [`StreamingAudioSource`] is returned through
+/// `retired_tx` so `Drop`/`free` never executes on the real-time audio thread.
 pub(crate) struct AudioCallbackProcessor {
     shared: Arc<AudioSharedParams>,
     telemetry: Arc<AudioTelemetry>,
     cmd_rx: Consumer<AudioCommand>,
-    retired_tx: Producer<Box<LoadedAudioSlot>>,
+    retired_tx: Producer<RetiredAudioResource>,
     active: Option<Box<LoadedAudioSlot>>,
-    overflow_retire: [Option<Box<LoadedAudioSlot>>; RETIRE_OVERFLOW_CAP],
+    overflow_retire: [Option<RetiredAudioResource>; RETIRE_OVERFLOW_CAP],
     track_buf: [LiveTrackParams; MAX_LIVE_TRACKS],
 }
 
@@ -421,7 +555,7 @@ impl AudioCallbackProcessor {
         shared: Arc<AudioSharedParams>,
         telemetry: Arc<AudioTelemetry>,
         cmd_rx: Consumer<AudioCommand>,
-        retired_tx: Producer<Box<LoadedAudioSlot>>,
+        retired_tx: Producer<RetiredAudioResource>,
     ) -> Self {
         Self {
             shared,
@@ -436,8 +570,8 @@ impl AudioCallbackProcessor {
 
     fn flush_overflow_retire(&mut self) {
         for slot_opt in &mut self.overflow_retire {
-            if let Some(slot) = slot_opt.take() {
-                if let Err(PushError::Full(returned)) = self.retired_tx.push(slot) {
+            if let Some(res) = slot_opt.take() {
+                if let Err(PushError::Full(returned)) = self.retired_tx.push(res) {
                     *slot_opt = Some(returned);
                     break;
                 }
@@ -449,12 +583,11 @@ impl AudioCallbackProcessor {
         !self.retired_tx.is_full() || self.overflow_retire.iter().any(Option::is_none)
     }
 
-    fn retire_slot(&mut self, slot: Box<LoadedAudioSlot>) {
-        if let Err(PushError::Full(returned)) = self.retired_tx.push(slot) {
+    fn retire_resource(&mut self, res: RetiredAudioResource) {
+        if let Err(PushError::Full(returned)) = self.retired_tx.push(res) {
             if let Some(dst) = self.overflow_retire.iter_mut().find(|s| s.is_none()) {
                 *dst = Some(returned);
             } else {
-                // `process_commands` checks `has_retire_capacity()` before popping slot-replacing commands.
                 debug_assert!(false, "retire overflow buffer exhausted");
                 std::mem::forget(returned);
             }
@@ -467,7 +600,9 @@ impl AudioCallbackProcessor {
         while let Ok(peeked) = self.cmd_rx.peek() {
             let needs_retire = matches!(
                 peeked,
-                AudioCommand::LoadSession(_) | AudioCommand::UnloadSession
+                AudioCommand::LoadSession(_)
+                    | AudioCommand::UnloadSession
+                    | AudioCommand::PromoteToRam(_)
             );
             if needs_retire && self.active.is_some() && !self.has_retire_capacity() {
                 break;
@@ -486,12 +621,28 @@ impl AudioCallbackProcessor {
                         .set_stream_info(session_sr, device_sr, is_resampling);
 
                     if let Some(old_slot) = self.active.replace(new_slot) {
-                        self.retire_slot(old_slot);
+                        if let PlaybackAudioSource::Streaming(s) = &old_slot.source {
+                            s.seek_ctrl.shutdown.store(true, Ordering::Release);
+                        }
+                        self.retire_resource(RetiredAudioResource::Slot(old_slot));
+                    }
+                }
+                AudioCommand::PromoteToRam(session) => {
+                    if let Some(slot) = self.active.as_deref_mut() {
+                        let old_source =
+                            std::mem::replace(&mut slot.source, PlaybackAudioSource::Ram(session));
+                        if let PlaybackAudioSource::Streaming(old_stream) = old_source {
+                            old_stream.seek_ctrl.shutdown.store(true, Ordering::Release);
+                            self.retire_resource(RetiredAudioResource::Streaming(old_stream));
+                        }
                     }
                 }
                 AudioCommand::UnloadSession => {
                     if let Some(old_slot) = self.active.take() {
-                        self.retire_slot(old_slot);
+                        if let PlaybackAudioSource::Streaming(s) = &old_slot.source {
+                            s.seek_ctrl.shutdown.store(true, Ordering::Release);
+                        }
+                        self.retire_resource(RetiredAudioResource::Slot(old_slot));
                     }
                     self.telemetry.set_stream_info(
                         0,
@@ -509,6 +660,13 @@ impl AudioCallbackProcessor {
                     if let Some(slot) = self.active.as_deref_mut() {
                         let was_playing = slot.graph.is_playing();
                         slot.graph.request_seek(frame);
+                        if let PlaybackAudioSource::Streaming(stream) = &mut slot.source {
+                            stream.drain_all();
+                            stream.seek_ctrl.seek_target.store(frame as u64, Ordering::Relaxed);
+                            stream.seek_ctrl.eof_reached.store(false, Ordering::Relaxed);
+                            stream.seek_ctrl.seek_generation.fetch_add(1, Ordering::Release);
+                            stream.underrun_fade = 0.0;
+                        }
                         if !was_playing {
                             slot.resampler.reset();
                         }
@@ -522,6 +680,29 @@ impl AudioCallbackProcessor {
                 AudioCommand::UpdateCalibration(calibration) => {
                     if let Some(slot) = self.active.as_deref_mut() {
                         slot.graph.set_calibration(calibration);
+                    }
+                }
+                AudioCommand::UpdateCalibrationWithRamp {
+                    calibration,
+                    ramp_ms,
+                } => {
+                    if let Some(slot) = self.active.as_deref_mut() {
+                        slot.graph.set_calibration_with_ramp(calibration, ramp_ms);
+                    }
+                }
+                AudioCommand::UpdateAutoTrims {
+                    trims,
+                    len,
+                    ramp_ms,
+                } => {
+                    if let Some(slot) = self.active.as_deref_mut() {
+                        let n = len.min(MAX_LIVE_TRACKS);
+                        slot.graph.update_auto_trims(&trims[..n], ramp_ms);
+                    }
+                }
+                AudioCommand::UpdateTotalFrames(total_frames) => {
+                    if let Some(slot) = self.active.as_deref_mut() {
+                        slot.graph.set_total_frames(total_frames);
                     }
                 }
             }
@@ -547,18 +728,86 @@ impl AudioCallbackProcessor {
 
         if let Some(slot) = self.active.as_deref_mut() {
             let frame_params = self.shared.read_into(&mut self.track_buf);
-            let session = &slot.session;
+            let source = &mut slot.source;
             let graph = &mut *slot.graph;
             let resampler = &mut slot.resampler;
 
-            for frame_idx in 0..frame_count {
-                let (l_raw, r_raw) =
-                    resampler.next_frame(|| graph.process_session_frame(session, &frame_params));
-                write_frame(
-                    frame_idx,
-                    sanitize_output_sample(l_raw),
-                    sanitize_output_sample(r_raw),
-                );
+            match source {
+                PlaybackAudioSource::Ram(session) => {
+                    for frame_idx in 0..frame_count {
+                        let (l_raw, r_raw) = resampler
+                            .next_frame(|| graph.process_session_frame(session, &frame_params));
+                        write_frame(
+                            frame_idx,
+                            sanitize_output_sample(l_raw),
+                            sanitize_output_sample(r_raw),
+                        );
+                    }
+                }
+                PlaybackAudioSource::Streaming(stream) => {
+                    for frame_idx in 0..frame_count {
+                        let (l_raw, r_raw) = resampler.next_frame(|| {
+                            if !graph.is_playing() {
+                                return graph.process_frame_with_samples(
+                                    |_, _| (0.0, 0.0),
+                                    &frame_params,
+                                );
+                            }
+                            if stream.all_tracks_have_frame() {
+                                let prev_frame = graph.playhead_frame();
+                                let rings = &mut stream.track_rings;
+                                let (l, r) = graph.process_frame_with_samples(
+                                    |i, _is_stereo| {
+                                        if let Some((l_rx, r_rx)) = rings.get_mut(i) {
+                                            let sl = l_rx.pop().unwrap_or(0.0);
+                                            let sr = r_rx
+                                                .as_mut()
+                                                .and_then(|rx| rx.pop().ok())
+                                                .unwrap_or(0.0);
+                                            (sl, sr)
+                                        } else {
+                                            (0.0, 0.0)
+                                        }
+                                    },
+                                    &frame_params,
+                                );
+                                // If loop wraparound jumped playhead backward, resync the Disk Streamer thread.
+                                let new_frame = graph.playhead_frame();
+                                if new_frame < prev_frame {
+                                    stream.drain_all();
+                                    stream
+                                        .seek_ctrl
+                                        .seek_target
+                                        .store(new_frame as u64, Ordering::Relaxed);
+                                    stream.seek_ctrl.eof_reached.store(false, Ordering::Relaxed);
+                                    stream
+                                        .seek_ctrl
+                                        .seek_generation
+                                        .fetch_add(1, Ordering::Release);
+                                    stream.underrun_fade = 0.0;
+                                } else {
+                                    stream.underrun_fade = (stream.underrun_fade
+                                        + stream.underrun_fade_step)
+                                        .min(1.0);
+                                }
+                                let f = stream.underrun_fade as f32;
+                                (l * f, r * f)
+                            } else if stream.seek_ctrl.eof_reached.load(Ordering::Relaxed) {
+                                graph.set_total_frames(graph.playhead_frame());
+                                graph.process_frame_with_samples(|_, _| (0.0, 0.0), &frame_params)
+                            } else {
+                                stream.underrun_fade =
+                                    (stream.underrun_fade - stream.underrun_fade_step).max(0.0);
+                                (0.0, 0.0)
+                            }
+                        });
+                        write_frame(
+                            frame_idx,
+                            sanitize_output_sample(l_raw),
+                            sanitize_output_sample(r_raw),
+                        );
+                    }
+                }
             }
 
             let snap = graph.telemetry_snapshot();
@@ -570,7 +819,6 @@ impl AudioCallbackProcessor {
             self.telemetry.clear_playback_meters();
         }
     }
-
 }
 
 #[cfg(test)]
@@ -702,7 +950,7 @@ mod tests {
         );
         let resampler = StereoCubicResampler::new(session.metadata.sample_rate, device_sr);
         Box::new(LoadedAudioSlot {
-            session,
+            source: PlaybackAudioSource::Ram(session),
             graph: Box::new(graph),
             resampler,
         })
@@ -898,7 +1146,13 @@ mod tests {
         let retired_first = retired_rx
             .pop()
             .expect("first loaded slot should be returned via retired_rx");
-        assert!(Arc::ptr_eq(&retired_first.session, &session1));
+        match &retired_first {
+            RetiredAudioResource::Slot(slot) => match &slot.source {
+                PlaybackAudioSource::Ram(sess) => assert!(Arc::ptr_eq(sess, &session1)),
+                PlaybackAudioSource::Streaming(_) => panic!("expected Ram source"),
+            },
+            RetiredAudioResource::Streaming(_) => panic!("expected retired Slot"),
+        }
         drop(retired_first);
 
         let snap_rs = telemetry.snapshot();
@@ -918,5 +1172,122 @@ mod tests {
 
         // Verify unused helper sanity (`ResolvedTrackConfig` import check not needed outside tests).
         let _ = ResolvedTrackConfig::new(1);
+    }
+
+    #[test]
+    fn streaming_promote_to_ram_and_seek_drain_are_realtime_safe() {
+        use roughcut_core::ingest::{SessionProbe, TrackProbe};
+
+        let shared = Arc::new(AudioSharedParams::new());
+        shared.set_mode(UiMode::Player);
+        let telemetry = Arc::new(AudioTelemetry::new());
+        let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::new(16);
+        let (retired_tx, mut retired_rx) = rtrb::RingBuffer::new(16);
+        let mut processor =
+            AudioCallbackProcessor::new(Arc::clone(&shared), Arc::clone(&telemetry), cmd_rx, retired_tx);
+
+        let sr = 48_000_u32;
+        let session = make_test_session(sr, 2);
+        let probe = SessionProbe {
+            source_path: session.source_path.clone(),
+            source_kind: session.source_kind,
+            name: session.name.clone(),
+            metadata: session.metadata.clone(),
+            tracks: session
+                .tracks
+                .iter()
+                .map(|t| TrackProbe {
+                    track_index: t.track_index,
+                    source_channels: t.source_channels,
+                    name: t.name.clone(),
+                    is_stereo: matches!(t.audio, StemChannels::Stereo(_)),
+                    is_silent: Some(false),
+                    peak_dbfs: None,
+                    rms_dbfs: None,
+                })
+                .collect(),
+        };
+
+        let (mut p0, c0) = rtrb::RingBuffer::<f32>::new(4096);
+        let (mut p1l, c1l) = rtrb::RingBuffer::<f32>::new(4096);
+        let (mut p1r, c1r) = rtrb::RingBuffer::<f32>::new(4096);
+        for i in 0..1024 {
+            match &session.tracks[0].audio {
+                StemChannels::Mono(ch) => p0.push(ch[i]).unwrap(),
+                StemChannels::Stereo([l, _]) => p0.push(l[i]).unwrap(),
+            }
+            match &session.tracks[1].audio {
+                StemChannels::Stereo([l, r]) => {
+                    p1l.push(l[i]).unwrap();
+                    p1r.push(r[i]).unwrap();
+                }
+                StemChannels::Mono(ch) => {
+                    p1l.push(ch[i]).unwrap();
+                    p1r.push(ch[i]).unwrap();
+                }
+            }
+        }
+        let seek_ctrl = Arc::new(StreamSeekControl::new(true));
+        let stream_src = StreamingAudioSource::new(
+            vec![(c0, None), (c1l, Some(c1r))],
+            Arc::clone(&seek_ctrl),
+            sr,
+        );
+        let init_tracks = vec![LiveTrackParams::default(); session.tracks.len()];
+        shared.set_tracks(&init_tracks);
+        let graph = PreviewDspGraph::from_probe(
+            &probe,
+            &vec![0.0; probe.tracks.len()],
+            LiveCalibrationTable::default(),
+            35.0,
+            FlavorEngine::Swiss71,
+            MacroSettings::default(),
+            &init_tracks,
+            LOSSLESS_CEILING_DBTP,
+            0,
+            UiMode::Player,
+        );
+        let slot = Box::new(LoadedAudioSlot {
+            source: PlaybackAudioSource::Streaming(stream_src),
+            graph: Box::new(graph),
+            resampler: StereoCubicResampler::new(sr, sr),
+        });
+        cmd_tx.push(AudioCommand::LoadSession(slot)).unwrap();
+        cmd_tx.push(AudioCommand::SetPlaying(true)).unwrap();
+
+        let mut out = vec![0.0_f32; 256 * 2];
+        render_stereo_f32_buf(&mut processor, &mut out);
+        assert!(telemetry.snapshot().playhead_frame > 0);
+
+        // Seek drains stale ring samples and bumps seek_generation.
+        let gen_before = seek_ctrl.seek_generation.load(Ordering::Relaxed);
+        cmd_tx.push(AudioCommand::Seek(200)).unwrap();
+        render_stereo_f32_buf(&mut processor, &mut out);
+        assert_eq!(seek_ctrl.seek_generation.load(Ordering::Relaxed), gen_before + 1);
+        assert_eq!(seek_ctrl.seek_target.load(Ordering::Relaxed), 200);
+        // Empty ring during underrun outputs silence safely without panicking.
+        assert!(out.iter().all(|&s| s.is_finite()));
+
+        // Promote streaming -> RAM mid-playback and verify retired streaming resource is returned.
+        cmd_tx
+            .push(AudioCommand::PromoteToRam(Arc::clone(&session)))
+            .unwrap();
+        render_stereo_f32_buf(&mut processor, &mut out);
+        assert!(seek_ctrl.shutdown.load(Ordering::Relaxed));
+        let retired = retired_rx
+            .pop()
+            .expect("retired streaming source must be returned via retired_rx");
+        assert!(matches!(retired, RetiredAudioResource::Streaming(_)));
+        drop(retired);
+    }
+
+    #[test]
+    fn dropping_streaming_audio_source_signals_shutdown() {
+        let seek_ctrl = Arc::new(StreamSeekControl::new(true));
+        let (_tx, rx) = RingBuffer::<f32>::new(64);
+        let src = StreamingAudioSource::new(vec![(rx, None)], Arc::clone(&seek_ctrl), 48_000);
+        assert!(!seek_ctrl.shutdown.load(Ordering::Acquire));
+        drop(src);
+        assert!(seek_ctrl.shutdown.load(Ordering::Acquire));
     }
 }

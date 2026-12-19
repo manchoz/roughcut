@@ -11,6 +11,143 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
+/// Lockstep random-access streaming reader across a directory of `*.wav`/`*.flac` stems.
+pub struct StemDirChunkReader {
+    probe: SessionProbe,
+    readers: Vec<StemFileReader>,
+    total_frames: usize,
+    has_unknown_length: bool,
+    eof: bool,
+    current_frame: usize,
+}
+
+enum StemFileReader {
+    Wav(Box<crate::ingest::wav::WavChunkReader>),
+    Flac(Box<flac::StreamingFlacReader>),
+}
+
+impl crate::ingest::stream::MultitrackChunkReader for StemDirChunkReader {
+    fn probe(&self) -> &SessionProbe {
+        &self.probe
+    }
+
+    fn supports_direct_seek(&self) -> bool {
+        true
+    }
+
+    fn current_frame(&self) -> usize {
+        self.current_frame
+    }
+
+    fn read_chunk(
+        &mut self,
+        max_frames: usize,
+    ) -> Result<Option<crate::ingest::stream::AudioChunk>, IngestError> {
+        if max_frames == 0
+            || self.eof
+            || (!self.has_unknown_length && self.current_frame >= self.total_frames)
+        {
+            return Ok(None);
+        }
+        let start_frame = self.current_frame;
+        let want = if self.has_unknown_length {
+            max_frames
+        } else {
+            max_frames.min(self.total_frames - start_frame)
+        };
+        let mut tracks = Vec::with_capacity(self.readers.len());
+        let mut actual_len = 0usize;
+
+        for reader in &mut self.readers {
+            match reader {
+                StemFileReader::Wav(wav_r) => {
+                    let ch_opt = wav_r.read_chunk(want)?;
+                    let is_stereo = wav_r.probe().tracks.len() >= 2;
+                    if let Some(chunk) = ch_opt {
+                        actual_len = actual_len.max(chunk.num_frames);
+                        let mut iter = chunk.tracks.into_iter().map(|s| match s {
+                            StemChannels::Mono(v) => v,
+                            StemChannels::Stereo([l, _]) => l,
+                        });
+                        if is_stereo {
+                            let l = iter.next().unwrap_or_default();
+                            let r = iter.next().unwrap_or_default();
+                            tracks.push(StemChannels::Stereo([l, r]));
+                        } else {
+                            let m = iter.next().unwrap_or_default();
+                            tracks.push(StemChannels::Mono(m));
+                        }
+                    } else if is_stereo {
+                        tracks.push(StemChannels::Stereo([Vec::new(), Vec::new()]));
+                    } else {
+                        tracks.push(StemChannels::Mono(Vec::new()));
+                    }
+                }
+                StemFileReader::Flac(flac_r) => {
+                    let ch_count = flac_r.channels();
+                    let mut bufs: Vec<Vec<f32>> =
+                        (0..ch_count).map(|_| Vec::with_capacity(want)).collect();
+                    let n = flac_r.read_frames(want, &mut bufs)?;
+                    actual_len = actual_len.max(n);
+                    if ch_count >= 2 {
+                        let r = bufs.remove(1);
+                        let l = bufs.remove(0);
+                        tracks.push(StemChannels::Stereo([l, r]));
+                    } else {
+                        let m = bufs.remove(0);
+                        tracks.push(StemChannels::Mono(m));
+                    }
+                }
+            }
+        }
+
+        if actual_len == 0 {
+            self.eof = true;
+            self.total_frames = self.current_frame;
+            return Ok(None);
+        }
+
+        for track in &mut tracks {
+            match track {
+                StemChannels::Mono(m) => m.resize(actual_len, 0.0),
+                StemChannels::Stereo([l, r]) => {
+                    l.resize(actual_len, 0.0);
+                    r.resize(actual_len, 0.0);
+                }
+            }
+        }
+
+        self.current_frame += actual_len;
+        if self.has_unknown_length {
+            self.total_frames = self.total_frames.max(self.current_frame);
+        }
+        Ok(Some(crate::ingest::stream::AudioChunk {
+            start_frame,
+            num_frames: actual_len,
+            tracks,
+        }))
+    }
+
+    fn seek_frame(&mut self, target_frame: usize) -> Result<(), IngestError> {
+        let clamped = if !self.has_unknown_length || self.eof {
+            target_frame.min(self.total_frames)
+        } else {
+            target_frame
+        };
+        for reader in &mut self.readers {
+            match reader {
+                StemFileReader::Wav(wav_r) => wav_r.seek_frame(clamped)?,
+                StemFileReader::Flac(flac_r) => flac_r.seek_frame(clamped)?,
+            }
+        }
+        self.current_frame = clamped;
+        if clamped < self.total_frames || self.has_unknown_length {
+            self.eof = false;
+        }
+        Ok(())
+    }
+}
+
 /// Time-aligned stem directory source (`*.wav`, `*.flac`).
 #[derive(Debug, Clone)]
 pub struct StemDirectorySource {
@@ -142,6 +279,59 @@ impl StemDirectorySource {
                 raw_riff_chunks: merged_meta.raw_riff_chunks,
             },
             tracks,
+        })
+    }
+
+    pub(crate) fn open_stream(
+        &self,
+        _options: &IngestOptions,
+    ) -> Result<StemDirChunkReader, IngestError> {
+        let probe = self.probe_session()?;
+        let files = self.discover_stem_files()?;
+        let mut readers = Vec::with_capacity(files.len());
+        let mut total_frames = probe.metadata.num_frames;
+        let mut has_unknown_length = false;
+
+        for path in &files {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase);
+            match ext.as_deref() {
+                Some("wav" | "rf64") => {
+                    let r = crate::ingest::wav::WavChunkReader::open(
+                        path,
+                        crate::ingest::ChannelGrouping::IndividualMono,
+                    )?;
+                    total_frames = total_frames.max(
+                        crate::ingest::stream::MultitrackChunkReader::probe(&r)
+                            .metadata
+                            .num_frames,
+                    );
+                    readers.push(StemFileReader::Wav(Box::new(r)));
+                }
+                Some("flac") => {
+                    let r = flac::StreamingFlacReader::open(path)?;
+                    if let Some(frames) = r.info().total_samples {
+                        total_frames = total_frames.max(frames as usize);
+                    } else {
+                        has_unknown_length = true;
+                    }
+                    readers.push(StemFileReader::Flac(Box::new(r)));
+                }
+                _ => {}
+            }
+        }
+        if readers.is_empty() {
+            return Err(IngestError::EmptySession(self.dir.clone()));
+        }
+        Ok(StemDirChunkReader {
+            probe,
+            readers,
+            total_frames,
+            has_unknown_length,
+            eof: false,
+            current_frame: 0,
         })
     }
 

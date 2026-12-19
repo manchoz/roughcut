@@ -19,7 +19,7 @@ use crate::dsp::precondition::{
 use crate::dsp::preview::find_stem_analysis;
 use crate::dsp::primitives::{db_to_lin_f32, VuBallistics};
 use crate::dsp::DspError;
-use crate::ingest::{MultitrackSession, StemChannels, StemTrack};
+use crate::ingest::{MultitrackChunkReader, MultitrackSession, StemChannels, StemTrack};
 use crate::progress::{emit_progress, ProgressCallback, ProgressEvent, ProgressStage};
 use std::collections::BTreeMap;
 
@@ -527,6 +527,279 @@ pub fn render_master_bus_streaming_with_progress(
         sr,
         n_frames,
         analysis,
+        bus_l,
+        bus_r,
+        dry_buf,
+        flavor,
+        flavor_params,
+        options,
+        progress,
+    )
+}
+
+pub(crate) struct ActiveReaderStem {
+    pub(crate) probe_idx: usize,
+    pub(crate) track_index: usize,
+    pub(crate) slot_start: usize,
+    pub(crate) gain_l: f32,
+    pub(crate) gain_r: f32,
+    pub(crate) cond: ChannelPreconditioner,
+}
+
+pub(crate) fn build_active_reader_stems(
+    probe: &crate::ingest::SessionProbe,
+    analysis: &SessionAnalysis,
+    track_configs: &BTreeMap<usize, crate::config::ResolvedTrackConfig>,
+    sample_rate: u32,
+    subsonic_hpf_hz: f32,
+    ignore_solo: bool,
+) -> (Vec<ActiveReaderStem>, usize) {
+    let any_solo = !ignore_solo
+        && probe
+            .tracks
+            .iter()
+            .any(|t| track_configs.get(&t.track_index).is_some_and(|c| c.solo));
+
+    let mut active_stems: Vec<ActiveReaderStem> = Vec::with_capacity(probe.tracks.len());
+    let mut channel_slots = 0usize;
+    for (idx, tp) in probe.tracks.iter().enumerate() {
+        let cfg = track_configs.get(&tp.track_index);
+        let muted = cfg.is_some_and(|c| c.mute);
+        let soloed = cfg.is_some_and(|c| c.solo);
+        if muted || (any_solo && !soloed) {
+            continue;
+        }
+        let stem_analysis = find_stem_analysis(analysis, idx, tp.track_index);
+        let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
+        let user_trim_db = cfg.map_or(0.0, |c| c.trim_db);
+        let pan = cfg.map_or(0.0, |c| c.pan);
+        let tame_active = if is_silent {
+            false
+        } else {
+            let auto_tame = stem_analysis.is_some_and(|a| a.auto_tame_recommended);
+            cfg.and_then(|c| c.tame).unwrap_or(auto_tame)
+        };
+        let applied_trim_db = if is_silent {
+            user_trim_db
+        } else {
+            stem_analysis.map_or(0.0, |a| a.auto_trim_db) + user_trim_db
+        };
+        let slot_start = channel_slots;
+        let (gain_l, gain_r) = if tp.is_stereo {
+            channel_slots += 2;
+            balance_gains_stereo(pan)
+        } else {
+            channel_slots += 1;
+            pan_gains_mono(pan)
+        };
+        active_stems.push(ActiveReaderStem {
+            probe_idx: idx,
+            track_index: tp.track_index,
+            slot_start,
+            gain_l,
+            gain_r,
+            cond: ChannelPreconditioner::new(
+                sample_rate,
+                subsonic_hpf_hz,
+                applied_trim_db,
+                tame_active,
+                pan,
+            ),
+        });
+    }
+    (active_stems, channel_slots)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_reader_chunk_into_stereo(
+    chunk: &crate::ingest::AudioChunk,
+    len: usize,
+    active_stems: &mut [ActiveReaderStem],
+    flavor: Option<(&mut dyn MasteringFlavor, bool, FlavorParams)>,
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+    mut dry_out: Option<(&mut [f32], &mut [f32])>,
+) {
+    let mut flavor_opt = flavor;
+    for stem in active_stems {
+        let Some(audio) = chunk.tracks.get(stem.probe_idx) else {
+            continue;
+        };
+        let gl = stem.gain_l;
+        let gr = stem.gain_r;
+        let trk_idx = stem.track_index;
+
+        match audio {
+            StemChannels::Mono(ch) => {
+                let slot = stem.slot_start;
+                for (i, &s) in ch.iter().take(len).enumerate() {
+                    let pre = stem.cond.process_mono_sample(s);
+                    if let Some((ref mut dl, ref mut dr)) = dry_out {
+                        dl[i] += pre * gl;
+                        dr[i] += pre * gr;
+                    }
+                    let y = match flavor_opt.as_mut() {
+                        Some((fl, true, params)) => {
+                            fl.process_channel_sample(slot, trk_idx, 0, pre, *params)
+                        }
+                        _ => pre,
+                    };
+                    out_l[i] += y * gl;
+                    out_r[i] += y * gr;
+                }
+            }
+            StemChannels::Stereo([l, r]) => {
+                let slot_l = stem.slot_start;
+                let slot_r = stem.slot_start + 1;
+                for (i, (&sl, &sr_s)) in l.iter().zip(r.iter()).take(len).enumerate() {
+                    let (pre_l, pre_r) = stem.cond.process_stereo_sample(sl, sr_s);
+                    if let Some((ref mut dl, ref mut dr)) = dry_out {
+                        dl[i] += pre_l * gl;
+                        dr[i] += pre_r * gr;
+                    }
+                    let (yl, yr) = match flavor_opt.as_mut() {
+                        Some((fl, true, params)) => (
+                            fl.process_channel_sample(slot_l, trk_idx, 0, pre_l, *params),
+                            fl.process_channel_sample(slot_r, trk_idx, 1, pre_r, *params),
+                        ),
+                        _ => (pre_l, pre_r),
+                    };
+                    out_l[i] += yl * gl;
+                    out_r[i] += yr * gr;
+                }
+            }
+        }
+    }
+}
+
+/// Streams a multitrack source chunk-by-chunk from `reader` through Pass 1 preconditioners and
+/// Pass 2 flavor processing, buffering only the rendered stereo `f32` master (`~11.5 MB/min` at
+/// 48 kHz) in RAM for final LUFS normalization, silence trimming, True-Peak limiting, and encoding.
+pub fn render_master_bus_from_reader_with_progress(
+    reader: &mut dyn MultitrackChunkReader,
+    analysis: &SessionAnalysis,
+    flavor: &mut dyn MasteringFlavor,
+    options: &PipelineOptions,
+    progress: Option<&ProgressCallback>,
+) -> Result<MasterBusRender, DspError> {
+    let probe = reader.probe().clone();
+    let sr = probe.metadata.sample_rate;
+    if sr == 0 {
+        return Err(DspError::InvalidSampleRate(0));
+    }
+    let known_frames = probe.metadata.num_frames;
+
+    let (mut active_stems, channel_slots) = build_active_reader_stems(
+        &probe,
+        analysis,
+        &options.tracks,
+        sr,
+        options.subsonic_hpf_hz,
+        false,
+    );
+
+    let flavor_params = FlavorParams {
+        drive: options.macros.drive.clamp(0.0, 1.0),
+        glue: options.macros.glue.clamp(0.0, 1.0),
+    };
+    flavor.prepare(sr, channel_slots);
+    flavor.reset();
+    let per_channel = flavor.has_per_channel_stage();
+
+    let mut bus_l = Vec::with_capacity(known_frames);
+    let mut bus_r = Vec::with_capacity(known_frames);
+    let mut dry_buf = (options.bypass && per_channel)
+        .then(|| (Vec::with_capacity(known_frames), Vec::with_capacity(known_frames)));
+
+    // Empty active stems with known `num_frames > 0` produce stereo silence (`AGENTS.md` §3.6).
+    if active_stems.is_empty() && known_frames > 0 {
+        bus_l.resize(known_frames, 0.0);
+        bus_r.resize(known_frames, 0.0);
+        if let Some((ref mut dl, ref mut dr)) = dry_buf {
+            dl.resize(known_frames, 0.0);
+            dr.resize(known_frames, 0.0);
+        }
+        return finish_master_bus_render(
+            sr,
+            known_frames,
+            analysis.clone(),
+            bus_l,
+            bus_r,
+            dry_buf,
+            flavor,
+            flavor_params,
+            options,
+            progress,
+        );
+    }
+
+    reader
+        .seek_frame(0)
+        .map_err(|e| DspError::LoudnessMeter(format!("stream rewind failed: {e}")))?;
+
+    const CHUNK_FRAMES: usize = 16_384;
+    let flavor_label = flavor.display_name();
+    emit_progress(
+        progress,
+        ProgressEvent::determinate(ProgressStage::MasterBus, 0.0, flavor_label),
+    );
+
+    while let Some(chunk) = reader
+        .read_chunk(CHUNK_FRAMES)
+        .map_err(|e| DspError::LoudnessMeter(format!("stream read failed: {e}")))?
+    {
+        let len = if known_frames > 0 {
+            chunk
+                .num_frames
+                .min(known_frames.saturating_sub(bus_l.len()))
+        } else {
+            chunk.num_frames
+        };
+        if len == 0 {
+            continue;
+        }
+        let start = bus_l.len();
+        let end = start + len;
+        bus_l.resize(end, 0.0);
+        bus_r.resize(end, 0.0);
+        let dry_slices = dry_buf.as_mut().map(|(dl, dr)| {
+            dl.resize(end, 0.0);
+            dr.resize(end, 0.0);
+            (&mut dl[start..end], &mut dr[start..end])
+        });
+
+        mix_reader_chunk_into_stereo(
+            &chunk,
+            len,
+            &mut active_stems,
+            Some((flavor, per_channel, flavor_params)),
+            &mut bus_l[start..end],
+            &mut bus_r[start..end],
+            dry_slices,
+        );
+
+        if known_frames > 0 {
+            let frac = (end as f32 / known_frames as f32).clamp(0.0, 1.0);
+            emit_progress(
+                progress,
+                ProgressEvent::determinate(ProgressStage::MasterBus, frac, flavor_label),
+            );
+        }
+    }
+
+    let n_frames = bus_l.len();
+    if n_frames == 0 {
+        return Err(DspError::EmptyInput);
+    }
+
+    if options.bypass && !per_channel {
+        dry_buf = Some((bus_l.clone(), bus_r.clone()));
+    }
+
+    finish_master_bus_render(
+        sr,
+        n_frames,
+        analysis.clone(),
         bus_l,
         bus_r,
         dry_buf,

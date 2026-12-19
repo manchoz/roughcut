@@ -936,3 +936,105 @@ fn export_session_with_analysis_matches_owned_bit_for_bit() {
         );
     }
 }
+
+#[test]
+fn export_stream_with_analysis_matches_export_session_with_analysis() {
+    use crate::config::RuntimeOverrides;
+    use crate::ingest::{load_session, open_stream, IngestOptions};
+
+    let tmp = TempDirGuard::new("stream_export_parity");
+    let store = crate::config::ConfigStore::from_dir(tmp.path().join("cfg"));
+    let out_mem = tmp.path().join("mem");
+    let out_stream = tmp.path().join("stream");
+    fs::create_dir_all(&out_mem).unwrap();
+    fs::create_dir_all(&out_stream).unwrap();
+
+    // Write a 2-channel stereo 24-bit WAV fixture (1.0 s at 48 kHz).
+    let sr = 48_000_u32;
+    let frames = 48_000_usize;
+    let wav_path = tmp.path().join("jam.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: sr,
+        bits_per_sample: 24,
+        sample_format: hound::SampleFormat::Int,
+    };
+    {
+        let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let l = (0.3 * (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 8_388_607.0) as i32;
+            let r = (0.25 * (2.0 * std::f32::consts::PI * 330.0 * t).sin() * 8_388_607.0) as i32;
+            writer.write_sample(l).unwrap();
+            writer.write_sample(r).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    let ingest_opts = IngestOptions::default();
+    let session = load_session(&wav_path, &ingest_opts).expect("load wav");
+    let analysis = crate::dsp::analyze_session(&session, -18.0, 16.0);
+
+    let make_cfg = |out_dir: PathBuf| {
+        store
+            .resolve_effective(
+                None,
+                &RuntimeOverrides {
+                    flavor: Some("swiss-71".to_owned()),
+                    export: crate::config::ExportOverrides {
+                        formats: Some(vec![ExportFormat::Wav, ExportFormat::Flac]),
+                        output_mode: Some(crate::config::OutputDirectoryMode::Custom),
+                        output_dir: Some(out_dir),
+                        trim_silence: Some(false),
+                        embed_cover_art: Some(false),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("resolve config")
+    };
+    let cfg_mem = make_cfg(out_mem);
+    let cfg_stream = make_cfg(out_stream);
+
+    let opts = ExportOptions {
+        bypass: false,
+        date_override: Some("2026-12-19".to_owned()),
+        progress: None,
+    };
+
+    let mut flavor_mem = create_flavor(cfg_mem.flavor_engine);
+    let report_mem = export_session_with_analysis(
+        &session,
+        Some(&analysis),
+        flavor_mem.as_mut(),
+        &cfg_mem,
+        &opts,
+    )
+    .expect("export_session_with_analysis");
+
+    let mut reader = open_stream(&wav_path, &ingest_opts).expect("open_stream");
+    let mut flavor_stream = create_flavor(cfg_stream.flavor_engine);
+    let report_stream = export_stream_with_analysis(
+        &mut *reader,
+        &analysis,
+        flavor_stream.as_mut(),
+        &cfg_stream,
+        &opts,
+    )
+    .expect("export_stream_with_analysis");
+
+    assert_eq!(report_mem.sum_metrics, report_stream.sum_metrics);
+    assert_eq!(
+        report_mem.auto_calibrate_gain_db,
+        report_stream.auto_calibrate_gain_db
+    );
+    assert_eq!(report_mem.artifacts.len(), report_stream.artifacts.len());
+    for (m, s) in report_mem.artifacts.iter().zip(report_stream.artifacts.iter()) {
+        assert_eq!(m.format, s.format);
+        assert_eq!(m.final_frames, s.final_frames);
+        assert_eq!(m.bytes_written, s.bytes_written);
+        assert!((m.finalizer.final_lufs - s.finalizer.final_lufs).abs() < 0.01);
+        assert!((m.finalizer.final_true_peak_dbtp - s.finalizer.final_true_peak_dbtp).abs() < 0.01);
+    }
+}
