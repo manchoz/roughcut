@@ -9,7 +9,7 @@ use roughcut_core::dsp::analysis::SILENCE_THRESHOLD_DBFS;
 use roughcut_core::dsp::{
     analyze_session, compute_live_calibration, compute_live_calibration_from_reader,
     compute_processed_waveform_overview_from_reader_streaming,
-    compute_processed_waveform_overview_streaming, compute_raw_waveform_overview,
+    compute_processed_waveform_overview_streaming, compute_raw_waveform_overview, BypassMode,
     LiveCalibrationTable, ProgressiveWaveformBuilder, SessionAnalysis, StreamingSessionAnalyzer,
     WaveformBin, WaveformOverview,
 };
@@ -121,6 +121,7 @@ pub enum WorkerEvent {
     },
     ExportFinished {
         generation: u64,
+        bypass: BypassMode,
         result: Result<ExportReport, String>,
     },
 }
@@ -1135,7 +1136,7 @@ impl WorkerManager {
         ingest_options: IngestOptions,
         analysis: Option<SessionAnalysis>,
         config: ResolvedConfig,
-        bypass: bool,
+        bypass: BypassMode,
         ctx: egui::Context,
     ) -> u64 {
         self.export_generation = self.export_generation.wrapping_add(1);
@@ -1180,7 +1181,7 @@ impl WorkerManager {
                 },
                 (None, None) => Err("Pass 1 analysis must finish before streaming export".to_owned()),
             };
-            let _ = tx.send(WorkerEvent::ExportFinished { generation, result });
+            let _ = tx.send(WorkerEvent::ExportFinished { generation, bypass, result });
             ctx.request_repaint();
         });
 
@@ -1779,6 +1780,7 @@ mod tests {
         mgr.tx
             .send(WorkerEvent::ExportFinished {
                 generation: 1,
+                bypass: BypassMode::Off,
                 result: Err("stale error".to_owned()),
             })
             .expect("send stale export finished");
@@ -1804,6 +1806,7 @@ mod tests {
         mgr.tx
             .send(WorkerEvent::ExportFinished {
                 generation: gen_after_cancel,
+                bypass: BypassMode::Raw,
                 result: Err("pre-load finished".to_owned()),
             })
             .expect("send gen-2 finished");

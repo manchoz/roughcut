@@ -1,15 +1,15 @@
 //! Two-pass offline session processor and real-time stereo master bus processor (`docs/SPECS.md` §3).
 
 use crate::config::{MacroSettings, ResolvedConfig, ResolvedTrackConfig};
-use crate::dsp::ab_bypass::{match_dry_buffer_to_wet_lufs, LoudnessMatchedBypass};
-use crate::dsp::analysis::{analyze_session, SessionAnalysis};
+use crate::dsp::ab_bypass::{match_dry_buffer_to_wet_lufs, BypassMode, LoudnessMatchedBypass};
+use crate::dsp::analysis::{analyze_session, measure_stereo_lufs, SessionAnalysis};
 use crate::dsp::calibrate::{
     calc_auto_calibrate_gain_db_with_params, measure_stereo_sum_metrics, StereoSumMetrics,
 };
 use crate::dsp::flavor::{FlavorParams, MasteringFlavor};
 use crate::dsp::limiter::{
-    normalize_and_limit_stereo, FinalizerReport, TruePeakLimiter, DEFAULT_TARGET_LUFS,
-    LOSSLESS_CEILING_DBTP, OFFLINE_LOOKAHEAD_MS,
+    limit_normalized_stereo, normalize_and_limit_stereo, FinalizerReport, TruePeakLimiter,
+    DEFAULT_TARGET_LUFS, LOSSLESS_CEILING_DBTP, OFFLINE_LOOKAHEAD_MS,
 };
 use crate::dsp::master_macros::{ToneTiltEq, WidthBassMono};
 use crate::dsp::precondition::{
@@ -33,7 +33,7 @@ pub struct PipelineOptions {
     pub target_lufs: f32,
     pub true_peak_ceiling_dbtp: f32,
     pub limiter_lookahead_ms: f32,
-    pub bypass: bool,
+    pub bypass: BypassMode,
     pub tracks: BTreeMap<usize, ResolvedTrackConfig>,
 }
 
@@ -47,7 +47,7 @@ impl Default for PipelineOptions {
             target_lufs: DEFAULT_TARGET_LUFS,
             true_peak_ceiling_dbtp: LOSSLESS_CEILING_DBTP,
             limiter_lookahead_ms: OFFLINE_LOOKAHEAD_MS,
-            bypass: false,
+            bypass: BypassMode::Off,
             tracks: BTreeMap::new(),
         }
     }
@@ -65,7 +65,7 @@ impl PipelineOptions {
             target_lufs: cfg.export.target_lufs,
             true_peak_ceiling_dbtp: ceiling_dbtp,
             limiter_lookahead_ms: OFFLINE_LOOKAHEAD_MS,
-            bypass: false,
+            bypass: BypassMode::Off,
             tracks: cfg.tracks.clone(),
         }
     }
@@ -230,14 +230,28 @@ pub fn process_session_with_progress(
         progress,
         ProgressEvent::indeterminate(ProgressStage::Finalize, "LUFS & True-Peak"),
     );
-    let finalizer = normalize_and_limit_stereo(
-        &mut rendered.left,
-        &mut rendered.right,
-        session.metadata.sample_rate,
-        options.target_lufs,
-        options.true_peak_ceiling_dbtp,
-        options.limiter_lookahead_ms,
-    )?;
+    let finalizer = if options.bypass == BypassMode::Raw {
+        let pre_lufs =
+            measure_stereo_lufs(&rendered.left, &rendered.right, session.metadata.sample_rate)?;
+        limit_normalized_stereo(
+            &mut rendered.left,
+            &mut rendered.right,
+            session.metadata.sample_rate,
+            options.true_peak_ceiling_dbtp,
+            options.limiter_lookahead_ms,
+            pre_lufs,
+            0.0,
+        )?
+    } else {
+        normalize_and_limit_stereo(
+            &mut rendered.left,
+            &mut rendered.right,
+            session.metadata.sample_rate,
+            options.target_lufs,
+            options.true_peak_ceiling_dbtp,
+            options.limiter_lookahead_ms,
+        )?
+    };
 
     Ok(PipelineOutput {
         left: rendered.left,
@@ -376,11 +390,11 @@ pub fn render_master_bus_streaming_with_progress(
         drive: options.macros.drive.clamp(0.0, 1.0),
         glue: options.macros.glue.clamp(0.0, 1.0),
     };
-    let per_channel = flavor.has_per_channel_stage();
+    let per_channel = options.bypass != BypassMode::Raw && flavor.has_per_channel_stage();
 
     let mut bus_l = vec![0.0_f32; n_frames];
     let mut bus_r = vec![0.0_f32; n_frames];
-    let mut dry_buf = (options.bypass && per_channel)
+    let mut dry_buf = (options.bypass == BypassMode::Matched && per_channel)
         .then(|| (vec![0.0_f32; n_frames], vec![0.0_f32; n_frames]));
 
     let mut pos = 0usize;
@@ -519,7 +533,7 @@ pub fn render_master_bus_streaming_with_progress(
         pos = end;
     }
 
-    if options.bypass && !per_channel {
+    if options.bypass == BypassMode::Matched && !per_channel {
         dry_buf = Some((bus_l.clone(), bus_r.clone()));
     }
 
@@ -704,11 +718,11 @@ pub fn render_master_bus_from_reader_with_progress(
     };
     flavor.prepare(sr, channel_slots);
     flavor.reset();
-    let per_channel = flavor.has_per_channel_stage();
+    let per_channel = options.bypass != BypassMode::Raw && flavor.has_per_channel_stage();
 
     let mut bus_l = Vec::with_capacity(known_frames);
     let mut bus_r = Vec::with_capacity(known_frames);
-    let mut dry_buf = (options.bypass && per_channel)
+    let mut dry_buf = (options.bypass == BypassMode::Matched && per_channel)
         .then(|| (Vec::with_capacity(known_frames), Vec::with_capacity(known_frames)));
 
     // Empty active stems with known `num_frames > 0` produce stereo silence (`AGENTS.md` §3.6).
@@ -772,7 +786,7 @@ pub fn render_master_bus_from_reader_with_progress(
             &chunk,
             len,
             &mut active_stems,
-            Some((flavor, per_channel, flavor_params)),
+            (options.bypass != BypassMode::Raw).then_some((flavor, per_channel, flavor_params)),
             &mut bus_l[start..end],
             &mut bus_r[start..end],
             dry_slices,
@@ -792,7 +806,7 @@ pub fn render_master_bus_from_reader_with_progress(
         return Err(DspError::EmptyInput);
     }
 
-    if options.bypass && !per_channel {
+    if options.bypass == BypassMode::Matched && !per_channel {
         dry_buf = Some((bus_l.clone(), bus_r.clone()));
     }
 
@@ -841,16 +855,18 @@ pub fn render_master_bus_with_progress(
         glue: options.macros.glue.clamp(0.0, 1.0),
     };
 
-    let (bus_l, bus_r, dry_buf) = if flavor.has_per_channel_stage() {
-        let dry = options
-            .bypass
+    let (bus_l, bus_r, dry_buf) = if options.bypass == BypassMode::Raw {
+        let sum = sum_preconditioned_stems(&prepared.stems, n_frames);
+        (sum.0, sum.1, None)
+    } else if flavor.has_per_channel_stage() {
+        let dry = (options.bypass == BypassMode::Matched)
             .then(|| sum_preconditioned_stems(&prepared.stems, n_frames));
         let (bl, br) =
             sum_with_per_channel_flavor(&prepared.stems, n_frames, flavor, flavor_params);
         (bl, br, dry)
     } else {
         let sum = sum_preconditioned_stems(&prepared.stems, n_frames);
-        if options.bypass {
+        if options.bypass == BypassMode::Matched {
             let dry = sum.clone();
             (sum.0, sum.1, Some(dry))
         } else {
@@ -887,6 +903,24 @@ fn finish_master_bus_render(
 ) -> Result<MasterBusRender, DspError> {
     // Pass 2: Crest-aware Auto-Calibrate prior to Master Flavor bus.
     let sum_metrics = measure_stereo_sum_metrics(&bus_l, &bus_r, sr);
+    let flavor_label = flavor.display_name();
+
+    if options.bypass == BypassMode::Raw {
+        emit_progress(
+            progress,
+            ProgressEvent::determinate(ProgressStage::MasterBus, 1.0, "RAW"),
+        );
+        return Ok(MasterBusRender {
+            left: bus_l,
+            right: bus_r,
+            analysis,
+            sum_metrics,
+            auto_calibrate_gain_db: 0.0,
+            max_flavor_gr_db: 0.0,
+            avg_flavor_gr_db: 0.0,
+        });
+    }
+
     let auto_cal_db = calc_auto_calibrate_gain_db_with_params(
         sum_metrics.integrated_lufs,
         sum_metrics.crest_factor_db,
@@ -894,7 +928,6 @@ fn finish_master_bus_render(
         flavor.calibration_crest_slope(),
     );
     let cal_lin = db_to_lin_f32(auto_cal_db);
-
     let mut tone_eq = ToneTiltEq::new(sr, options.macros.tone);
     tone_eq.set_tone_immediate(options.macros.tone);
     let mut width_ms = WidthBassMono::new(sr, options.macros.width);
@@ -903,7 +936,6 @@ fn finish_master_bus_render(
     let mut max_flavor_gr_db = 0.0_f32;
     let mut gr_sum = 0.0_f64;
     let report_stride = (n_frames / 50).max(4096);
-    let flavor_label = flavor.display_name();
 
     for i in 0..n_frames {
         let in_l = bus_l[i] * cal_lin;
@@ -962,14 +994,27 @@ pub fn process_prepared_session(
 ) -> Result<PipelineOutput, DspError> {
     let mut rendered = render_master_bus(prepared, flavor, options)?;
 
-    let finalizer = normalize_and_limit_stereo(
-        &mut rendered.left,
-        &mut rendered.right,
-        prepared.sample_rate,
-        options.target_lufs,
-        options.true_peak_ceiling_dbtp,
-        options.limiter_lookahead_ms,
-    )?;
+    let finalizer = if options.bypass == BypassMode::Raw {
+        let pre_lufs = measure_stereo_lufs(&rendered.left, &rendered.right, prepared.sample_rate)?;
+        limit_normalized_stereo(
+            &mut rendered.left,
+            &mut rendered.right,
+            prepared.sample_rate,
+            options.true_peak_ceiling_dbtp,
+            options.limiter_lookahead_ms,
+            pre_lufs,
+            0.0,
+        )?
+    } else {
+        normalize_and_limit_stereo(
+            &mut rendered.left,
+            &mut rendered.right,
+            prepared.sample_rate,
+            options.target_lufs,
+            options.true_peak_ceiling_dbtp,
+            options.limiter_lookahead_ms,
+        )?
+    };
 
     Ok(PipelineOutput {
         left: rendered.left,
@@ -1075,7 +1120,7 @@ impl MasterBusProcessor {
             auto_cal_lin: 1.0,
             tone_eq: ToneTiltEq::new(sample_rate, initial_macros.tone),
             width_ms: WidthBassMono::new(sample_rate, initial_macros.width),
-            ab_bypass: LoudnessMatchedBypass::new(sample_rate, false),
+            ab_bypass: LoudnessMatchedBypass::new(sample_rate, BypassMode::Off),
             limiter: TruePeakLimiter::new(sample_rate, ceiling_dbtp, lookahead_ms),
             vu: VuBallistics::new(sample_rate),
         }
@@ -1102,7 +1147,7 @@ impl MasterBusProcessor {
         flavor_in_l: f32,
         flavor_in_r: f32,
         macros: MacroSettings,
-        bypass: bool,
+        bypass: BypassMode,
     ) -> (f32, f32) {
         let params = FlavorParams {
             drive: macros.drive.clamp(0.0, 1.0),
@@ -1133,11 +1178,11 @@ impl MasterBusProcessor {
         self.limiter.current_gr_db()
     }
 
-    pub fn reset(&mut self, bypassed: bool) {
+    pub fn reset(&mut self, bypass: BypassMode) {
         self.flavor.reset();
         self.tone_eq.reset();
         self.width_ms.reset();
-        self.ab_bypass.reset(bypassed);
+        self.ab_bypass.reset(bypass);
         self.limiter.reset();
         self.vu.reset();
     }

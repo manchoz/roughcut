@@ -5,6 +5,7 @@ use crate::theme::{
     METER_GREEN, METER_TRACK, METER_YELLOW_GREEN, TEXT_MUTED, VU_CREAM_CENTER, VU_CREAM_EDGE,
     VU_CREAM_MID, VU_NEEDLE, VU_SCALE_RED,
 };
+use roughcut_core::dsp::BypassMode;
 
 const MAX_VU_GR_DB: f32 = 12.0;
 const VU_ANGLE_MIN: f32 = -134.0_f32.to_radians(); // 0 dB GR (left of arc)
@@ -20,7 +21,28 @@ pub struct VuMeterInput {
     pub out_peak_r: f32,
     pub ceiling_dbtp: f32,
     pub accent: egui::Color32,
-    pub bypassed: bool,
+    pub bypass_mode: BypassMode,
+}
+
+impl VuMeterInput {
+    fn displayed_reduction(&self) -> (f32, f32) {
+        let flavor = if self.bypass_mode.is_bypassed() || !self.vu_gr_db.is_finite() {
+            0.0
+        } else {
+            self.vu_gr_db.clamp(0.0, MAX_VU_GR_DB)
+        };
+        // The safety limiter follows the bypass switch in every mode.
+        let limiter = if self.limiter_gr_db.is_finite() {
+            self.limiter_gr_db.max(0.0)
+        } else {
+            0.0
+        };
+        (flavor, limiter)
+    }
+}
+
+fn limiter_led_color(limiter_db: f32) -> Option<egui::Color32> {
+    (limiter_db > 0.05).then_some(if limiter_db > 2.0 { CLIP_RED } else { AMBER_LED })
 }
 
 /// Renders the warm incandescent backlit cream analog Gain Reduction VU meter (`0..12 dB GR`)
@@ -29,6 +51,7 @@ pub struct VuMeterInput {
 pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
     let total_size = egui::vec2(260.0, 136.0);
     let (rect, response) = ui.allocate_exact_size(total_size, egui::Sense::hover());
+    let (gr_db, limiter_db) = input.displayed_reduction();
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -65,7 +88,7 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
 
         // Warm backlit cream-amber window with GPU-interpolated radial incandescent glow
         // and smooth inner-bezel recess vignette.
-        paint_vu_backlight_mesh(painter, glass_rect, input.bypassed);
+        paint_vu_backlight_mesh(painter, glass_rect, input.bypass_mode.is_bypassed());
         painter.rect_stroke(
             glass_rect,
             egui::Rounding::same(3.0),
@@ -78,12 +101,12 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
         let scale_radius = glass_rect.height() + 10.0;
         let split_angle = gr_to_angle(5.0);
 
-        let ink_dark = if input.bypassed {
+        let ink_dark = if input.bypass_mode.is_bypassed() {
             with_alpha(VU_NEEDLE, 175)
         } else {
             VU_NEEDLE
         };
-        let ink_red = if input.bypassed {
+        let ink_red = if input.bypass_mode.is_bypassed() {
             blend_color(VU_SCALE_RED, VU_NEEDLE, 0.45)
         } else {
             VU_SCALE_RED
@@ -196,11 +219,6 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
         );
 
         // Razor-sharp dark analog needle with soft offset cast shadow, clipped to glass window.
-        let gr_db = if input.bypassed || !input.vu_gr_db.is_finite() {
-            0.0
-        } else {
-            input.vu_gr_db.clamp(0.0, MAX_VU_GR_DB)
-        };
         let needle_ang = gr_to_angle(gr_db);
         let needle_start = polar(pivot, (scale_radius - glass_rect.height() + 2.0).max(8.0), needle_ang);
         let needle_tip = polar(pivot, scale_radius + 4.8, needle_ang);
@@ -256,32 +274,23 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
         }
 
         // Discrete corner limiter LED dot + `LIM` silkscreen legend tucked in the top-right corner.
-        let lim_active =
-            !input.bypassed && input.limiter_gr_db.is_finite() && input.limiter_gr_db > 0.05;
+        let led = limiter_led_color(limiter_db);
         let led_center = egui::pos2(glass_rect.right() - 8.5, glass_rect.top() + 8.5);
         painter.text(
             egui::pos2(led_center.x - 6.5, led_center.y),
             egui::Align2::RIGHT_CENTER,
             "LIM",
             egui::FontId::new(7.5, egui::FontFamily::Proportional),
-            if lim_active {
+            if led.is_some() {
                 ink_red
             } else {
                 with_alpha(ink_dark, 165)
             },
         );
-        let led_color = if lim_active {
-            if input.limiter_gr_db > 2.0 {
-                CLIP_RED
-            } else {
-                AMBER_LED
-            }
-        } else {
-            egui::Color32::from_rgb(0x28, 0x2B, 0x31)
-        };
-        if lim_active {
+        if let Some(led_color) = led {
             painter.circle_filled(led_center, 4.8, with_alpha(led_color, 75));
         }
+        let led_color = led.unwrap_or(egui::Color32::from_rgb(0x28, 0x2B, 0x31));
         painter.circle_filled(led_center, 2.5, led_color);
         painter.circle_stroke(
             led_center,
@@ -291,24 +300,19 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
     }
 
     // Exact numeric telemetry tooltip on hover.
-    let gr_disp = if input.bypassed || !input.vu_gr_db.is_finite() {
-        0.0
-    } else {
-        input.vu_gr_db.clamp(0.0, MAX_VU_GR_DB)
-    };
-    let lim_disp = if input.bypassed || !input.limiter_gr_db.is_finite() {
-        0.0
-    } else {
-        input.limiter_gr_db.max(0.0)
+    let mode_suffix = match input.bypass_mode {
+        BypassMode::Off => "",
+        BypassMode::Matched => " (BYPASS: MATCH)",
+        BypassMode::Raw => " (BYPASS: RAW)",
     };
     let tip = format!(
         "GR: -{} dB | Limiter: -{} dB | Peak L/R: {} / {} dBFS | Ceiling: {:.1} dBTP{}",
-        format_gr_val(gr_disp),
-        format_gr_val(lim_disp),
+        format_gr_val(gr_db),
+        format_gr_val(limiter_db),
         format_dbfs(input.out_peak_l),
         format_dbfs(input.out_peak_r),
         input.ceiling_dbtp,
-        if input.bypassed { " (BYPASSED)" } else { "" },
+        mode_suffix,
     );
     response.on_hover_text(tip);
 }
@@ -652,17 +656,19 @@ fn paint_vu_backlight_mesh(painter: &egui::Painter, glass_rect: egui::Rect, bypa
 }
 
 fn format_vu_out_peak_label(input: &VuMeterInput) -> (String, bool) {
-    if input.bypassed {
-        return ("BYPASS".to_owned(), false);
-    }
+    let prefix = match input.bypass_mode {
+        BypassMode::Off => "OUT",
+        BypassMode::Matched => "MATCH",
+        BypassMode::Raw => "RAW",
+    };
     let peak_lin = input.out_peak_l.max(input.out_peak_r);
     if !peak_lin.is_finite() || peak_lin <= 1e-5 {
-        return ("OUT  -inf dB".to_owned(), false);
+        return (format!("{prefix}  -inf dB"), false);
     }
     let raw_db = (20.0 * peak_lin.log10()).clamp(-99.9, 99.9);
     let db = if raw_db.abs() < 0.05 { 0.0 } else { raw_db };
     let hot = raw_db >= input.ceiling_dbtp - 0.3;
-    (format!("OUT {db:+5.1} dB"), hot)
+    (format!("{prefix} {db:+5.1} dB"), hot)
 }
 
 #[cfg(test)]
@@ -723,6 +729,37 @@ mod tests {
     }
 
     #[test]
+    fn bypass_preserves_limiter_readings_and_led() {
+        for (bypass_mode, expected_gr) in [
+            (BypassMode::Off, 4.0),
+            (BypassMode::Matched, 0.0),
+            (BypassMode::Raw, 0.0),
+        ] {
+            let mut input = VuMeterInput {
+                vu_gr_db: 4.0,
+                limiter_gr_db: 1.5,
+                out_peak_l: 0.0,
+                out_peak_r: 0.0,
+                ceiling_dbtp: -1.0,
+                accent: AMBER_LED,
+                bypass_mode,
+            };
+            let (gr, limiter) = input.displayed_reduction();
+            assert_eq!((gr, limiter), (expected_gr, 1.5));
+            assert_eq!(limiter_led_color(limiter), Some(AMBER_LED));
+            input.limiter_gr_db = 2.5;
+            assert_eq!(limiter_led_color(input.displayed_reduction().1), Some(CLIP_RED));
+            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+                input.vu_gr_db = invalid;
+                input.limiter_gr_db = invalid;
+                assert_eq!(input.displayed_reduction(), (0.0, 0.0));
+            }
+        }
+        assert_eq!(limiter_led_color(0.0), None);
+        assert_eq!(limiter_led_color(0.05), None);
+    }
+
+    #[test]
     fn vu_out_peak_label_formatting() {
         let base = VuMeterInput {
             vu_gr_db: 2.0,
@@ -731,21 +768,47 @@ mod tests {
             out_peak_r: 0.0,
             ceiling_dbtp: -1.0,
             accent: AMBER_LED,
-            bypassed: false,
+            bypass_mode: BypassMode::Off,
         };
         let (lbl_inf, hot_inf) = format_vu_out_peak_label(&base);
         assert_eq!(lbl_inf, "OUT  -inf dB");
         assert!(!hot_inf);
         assert_eq!(lbl_inf.len(), 12);
 
-        assert_eq!(
-            format_vu_out_peak_label(&VuMeterInput {
-                bypassed: true,
-                out_peak_l: 0.9,
-                ..base
-            }),
-            ("BYPASS".to_owned(), false)
-        );
+        let (lbl_match_inf, hot_match_inf) = format_vu_out_peak_label(&VuMeterInput {
+            bypass_mode: BypassMode::Matched,
+            ..base
+        });
+        assert_eq!(lbl_match_inf, "MATCH  -inf dB");
+        assert!(!hot_match_inf);
+
+        let (lbl_match, hot_match) = format_vu_out_peak_label(&VuMeterInput {
+            bypass_mode: BypassMode::Matched,
+            out_peak_l: 0.5,
+            out_peak_r: 0.25,
+            ..base
+        });
+        assert_eq!(lbl_match, "MATCH  -6.0 dB");
+        assert!(!hot_match);
+        assert_eq!(lbl_match.len(), lbl_match_inf.len());
+
+        let (lbl_raw_inf, hot_raw_inf) = format_vu_out_peak_label(&VuMeterInput {
+            bypass_mode: BypassMode::Raw,
+            ..base
+        });
+        assert_eq!(lbl_raw_inf, "RAW  -inf dB");
+        assert!(!hot_raw_inf);
+
+        let (lbl_raw, hot_raw) = format_vu_out_peak_label(&VuMeterInput {
+            bypass_mode: BypassMode::Raw,
+            out_peak_l: 0.25,
+            out_peak_r: 0.1,
+            ..base
+        });
+        assert_eq!(lbl_raw, "RAW -12.0 dB");
+        assert!(!hot_raw);
+        assert_eq!(lbl_raw.len(), lbl_raw_inf.len());
+
         let (lbl_mid, hot_mid) = format_vu_out_peak_label(&VuMeterInput {
             out_peak_l: 0.5,
             out_peak_r: 0.25,

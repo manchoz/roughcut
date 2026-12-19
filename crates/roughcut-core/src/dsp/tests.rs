@@ -334,13 +334,17 @@ fn loudness_matched_ab_bypass_realtime_and_offline() {
     let dry = sine_buffer(440.0, 0.2, sr, frames);
     let wet: Vec<f32> = dry.iter().map(|&s| s * 2.0).collect(); // +6.02 dB hotter
 
-    let mut ab = LoudnessMatchedBypass::new(sr, false);
+    let mut ab = LoudnessMatchedBypass::new(sr, BypassMode::Off);
     let mut max_step = 0.0_f32;
     let mut prev_l = 0.0_f32;
 
     for i in 0..frames {
         // Engage bypass at 2.0 s to verify smooth 15 ms equal-power crossfade.
-        let bypass = i >= sr as usize * 2;
+        let bypass = if i >= sr as usize * 2 {
+            BypassMode::Matched
+        } else {
+            BypassMode::Off
+        };
         let (yl, _) = ab.process_stereo(dry[i], dry[i], wet[i], wet[i], bypass);
         if i > 0 {
             max_step = max_step.max((yl - prev_l).abs());
@@ -372,7 +376,7 @@ fn loudness_matched_ab_bypass_realtime_and_offline() {
         &session,
         &mut flavor,
         &PipelineOptions {
-            bypass: true,
+            bypass: BypassMode::Matched,
             ..Default::default()
         },
     )
@@ -536,7 +540,7 @@ fn master_bus_processor_and_per_channel_flavor_hook() {
     bus.set_auto_calibrate_gain_db(1.0);
     for i in 0..sr as usize {
         let s = 0.2 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin();
-        let (ol, or) = bus.process_stereo_frame(s, s, s, s, MacroSettings::default(), false);
+        let (ol, or) = bus.process_stereo_frame(s, s, s, s, MacroSettings::default(), BypassMode::Off);
         assert!(ol.is_finite() && or.is_finite());
     }
     assert!(bus.vu_gr_db() > 2.3 && bus.vu_gr_db() <= 2.51);
@@ -677,9 +681,9 @@ fn ab_bypass_holds_match_gain_through_silence_gap() {
     let dry = sine_buffer(440.0, 0.1, sr, active_frames);
     let wet: Vec<f32> = dry.iter().map(|&s| s * 2.0).collect();
 
-    let mut ab = LoudnessMatchedBypass::new(sr, false);
+    let mut ab = LoudnessMatchedBypass::new(sr, BypassMode::Off);
     for i in 0..active_frames {
-        let _ = ab.process_stereo(dry[i], dry[i], wet[i], wet[i], false);
+        let _ = ab.process_stereo(dry[i], dry[i], wet[i], wet[i], BypassMode::Off);
     }
     let settled_gain = ab.current_match_gain();
     assert!(
@@ -689,7 +693,7 @@ fn ab_bypass_holds_match_gain_through_silence_gap() {
 
     // Silence gap: dry is 0.0 while wet still has a very faint decaying tail (-100 dBFS, below -55 dBFS gate).
     for _ in 0..(sr as usize * 2) {
-        let _ = ab.process_stereo(0.0, 0.0, 1e-5, 1e-5, false);
+        let _ = ab.process_stereo(0.0, 0.0, 1e-5, 1e-5, BypassMode::Off);
     }
     let held_gain = ab.current_match_gain();
     assert!(
@@ -841,7 +845,7 @@ fn prepared_session_owned_matches_process_session_and_short_streaming_analysis()
 
     let default_opts = PipelineOptions::default();
     let bypass_opts = PipelineOptions {
-        bypass: true,
+        bypass: BypassMode::Matched,
         ..PipelineOptions::default()
     };
     let prepared = prepare_session_owned(session.clone(), &default_opts).expect("prepare owned");
@@ -1231,4 +1235,178 @@ fn preview_dsp_graph_mode_crossfade_reversal_is_finite_and_smooth() {
         }
         prev_l = l;
     }
+}
+
+#[test]
+fn ab_bypass_three_way_transitions_click_free() {
+    let sr = 48_000u32;
+    let seg = sr as usize; // 1.0 s per segment
+    let dry = sine_buffer(440.0, 0.15, sr, seg * 6);
+    let wet: Vec<f32> = dry.iter().map(|&s| s * 3.0).collect(); // +9.54 dB
+
+    // Sequence: Off -> Matched -> Raw -> Off -> Raw -> Off
+    let mut ab = LoudnessMatchedBypass::new(sr, BypassMode::Off);
+    let mut max_step = 0.0_f32;
+    let mut prev_l = 0.0_f32;
+    let mut off_to_raw_mid_peak = 0.0_f32;
+    let mut raw_settled_peak = 0.0_f32;
+
+    for i in 0..dry.len() {
+        let mode = match i / seg {
+            0 => BypassMode::Off,
+            1 => BypassMode::Matched,
+            2 => BypassMode::Raw,
+            3 => BypassMode::Off,
+            4 => BypassMode::Raw,
+            _ => BypassMode::Off,
+        };
+        let (yl, _) = ab.process_stereo(dry[i], dry[i], wet[i], wet[i], mode);
+        if i > 0 {
+            max_step = max_step.max((yl - prev_l).abs());
+        }
+        prev_l = yl;
+
+        // Track Off -> Raw direct transition (must never overshoot toward g_ab * dry).
+        if i >= seg * 4 && i < seg * 4 + (sr as usize * 20 / 1000) {
+            off_to_raw_mid_peak = off_to_raw_mid_peak.max(yl.abs());
+        }
+        if i >= seg * 4 + (sr as usize * 200 / 1000) && i < seg * 5 {
+            raw_settled_peak = raw_settled_peak.max(yl.abs());
+        }
+    }
+
+    assert!(
+        max_step < 0.08,
+        "detected click during 3-way A/B crossfade: max delta {max_step}"
+    );
+    assert!(
+        (raw_settled_peak - 0.15).abs() < 0.01,
+        "expected unity dry peak ~0.15 in Raw mode, got {raw_settled_peak}"
+    );
+    // Wet peak is 0.45, dry peak is 0.15; equal-power blend stays bounded by ~sqrt(0.45^2 + 0.15^2)
+    // and never jumps above wet peak.
+    assert!(
+        off_to_raw_mid_peak <= 0.48,
+        "Off -> Raw transition spiked unexpectedly: {off_to_raw_mid_peak}"
+    );
+
+    // Direct check: starting from converged Off, Off -> Raw yields unity dry (0.15) after 15 ms.
+    let mut ab2 = LoudnessMatchedBypass::new(sr, BypassMode::Off);
+    for i in 0..seg {
+        let _ = ab2.process_stereo(dry[i], dry[i], wet[i], wet[i], BypassMode::Off);
+    }
+    let mut raw_peak_after_15ms = 0.0_f32;
+    let xfade_frames = (sr as f64 * 0.015) as usize + 2;
+    for i in seg..(seg + xfade_frames + 1000) {
+        let (yl, _) = ab2.process_stereo(dry[i], dry[i], wet[i], wet[i], BypassMode::Raw);
+        if i >= seg + xfade_frames {
+            raw_peak_after_15ms = raw_peak_after_15ms.max(yl.abs());
+        }
+    }
+    assert!(
+        (raw_peak_after_15ms - 0.15).abs() < 0.005,
+        "Off -> Raw did not land directly at unity dry gain: {raw_peak_after_15ms}"
+    );
+}
+
+#[test]
+fn ab_bypass_keeps_match_gain_warm_during_raw() {
+    let sr = 48_000u32;
+    let frames = sr as usize * 2;
+    let dry = sine_buffer(440.0, 0.1, sr, frames);
+    let wet: Vec<f32> = dry.iter().map(|&s| s * 2.5).collect();
+
+    let mut ab = LoudnessMatchedBypass::new(sr, BypassMode::Raw);
+    for i in 0..frames {
+        let _ = ab.process_stereo(dry[i], dry[i], wet[i], wet[i], BypassMode::Raw);
+    }
+    let warm_gain = ab.current_match_gain();
+    assert!(
+        (warm_gain - 2.5).abs() < 0.1,
+        "expected match gain to converge while in Raw mode (~2.5), got {warm_gain}"
+    );
+
+    // Switching Raw -> Matched should immediately carry ~2.5x dry amplitude once crossfade finishes.
+    let mut peak_after = 0.0_f32;
+    let xfade_frames = (sr as f64 * 0.015) as usize + 2;
+    for i in 0..(xfade_frames + 2_000) {
+        let (yl, _) = ab.process_stereo(
+            dry[i % frames],
+            dry[i % frames],
+            wet[i % frames],
+            wet[i % frames],
+            BypassMode::Matched,
+        );
+        if i >= xfade_frames {
+            peak_after = peak_after.max(yl.abs());
+        }
+    }
+    assert!(
+        (peak_after - 0.25).abs() < 0.02,
+        "Raw -> Matched did not land at converged matched level (~0.25), got {peak_after}"
+    );
+}
+
+#[test]
+fn offline_pipeline_raw_bypass_skips_lufs_norm_and_limits_true_peak() {
+    let sr = 48_000u32;
+    let frames = sr as usize;
+
+    // Quiet signal: Raw must NOT boost to -14 LUFS.
+    let quiet = sine_buffer(440.0, 0.05, sr, frames);
+    let quiet_session = make_session(
+        sr,
+        vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 2),
+            name: "Quiet".to_owned(),
+            audio: StemChannels::Stereo([quiet.clone(), quiet]),
+            is_silent: false,
+        }],
+    );
+    let mut flavor = PassthroughFlavor::transparent();
+    let opts_raw = PipelineOptions {
+        bypass: BypassMode::Raw,
+        target_lufs: -10.0,
+        true_peak_ceiling_dbtp: -1.0,
+        ..PipelineOptions::default()
+    };
+    let out_raw = process_session(&quiet_session, &mut flavor, &opts_raw).expect("raw quiet");
+    assert!(
+        out_raw.finalizer.norm_gain_db.abs() < 1e-5,
+        "Raw bypass must skip LUFS normalization, got {} dB",
+        out_raw.finalizer.norm_gain_db
+    );
+    assert!(
+        (out_raw.finalizer.final_lufs - out_raw.sum_metrics.integrated_lufs).abs() < 0.1,
+        "expected uncompensated loudness in Raw bypass (sum={} LUFS, final={} LUFS)",
+        out_raw.sum_metrics.integrated_lufs,
+        out_raw.finalizer.final_lufs
+    );
+    assert!(
+        out_raw.finalizer.final_lufs < -14.0,
+        "expected Raw bypass not to chase -10.0 LUFS target, got {} LUFS",
+        out_raw.finalizer.final_lufs
+    );
+    assert_eq!(out_raw.max_flavor_gr_db, 0.0);
+    assert_eq!(out_raw.avg_flavor_gr_db, 0.0);
+
+    // Hot signal: Raw must STILL enforce the safety True-Peak ceiling.
+    let hot = sine_buffer(1000.0, 1.5, sr, frames);
+    let hot_session = make_session(
+        sr,
+        vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 2),
+            name: "Hot".to_owned(),
+            audio: StemChannels::Stereo([hot.clone(), hot]),
+            is_silent: false,
+        }],
+    );
+    let out_hot = process_session(&hot_session, &mut flavor, &opts_raw).expect("raw hot");
+    assert!(
+        out_hot.finalizer.final_true_peak_dbtp <= -0.95,
+        "Raw bypass must still limit true peak to <= -1.0 dBTP, got {} dBTP",
+        out_hot.finalizer.final_true_peak_dbtp
+    );
 }

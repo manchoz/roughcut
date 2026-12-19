@@ -487,7 +487,7 @@ fn width_bass_mono_and_vcabus_pipeline_80hz_collapses_to_mono() {
     let mut bus_mid = Vec::with_capacity(frames - settle);
     let mut bus_side = Vec::with_capacity(frames - settle);
     for (i, &s) in sig_80.iter().enumerate() {
-        let (out_l, out_r) = bus.process_stereo_frame(s, 0.0, s, 0.0, macros, false);
+        let (out_l, out_r) = bus.process_stereo_frame(s, 0.0, s, 0.0, macros, roughcut_core::dsp::BypassMode::Off);
         if i >= settle {
             bus_mid.push(0.5 * (out_l + out_r));
             bus_side.push(0.5 * (out_l - out_r));

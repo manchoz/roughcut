@@ -19,11 +19,13 @@ mod tests;
 use crate::config::{
     ConfigError, ExportConfig, ExportFormat, OutputDirectoryMode, ResolvedConfig,
 };
+use crate::dsp::analysis::measure_stereo_lufs;
 use crate::dsp::{
     limit_normalized_stereo, normalize_stereo_lufs, prepare_session_owned_with_progress,
     render_master_bus_from_reader_with_progress, render_master_bus_streaming_with_progress,
-    render_master_bus_with_progress, DspError, FinalizerReport, MasterBusRender, MasteringFlavor,
-    PipelineOptions, PreparedSession, SessionAnalysis, StereoSumMetrics, OFFLINE_LOOKAHEAD_MS,
+    render_master_bus_with_progress, BypassMode, DspError, FinalizerReport, MasterBusRender,
+    MasteringFlavor, PipelineOptions, PreparedSession, SessionAnalysis, StereoSumMetrics,
+    OFFLINE_LOOKAHEAD_MS,
 };
 use crate::ingest::{
     MultitrackChunkReader, MultitrackSession, PreservedRiffChunk, SessionMetadata, SessionProbe,
@@ -162,7 +164,7 @@ impl ExportSessionContext {
 /// Runtime options controlling [`export_session`] and [`export_prepared_session`].
 #[derive(Clone, Default)]
 pub struct ExportOptions {
-    pub bypass: bool,
+    pub bypass: BypassMode,
     pub date_override: Option<String>,
     pub progress: Option<ProgressCallback>,
 }
@@ -453,8 +455,12 @@ fn finish_export_from_bus(
             (l, r, 0)
         };
 
-        let (pre_lufs, norm_gain_db) =
-            normalize_stereo_lufs(&mut norm_l, &mut norm_r, sr, config.export.target_lufs)?;
+        let (pre_lufs, norm_gain_db) = if options.bypass == BypassMode::Raw {
+            let pre_lufs = measure_stereo_lufs(&norm_l, &norm_r, sr)?;
+            (pre_lufs, 0.0)
+        } else {
+            normalize_stereo_lufs(&mut norm_l, &mut norm_r, sr, config.export.target_lufs)?
+        };
 
         let mut base_opt = Some((norm_l, norm_r));
         let ceiling_count = ceilings.len();
@@ -487,11 +493,13 @@ fn finish_export_from_bus(
     }
 
     // 2. Build metadata & procedural 500x500 PNG cover art from the finalized non-WAV master.
-    let export_meta = build_export_metadata(
+    let label = metadata::ExportLabel::new(config, options.bypass);
+    let export_meta = metadata::metadata_for_label(
         &ctx.session_name,
         &ctx.metadata,
         config,
         options.date_override.as_deref(),
+        label,
     );
     let cover_format = formats
         .iter()
@@ -506,11 +514,10 @@ fn finish_export_from_bus(
             let trim = config.export.should_trim_silence(fmt);
             let ceiling_key = (config.export.true_peak_ceiling_for(fmt) * 100.0).round() as i32;
             let master = &limited_masters[&(trim, ceiling_key)];
-            Some(Arc::from(render_cover_png(
+            Some(Arc::from(cover::cover_for_label(
                 &master.left,
                 &master.right,
-                config.flavor_engine,
-                config.export.target_lufs,
+                label,
             )?))
         } else {
             None
@@ -537,11 +544,10 @@ fn finish_export_from_bus(
             let trim = config.export.should_trim_silence(fmt);
             let ceiling_key = (config.export.true_peak_ceiling_for(fmt) * 100.0).round() as i32;
             let master = Arc::clone(&limited_masters[&(trim, ceiling_key)]);
-            let filename = build_output_filename(
+            let filename = metadata::filename_for_label(
                 &export_meta.date,
                 &ctx.session_name,
-                config.flavor_engine,
-                config.export.target_lufs,
+                label,
                 fmt,
                 disambiguate_mp3,
             );

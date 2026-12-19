@@ -162,16 +162,17 @@ To support `< 250 ms` startup in `roughcut-ui` and `> 15 min` streaming playback
 
 ### 3.1 Single-Pass Multi-Target Pipeline & Dual True-Peak Ceiling Architecture
 
-`docs/SPECS.md` §4 requires simultaneous rendering (e.g., `--out wav,flac,mp3-hq,aac`) normalized to **`-14.0 LUFS` integrated** with format-aware True-Peak ceilings per **ITU-R BS.1770-4**:
+FLAVOR and MATCH target the configured integrated loudness (default **`-14.0 LUFS`**). RAW retains the preconditioned stem sum at unity bus gain. All three use the format-specific true-peak ceilings in `SPECS.md` §4.
 
 * **`-1.0 dBTP`** for lossless formats (`wav`, `flac`)
 * **`-1.5 dBTP`** for lossy formats (`mp3-hq`, `mp3-chat`, `mp3-light`, `aac`)
 
 ```mermaid
 flowchart TD
-    SUM["Pass 2 Stereo Master Bus (Post-Flavor, Post-TONE, Post-WIDTH)"] --> TRIM_SIL["Optional --trim-silence (-55 dBFS, 1.0s pre-roll, 100ms raised-cosine fade)"]
+    SUM["Selected stereo bus (FLAVOR, MATCH or RAW)"] --> TRIM_SIL["Optional --trim-silence (-55 dBFS, 1.0s pre-roll, 100ms raised-cosine fade)"]
     TRIM_SIL --> LUFS["Pass 2 Integrated Loudness Scan (ebur128 Mode::I)"]
-    LUFS --> GAIN["Apply Exact Loudness Gain G_norm = 10^((-14.0 - L_post)/20)"]
+    LUFS -->|FLAVOR or MATCH| GAIN["Apply bounded normalization gain"]
+    LUFS -->|RAW, 0 dB normalization gain| TP_DET
     GAIN --> TP_DET["4x Oversampled ITU-R BS.1770-4 True-Peak Detector Envelope e_TP[n]"]
     TP_DET --> LIM_LOSSLESS["Lossless Limiter Gain Envelope (-1.0 dBTP Ceiling)"]
     TP_DET --> LIM_LOSSY["Lossy Limiter Gain Envelope (-1.5 dBTP Ceiling)"]
@@ -181,12 +182,11 @@ flowchart TD
     LIM_LOSSY --> AAC["LC-AAC .m4a (256 kbps VBR) + MP4 ilst"]
 ```
 
-**Why this guarantees single-pass efficiency and exact `-14.0 LUFS` compliance:**
-1. The expensive multitrack pre-conditioning, summing, 2x-oversampled Flavor non-linearities, Tilt EQ, and LR4 M/S crossover run **once** into the master stereo buffer (`~229 MB` RAM for a 10-minute stereo 48 kHz `f32` session, or streamed in two fast passes over chunks).
-2. During that single DSP pass, `ebur128::EbuR128::new(2, sample_rate, Mode::I)` accumulates the exact post-Flavor integrated loudness $L_{\text{post}}$.
-3. The linear normalization factor $G_{\text{norm}} = \mathrm{clamp}(10^{(-14.0 - L_{\text{post}})/20.0}, 0.25, 7.94)$ (clamped to `[-12.0 dB, +18.0 dB]` to prevent amplifying dead noise) brings the program to exact `-14.0 LUFS`.
-4. The **4x-oversampled ITU-R BS.1770-4 True-Peak lookahead detector** (5.0 ms lookahead, 4-phase 12-tap FIR polyphase filter) computes the instantaneous inter-sample peak envelope $e_{\text{TP}}[n]$ **once**.
-5. From $e_{\text{TP}}[n]$, two lightweight gain-reduction envelopes $g_{-1.0}[n]$ and $g_{-1.5}[n]$ are computed (if both lossless and lossy targets are active) and dispatched concurrently across all requested encoders via `rayon::scope`.
+**Sharing work across output formats**
+
+1. Render the selected stereo bus once. For FLAVOR, run the selected mastering chain. MATCH measures the wet bus and adjusts the dry sum to its integrated loudness. RAW takes the preconditioned dry sum directly, skipping per-channel flavor stages, master calibration, flavor processing and master macros.
+2. Group outputs by silence trimming policy. Measure each group's integrated loudness after optional trimming. FLAVOR and MATCH apply the configured target minus measured LUFS, bounded to `−12…+18 dB` for finite measurements. RAW records the measurement and applies `0 dB` normalization gain.
+3. Limit once per distinct combination of trim policy and ceiling. Encoders with the same settings share the finalized master. The gain bounds and limiter can move the measured result away from the target. Use the finalizer report to check actual loudness and true peak.
 
 ### 3.2 Encoder Verification & Format Implementation Details
 
@@ -292,9 +292,10 @@ $$
   * For marathon jams `> 15 min`, the Disk Streamer Thread continues pre-fetching ahead of the playhead into `rtrb::Producer<f32>` (capacity ~8 s per active stem) while the `cpal` callback pops from `rtrb::Consumer<f32>` wait-free.
 * **`PLAYER` ↔ `MASTER` `ModeCrossfader` & Filter State Hygiene:**
   * In `PLAYER` mode, per-track `TRIM`, `35 Hz` Subsonic SVF (`f64`), `TAME`, and `PAN`/`M`/`S` feed the stereo sum directly into **Safety `TruePeakLimiter` (`-1.0 dBTP`, `1.5 ms` lookahead)** → **`monitor_gain_db` (`-48.0..+12.0 dB`)**, skipping per-channel saturation, Auto-Calibrate, 2x-OS Master Flavor, `TONE`, and `WIDTH`.
-  * Mode switching uses an `AtomicU8` target in `Arc<AudioSharedParams>` and a dedicated **`15 ms` equal-power `ModeCrossfader`** (separate from `LoudnessMatchedBypass`) on the live `PreviewDspGraph`.
-  * **Filter state continuity:** On `PLAYER` → `MASTER`, all skipped Flavor, `TONE`, `WIDTH`, and 2x-OS IIR/SVF stages call `.reset()` on the audio thread immediately before starting the `15 ms` crossfade. On `MASTER` → `PLAYER`, `MASTER` stages continue running for the full `15 ms` fade-out before being skipped; rapid reversal back to `MASTER` mid-fade must *not* `.reset()` still-active stages.
-* **Level-Matched `A/B BYPASS` (`MASTER` mode only):** The callback maintains a running short-term power tracker (400 ms one-pole EMA on $L^2 + R^2$, gated at `-55 dBFS`) for both the dry pre-conditioned sum and the wet post-Flavor output, computing a smoothed match gain $G_{\text{AB}} = \sqrt{P_{\text{wet}} / \max(P_{\text{dry}}, 10^{-10})}$ so toggling `A/B BYPASS` compares harmonic/dynamic character at identical perceived loudness without clicks (15 ms equal-power crossfade).
+  * During playback, `ModeCrossfader` advances over 15 ms. Equal-power mixing of two identical signals would add about 3 dB halfway through the fade. PLAYER and settled RAW therefore pass the dry samples through once while the fade advances. During overlapping switches, `mix_with_raw` blends the equal-power result toward a linear mix using the current RAW contribution. Using the requested position alone would introduce a step.
+  * Reset skipped master stages on entry from steady PLAYER. Keep them active until a fade to PLAYER completes. Reversing a live fade retains filter history.
+  * **Cold start and resume:** Idle callbacks can be skipped. On the first fade-in frame at zero transport gain, settle the mode and use `LoudnessMatchedBypass::snap_to` in MASTER. This preserves the learned gain on an active branch. Reset the limiter if the path changed so its delay cannot replay the old mix. The 8 ms transport fade alone cannot hide a 15 ms bypass transition.
+* **MASTER A/B switch:** Track dry and wet stereo power (`L² + R²`) with a 400 ms exponential moving average. When both powers reach the `−55 dBFS` gate, smooth the target `clamp(sqrt(P_wet / P_dry), 0.0625, 16)` over 20 ms. Otherwise hold the gain. Keep tracking in RAW. MATCH and RAW use a linear dry gain ramp because they share the same samples. FLAVOR transitions use an equal-power fade. The safety limiter follows the switch in every mode.
 
 ### 4.2 Selective 2x Polyphase IIR Half-Band Oversampling (HIIR / ChowDSP Style)
 

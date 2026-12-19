@@ -404,7 +404,7 @@ mod tests {
                     let in_r = (0.28 * (2.0 * f64::consts::PI * 330.0 * t).sin()
                         - 0.12 * (2.0 * f64::consts::PI * 2_200.0 * t).sin())
                         as f32;
-                    let (ol, or) = bus.process_stereo_frame(in_l, in_r, in_l, in_r, macros, false);
+                    let (ol, or) = bus.process_stereo_frame(in_l, in_r, in_l, in_r, macros, crate::dsp::BypassMode::Off);
                     assert!(
                         ol.is_finite() && or.is_finite(),
                         "{} @ {sr} Hz frame {i}: non-finite output ({ol}, {or})",

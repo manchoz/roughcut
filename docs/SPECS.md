@@ -97,7 +97,7 @@ Before entering the selected Master Flavor, an **Auto-Calibrate** gain stage sca
 
 ## 4. MULTI-FORMAT EXPORT & CHAT UTILITIES (`roughcut-core::export`)
 
-Supports simultaneous multi-target rendering in a single pass (e.g., `--out wav,mp3-hq,aac`), normalized to -14.0 LUFS integrated with **format-aware True-Peak ceilings**:
+Supports simultaneous multi-target rendering in a single pass (e.g., `--out wav,mp3-hq,aac`), with **format-aware True-Peak ceilings** in all modes. FLAVOR and MATCH default to -14.0 LUFS integrated. RAW skips normalization.
 
 * **-1.0 dBTP** for lossless targets (`wav`, `flac`).
 * **-1.5 dBTP** applied automatically prior to lossy encoding (`mp3`, `aac`) to prevent inter-sample clipping.
@@ -113,11 +113,11 @@ Supports simultaneous multi-target rendering in a single pass (e.g., `--out wav,
 
 ### Smart Export Features
 
-* **Filename Convention:** `<YYYY-MM-DD>_<session>_[<FLAVOR>]_-14LUFS.<ext>` written alongside source or into `./RoughCut/` subfolder (e.g., `2026-11-18_jam03_[SWISS-71]_-14LUFS.mp3`).
+* **Signal and filename:** Use one `ExportLabel` for filenames, generated comments and covers. FLAVOR retains the engine tag. MATCH uses `[MATCH]` and the configured LUFS target. RAW uses `[RAW]` with no target. Preserve the date, session name and any MP3 profile suffix. `--preview-wav` uses an explicit path and conflicts with `--out`.
 * **`--trim-silence`:** Trims leading/trailing silence below -55.0 dBFS leaving 1.0 s pre-roll and 100 ms fade-in/out (enabled by default for lossy chat exports, disabled by default for archival `wav`).
 * **`--max-size <MB>`:** Dynamically computes target bitrate for lossy outputs to stay strictly under messenger file-size limits (e.g., 95 MB).
-* **Metadata & Procedural Cover Art:** Writes ID3v2/MP4/Vorbis tags (title, artist, BPM from `acid`, date, Flavor label + DSP parameters) and embeds a generated 500×500 px PNG waveform + Flavor badge cover.
-* **Long-Session (`> 15 min`) Streaming Export:** When exporting streaming-only sessions without full multitrack RAM residency, `roughcut-core::export` streams multitrack stems chunk-by-chunk through Pass 1 and Pass 2 while buffering only the rendered stereo `f32` master in RAM (~11.5 MB/min at 48 kHz), preserving single-pass LUFS normalization, `--trim-silence`, format-aware True-Peak limiting, cover art, and multi-target encoding.
+* **Metadata and cover art:** Preserve the user comment prefix. Append the flavor and macro settings for FLAVOR or the mode label alone for MATCH and RAW. Generate the 500 × 500 PNG from the finalized first non-WAV master. Omit the LUFS badge for RAW.
+* **Long-Session (`> 15 min`) Streaming Export:** When exporting streaming-only sessions without full multitrack RAM residency, `roughcut-core::export` streams multitrack stems chunk-by-chunk through Pass 1 and Pass 2 while buffering only the rendered stereo `f32` master in RAM (~11.5 MB/min at 48 kHz), preserving mode-specific loudness handling, `--trim-silence`, format-aware True-Peak limiting, cover art, and multi-target encoding.
 
 ---
 
@@ -159,18 +159,20 @@ Managed via `directories` in OS-standard config paths (`~/.config/roughcut/` on 
     * *Left Collapsible `STEMS` Drawer:* Per-track mini level meter, `M` (Mute), `S` (Solo), **`TAME`** toggle with amber LED, `PAN` knob, `TRIM` knob + dB readout.
     * *Top Bar:* `[STEMS]`, `[OPEN ▾]`, `Rough/Cut` branding, `PLAYER | MASTER` toggle, **Setup Profile** dropdown (`+` save), and 5 hardware-style **Flavor** radio buttons (`SWISS 71`, `TUBE 60`, `BRIT 70`, `US 2520`, `VCA BUS`).
     * *Center:* **Dual-layer Waveform Overview** (raw grey envelope vs processed Flavor-colored envelope) with playhead scrub, loop selection, and 3 clickable energy-peak markers.
-    * *Bottom Bar:* 4 rotary knobs (`DRIVE`, `GLUE`, `TONE`, `WIDTH`), **Gain Reduction (GR) VU Meter** (300 ms VU ballistics), level-matched **`A/B BYPASS`**, quick format toggle chips (`[WAV]`, `[FLAC]`, `[MP3-320]`, `[MP3-CHAT]`, `[AAC]`), and one-click **`[ RENDER ]`** (disabled with `Analyzing…` status until Pass 1 completes).
-    * Switching `PLAYER` ↔ `MASTER` executes a click-free `15 ms` equal-power `ModeCrossfader` transition (resetting skipped IIR/SVF/2x-OS states on `PLAYER` → `MASTER`) without reloading stems or losing mixer state; entering `MASTER` before Pass 1 completes runs at neutral `0.0 dB` Auto-Calibrate and ramps (`~300 ms`) once `SessionAnalysis` finishes.
+    * *Bottom Bar:* 4 rotary knobs (`DRIVE`, `GLUE`, `TONE`, `WIDTH`), **Gain Reduction (GR) VU Meter** (300 ms VU ballistics), **`MATCH | FLAVOR | RAW`** switch with live limiter telemetry in all positions, quick format toggle chips (`[WAV]`, `[FLAC]`, `[MP3-320]`, `[MP3-CHAT]`, `[AAC]`), and one-click **`[ RENDER ]`** (disabled with `Analyzing…` status until Pass 1 completes).
+    * During playback, `ModeCrossfader` transitions between PLAYER and MASTER over 15 ms. PLAYER and settled RAW share one dry signal. At a silent start or resume, select the requested path before the first sample. See `FEASIBILITY.md` §4 for overlapping transitions and filter state. Entering MASTER before Pass 1 completes starts with neutral Auto-Calibrate and ramps over approximately 300 ms once analysis finishes.
+    * In MATCH and RAW, display zero flavor gain reduction. The limiter follows the switch, so its LED and numeric reading remain live. The waveform RAW outline is a separate display setting.
 * **Mode-Scoped Keyboard Shortcuts (suppressed when text input has focus):**
   * *Global:* `Space` (Play/Pause), `L` (Loop), `←`/`→` (`5 s` seek), `Shift+←`/`→` (`15 s` seek), `⌘O`/`Ctrl+O` (Open), `⌘S`/`Ctrl+S` (Save Session).
   * *`PLAYER` only:* `1..8` (Mute track), `Shift+1..8` (Solo track).
-  * *`MASTER` only:* `1..5` (Select Flavor), `B` (`A/B BYPASS`).
-* **Export UX:** Clicking `[ RENDER ]` exports directly to the configured output directory without a Save dialog, transitioning to **`DONE — REVEAL`** (opens OS file manager with files selected) plus a one-click clipboard file copy action.
+  * *`MASTER` only:* `1..5` (Select Flavor), `B` (MATCH / FLAVOR), `Shift+B` (RAW / FLAVOR).
+* **Export completion:** Capture the selected bypass mode at render start. Changing it clears completed, failed and solo-confirmation states while leaving an active render running. Discard events from obsolete export generations. For a current completion, compare the captured mode with the selection at completion. A match permits the normal success or error state, including after switching away and back. A mismatch returns the control to idle and reports the original mode and outcome in a notification. Keep the files and withhold Reveal and Copy for the other mode.
 
 ### `roughcut-cli` (`roughcut`)
 
 * Exposes full core functionality headlessly:
-  `roughcut <input_path> [--setup <name>] [--flavor <swiss-71|tube-60|brit-70|us-2520|vca-bus>] [--drive <0..1>] [--glue <0..1>] [--tone <-1..1>] [--width <0..2>] [--out <formats>] [--max-size <MB>] [--trim-silence]`
+  `roughcut <input_path> [--setup <name>] [--flavor <swiss-71|tube-60|brit-70|us-2520|vca-bus>] [--drive <0..1>] [--glue <0..1>] [--tone <-1..1>] [--width <0..2>] [--bypass[=matched|raw]] [--out <formats>] [--max-size <MB>] [--trim-silence]`
+* Omission selects FLAVOR. Bare `--bypass` selects MATCH without consuming the positional input. Explicit values require `=`. See [dry reference examples](USAGE.md#match-and-raw-dry-references).
 * Utility flags: `--init-config`, `--inspect` (prints metadata, `acid` BPM, active `.tp7/`/`wv` channels, LUFS, Crest Factor), `--save-session`.
 
 ---

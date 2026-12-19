@@ -1,8 +1,47 @@
 //! Export metadata resolution and filename formatting (`docs/SPECS.md` §4).
 
 use crate::config::{ExportFormat, FlavorEngine, MacroSettings, ResolvedConfig};
+use crate::dsp::BypassMode;
 use crate::ingest::SessionMetadata;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Describes the signal actually exported, shared by filenames, tags and cover art.
+#[derive(Clone, Copy)]
+pub(super) enum ExportLabel {
+    Flavor(FlavorEngine, f32),
+    Match(f32),
+    Raw,
+}
+
+impl ExportLabel {
+    pub(super) fn new(config: &ResolvedConfig, bypass: BypassMode) -> Self {
+        match bypass {
+            BypassMode::Off => Self::Flavor(config.flavor_engine, config.export.target_lufs),
+            BypassMode::Matched => Self::Match(config.export.target_lufs),
+            BypassMode::Raw => Self::Raw,
+        }
+    }
+
+    pub(super) fn display_name(self) -> &'static str {
+        match self {
+            Self::Flavor(engine, _) => engine.display_name(),
+            Self::Match(_) => "MATCH",
+            Self::Raw => "RAW",
+        }
+    }
+
+    pub(super) fn lufs_label(self, separator: &str) -> Option<String> {
+        let target = match self {
+            Self::Flavor(_, target) | Self::Match(target) => target,
+            Self::Raw => return None,
+        };
+        Some(if (target - target.round()).abs() < 0.05 {
+            format!("{}{separator}LUFS", target.round() as i32)
+        } else {
+            format!("{target:.1}{separator}LUFS")
+        })
+    }
+}
 
 /// Resolved metadata tags shared across all export formats.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +66,22 @@ pub fn build_export_metadata(
     resolved: &ResolvedConfig,
     date_override: Option<&str>,
 ) -> ExportMetadata {
+    metadata_for_label(
+        session_name,
+        session_meta,
+        resolved,
+        date_override,
+        ExportLabel::new(resolved, BypassMode::Off),
+    )
+}
+
+pub(super) fn metadata_for_label(
+    session_name: &str,
+    session_meta: &SessionMetadata,
+    resolved: &ResolvedConfig,
+    date_override: Option<&str>,
+    label: ExportLabel,
+) -> ExportMetadata {
     let title = resolved
         .metadata
         .title
@@ -50,15 +105,18 @@ pub fn build_export_metadata(
         })
         .unwrap_or_else(today_utc_iso_date);
 
-    let flavor_label = resolved.flavor_engine.display_name().to_owned();
-    let dsp_summary = format!(
-        "Rough/Cut [{}] DRIVE={:.2} GLUE={:.2} TONE={:+.2} WIDTH={:.2}",
-        flavor_label,
-        resolved.macros.drive,
-        resolved.macros.glue,
-        resolved.macros.tone,
-        resolved.macros.width
-    );
+    let flavor_label = label.display_name().to_owned();
+    let dsp_summary = match label {
+        ExportLabel::Flavor(..) => format!(
+            "Rough/Cut [{}] DRIVE={:.2} GLUE={:.2} TONE={:+.2} WIDTH={:.2}",
+            flavor_label,
+            resolved.macros.drive,
+            resolved.macros.glue,
+            resolved.macros.tone,
+            resolved.macros.width
+        ),
+        ExportLabel::Match(_) | ExportLabel::Raw => format!("Rough/Cut [{flavor_label}]"),
+    };
     let comment = match resolved
         .metadata
         .comment_prefix
@@ -124,12 +182,28 @@ pub fn build_output_filename(
     format: ExportFormat,
     disambiguate_mp3: bool,
 ) -> String {
+    filename_for_label(
+        date,
+        session_name,
+        ExportLabel::Flavor(flavor_engine, target_lufs),
+        format,
+        disambiguate_mp3,
+    )
+}
+
+pub(super) fn filename_for_label(
+    date: &str,
+    session_name: &str,
+    label: ExportLabel,
+    format: ExportFormat,
+    disambiguate_mp3: bool,
+) -> String {
     let clean_session = sanitize_filename_component(session_name);
-    let lufs_str = if (target_lufs - target_lufs.round()).abs() < 0.05 {
-        format!("{}LUFS", target_lufs.round() as i32)
-    } else {
-        format!("{target_lufs:.1}LUFS")
+    let tag = match label {
+        ExportLabel::Flavor(engine, _) => engine.filename_tag(),
+        _ => label.display_name(),
     };
+    let lufs_suffix = label.lufs_label("").map(|s| format!("_{s}")).unwrap_or_default();
     let mp3_suffix = if disambiguate_mp3 {
         match format {
             ExportFormat::Mp3Hq => "_hq",
@@ -141,8 +215,7 @@ pub fn build_output_filename(
         ""
     };
     format!(
-        "{date}_{clean_session}_[{}]_{lufs_str}{mp3_suffix}.{}",
-        flavor_engine.filename_tag(),
+        "{date}_{clean_session}_[{tag}]{lufs_suffix}{mp3_suffix}.{}",
         format.extension()
     )
 }

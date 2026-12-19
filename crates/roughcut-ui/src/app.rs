@@ -22,11 +22,11 @@ use crate::widgets::{
     draw_ab_bypass_switch, draw_empty_oscilloscope_grid, draw_flavor_toggle_pill,
     draw_gr_vu_meter, draw_hardware_menu_button, draw_metallic_render_button,
     draw_stem_horizontal_stereo_meter, draw_waveform_overview, RotaryKnob, VuMeterInput,
-    WaveformAction, WaveformViewProps,
+    WaveformAction, WaveformViewProps, AB_SWITCH_HEIGHT,
 };
 use crate::workers::{WorkerEvent, WorkerManager, CALIBRATION_DEBOUNCE_MS};
 use roughcut_core::config::{ConfigStore, ExportFormat, FlavorEngine};
-use roughcut_core::dsp::flavor_engine_index;
+use roughcut_core::dsp::{flavor_engine_index, BypassMode};
 use roughcut_core::progress::{ProgressEvent, ProgressStage};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -568,6 +568,43 @@ impl RoughCutApp {
         );
     }
 
+    fn set_bypass_mode(&mut self, mode: BypassMode) {
+        if self.state.bypass == mode {
+            return;
+        }
+        self.state.bypass = mode;
+        self.audio_engine.shared().set_bypass(mode);
+        self.reset_done_export_state();
+    }
+
+    fn finish_export(
+        &mut self,
+        bypass: BypassMode,
+        result: Result<roughcut_core::export::ExportReport, String>,
+    ) {
+        if bypass != self.state.bypass {
+            // Keep the completed files, but don't offer them as the current mix.
+            self.state.export_state = ExportUiState::Idle;
+            let mode = match bypass {
+                BypassMode::Off => "FLAVOR",
+                BypassMode::Matched => "MATCH",
+                BypassMode::Raw => "RAW",
+            };
+            self.state.status_toast = Some(match result {
+                Ok(_) => (format!("{mode} export complete"), false),
+                Err(err) => (format!("{mode} export failed: {err}"), true),
+            });
+            return;
+        }
+        self.state.export_state = match result {
+            Ok(report) => ExportUiState::Done(report),
+            Err(err) => {
+                self.state.status_toast = Some((format!("Export failed: {err}"), true));
+                ExportUiState::Failed(err)
+            }
+        };
+    }
+
     fn reset_done_export_state(&mut self) {
         if matches!(
             self.state.export_state,
@@ -976,15 +1013,9 @@ impl RoughCutApp {
                 WorkerEvent::ExportProgress { event, .. } => {
                     self.state.export_state = ExportUiState::Rendering(event);
                 }
-                WorkerEvent::ExportFinished { result, .. } => match result {
-                    Ok(report) => {
-                        self.state.export_state = ExportUiState::Done(report);
-                    }
-                    Err(err) => {
-                        self.state.export_state = ExportUiState::Failed(err.clone());
-                        self.state.status_toast = Some((format!("Export failed: {err}"), true));
-                    }
-                },
+                WorkerEvent::ExportFinished { bypass, result, .. } => {
+                    self.finish_export(bypass, result);
+                }
             }
         }
     }
@@ -1068,7 +1099,8 @@ impl RoughCutApp {
             open_pressed,
             save_pressed,
             space_pressed,
-            bypass_pressed,
+            b_pressed,
+            shift_b_pressed,
             loop_pressed,
             seek_delta_sec,
             digit_key,
@@ -1080,7 +1112,8 @@ impl RoughCutApp {
             let open_pressed = cmd && i.key_pressed(egui::Key::O);
             let save_pressed = cmd && i.key_pressed(egui::Key::S);
             let space_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::Space);
-            let bypass_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::B);
+            let b_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::B);
+            let shift_b_pressed = !any_non_shift && shift && i.key_pressed(egui::Key::B);
             let loop_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::L);
 
             let seek_step = if shift { 15.0_f64 } else { 5.0_f64 };
@@ -1116,7 +1149,8 @@ impl RoughCutApp {
                 open_pressed,
                 save_pressed,
                 space_pressed,
-                bypass_pressed,
+                b_pressed,
+                shift_b_pressed,
                 loop_pressed,
                 seek_delta_sec,
                 digit_key,
@@ -1176,10 +1210,18 @@ impl RoughCutApp {
                 }
             }
         } else {
-            // `MASTER` only: `B` toggles A/B Bypass, `Num1..Num5` selects Flavor.
-            if bypass_pressed && self.state.session.is_some() {
-                self.state.bypass = !self.state.bypass;
-                self.audio_engine.shared().set_bypass(self.state.bypass);
+            // `MASTER` only: `B` toggles `MATCH`/`FLAVOR`, `Shift+B` toggles `RAW`/`FLAVOR`, `Num1..Num5` selects Flavor.
+            if self.state.session.is_some() && (b_pressed || shift_b_pressed) {
+                let target = if shift_b_pressed {
+                    BypassMode::Raw
+                } else {
+                    BypassMode::Matched
+                };
+                self.set_bypass_mode(if self.state.bypass == target {
+                    BypassMode::Off
+                } else {
+                    target
+                });
             }
             if let Some((idx, false)) = digit_key {
                 let engine = match idx {
@@ -2965,7 +3007,7 @@ impl RoughCutApp {
                                 s.metadata.cue_markers.as_slice()
                             }),
                         accent,
-                        bypassed: self.state.bypass,
+                        bypassed: self.state.bypass.is_bypassed(),
                         show_raw_outline: self.show_raw_outline,
                     };
                     wave_actions = draw_waveform_overview(ui, props);
@@ -3175,7 +3217,7 @@ impl RoughCutApp {
                         toggle_info = true;
                     }
 
-                    let raw_active = self.show_raw_outline && !self.state.bypass;
+                    let raw_active = self.show_raw_outline && !self.state.bypass.is_bypassed();
                     let raw_resp = draw_pill_badge(
                         ui,
                         "RAW",
@@ -3442,7 +3484,7 @@ impl RoughCutApp {
                                         out_peak_r: telemetry.out_peak_r,
                                         ceiling_dbtp: self.state.active_preview_ceiling_dbtp(),
                                         accent,
-                                        bypassed: self.state.bypass,
+                                        bypass_mode: self.state.bypass,
                                     },
                                 );
 
@@ -3468,15 +3510,17 @@ impl RoughCutApp {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                let stack_h = 30.0 + 12.0 + 22.0 + 12.0 + 40.0;
+                                let stack_h = AB_SWITCH_HEIGHT + 12.0 + 22.0 + 12.0 + 40.0;
                                 ui.add_space(((deck_h - stack_h) * 0.5).max(0.0));
 
-                                let bypass_resp = draw_ab_bypass_switch(ui, &mut self.state.bypass)
-                                    .on_hover_text(
-                                        "Level-matched bypass comparing wet bus vs dry sum (B)",
-                                    );
+                                let mut bypass = self.state.bypass;
+                                let bypass_resp =
+                                    draw_ab_bypass_switch(ui, &mut bypass, accent)
+                                        .on_hover_text(
+                                            "A/B monitor: MATCH (B) | FLAVOR | RAW (Shift+B) — click, drag, or double-click to reset",
+                                        );
                                 if bypass_resp.changed() {
-                                    self.audio_engine.shared().set_bypass(self.state.bypass);
+                                    self.set_bypass_mode(bypass);
                                 }
 
                                 ui.add_space(12.0);
@@ -4481,7 +4525,7 @@ mod tests {
         assert!(!min_output.shapes.is_empty());
 
         // Exercise bypassed and looped Option 1 waveform frames.
-        app.state.bypass = true;
+        app.state.bypass = BypassMode::Matched;
         app.toggle_loop(48_000 * 10);
         let _ = ctx.run(input, |ctx| {
             app.update_ui(ctx);
@@ -4881,6 +4925,70 @@ mod tests {
     }
 
     #[test]
+    fn bypass_changes_clear_stale_exports_and_preserve_active_renders() {
+        use roughcut_core::dsp::{SessionAnalysis, StereoSumMetrics};
+        use roughcut_core::export::ExportReport;
+
+        let dir = std::env::temp_dir().join(format!("roughcut_bypass_test_{}", std::process::id()));
+        let store = ConfigStore::resolve(Some(&dir)).expect("config store");
+        let mut app = RoughCutApp::new_for_test(store, FileOpenHub::new_with_cli_arg(None));
+        let report = ExportReport {
+            output_dir: dir.clone(),
+            artifacts: Vec::new(),
+            analysis: SessionAnalysis {
+                stems: Vec::new(),
+                raw_sum_lufs: -14.0,
+                raw_sum_rms_dbfs: -14.0,
+                raw_sum_peak_dbfs: -1.0,
+                raw_sum_crest_factor_db: 13.0,
+                top_energy_timestamps_sec: Vec::new(),
+            },
+            sum_metrics: StereoSumMetrics {
+                integrated_lufs: -14.0,
+                gated_rms_dbfs: -14.0,
+                peak_dbfs: -1.0,
+                crest_factor_db: 13.0,
+            },
+            auto_calibrate_gain_db: 0.0,
+            max_flavor_gr_db: 0.0,
+            avg_flavor_gr_db: 0.0,
+        };
+        app.finish_export(BypassMode::Off, Ok(report.clone()));
+        app.set_bypass_mode(BypassMode::Off);
+        assert!(matches!(app.state.export_state, ExportUiState::Done(_)));
+        app.set_bypass_mode(BypassMode::Raw);
+        assert!(matches!(app.state.export_state, ExportUiState::Idle));
+
+        app.state.export_state = ExportUiState::Failed("stale error".to_owned());
+        app.set_bypass_mode(BypassMode::Matched);
+        assert!(matches!(app.state.export_state, ExportUiState::Idle));
+
+        app.state.export_state = ExportUiState::Rendering(ProgressEvent::indeterminate(
+            ProgressStage::Precondition,
+            "Rendering",
+        ));
+        app.set_bypass_mode(BypassMode::Off);
+        assert!(matches!(app.state.export_state, ExportUiState::Rendering(_)));
+        app.finish_export(BypassMode::Matched, Ok(report.clone()));
+        assert!(matches!(app.state.export_state, ExportUiState::Idle));
+        assert_eq!(app.state.status_toast, Some(("MATCH export complete".to_owned(), false)));
+
+        app.state.export_state = ExportUiState::Rendering(ProgressEvent::indeterminate(
+            ProgressStage::Precondition,
+            "Rendering",
+        ));
+        app.set_bypass_mode(BypassMode::Raw);
+        app.set_bypass_mode(BypassMode::Off);
+        app.finish_export(BypassMode::Off, Ok(report));
+        assert!(matches!(app.state.export_state, ExportUiState::Done(_)));
+
+        app.finish_export(BypassMode::Raw, Err("disk full".to_owned()));
+        assert!(matches!(app.state.export_state, ExportUiState::Idle));
+        assert_eq!(app.state.status_toast, Some(("RAW export failed: disk full".to_owned(), true)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mode_scoped_shortcuts_isolate_player_and_master() {
         use roughcut_core::config::UiMode;
         use roughcut_core::ingest::{SessionMetadata, SessionProbe, SourceKind, TrackProbe};
@@ -4953,7 +5061,11 @@ mod tests {
         inp.events.push(key_event(egui::Key::B, false));
         let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
         assert!(app.state.session.as_ref().unwrap().tracks[0].mute);
-        assert!(!app.state.bypass, "`B` must be ignored in PLAYER mode");
+        assert_eq!(
+            app.state.bypass,
+            BypassMode::Off,
+            "`B` must be ignored in PLAYER mode"
+        );
         assert!(app.workers.is_calibration_pending(), "PLAYER mute must schedule calibration");
         assert!(matches!(app.state.export_state, ExportUiState::Idle), "PLAYER mute must reset Done export badge");
 
@@ -4970,17 +5082,60 @@ mod tests {
             },
         });
         inp.events.push(key_event(egui::Key::Num1, true));
+        inp.events.push(key_event(egui::Key::B, true));
         let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
         assert!(app.state.session.as_ref().unwrap().tracks[0].solo);
+        assert_eq!(
+            app.state.bypass,
+            BypassMode::Off,
+            "`Shift+B` must be ignored in PLAYER mode"
+        );
 
-        // In MASTER: `Num2` selects Tube60 and `B` toggles bypass without muting track 1.
+        // In MASTER: `Num2` selects Tube60 and `B` toggles Off <-> Matched without muting track 1.
         app.set_ui_mode(&ctx, UiMode::Master);
         let mut inp = egui::RawInput::default();
         inp.events.push(key_event(egui::Key::Num2, false));
         inp.events.push(key_event(egui::Key::B, false));
         let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
         assert_eq!(app.state.flavor_engine, FlavorEngine::Tube60);
-        assert!(app.state.bypass);
+        assert_eq!(app.state.bypass, BypassMode::Matched);
+
+        // `Shift+B` switches Matched -> Raw.
+        let mut tracks = std::array::from_fn(|_| Default::default());
+        app.state.export_state = ExportUiState::Failed("stale error".to_owned());
+        let mut inp = egui::RawInput::default();
+        inp.modifiers.shift = true;
+        inp.events.push(key_event(egui::Key::B, true));
+        let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+        assert_eq!(app.state.bypass, BypassMode::Raw);
+        assert_eq!(app.audio_engine.shared().read_into(&mut tracks).bypass, BypassMode::Raw);
+        assert!(matches!(app.state.export_state, ExportUiState::Idle));
+
+        // `B` switches Raw -> Matched.
+        let mut inp = egui::RawInput::default();
+        inp.events.push(key_event(egui::Key::B, false));
+        let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+        assert_eq!(app.state.bypass, BypassMode::Matched);
+        assert_eq!(app.audio_engine.shared().read_into(&mut tracks).bypass, BypassMode::Matched);
+
+        // `B` again toggles Matched -> Off.
+        let mut inp = egui::RawInput::default();
+        inp.events.push(key_event(egui::Key::B, false));
+        let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+        assert_eq!(app.state.bypass, BypassMode::Off);
+
+        // `Shift+B` toggles Off -> Raw -> Off.
+        let mut inp = egui::RawInput::default();
+        inp.modifiers.shift = true;
+        inp.events.push(key_event(egui::Key::B, true));
+        let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+        assert_eq!(app.state.bypass, BypassMode::Raw);
+
+        let mut inp = egui::RawInput::default();
+        inp.modifiers.shift = true;
+        inp.events.push(key_event(egui::Key::B, true));
+        let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+        assert_eq!(app.state.bypass, BypassMode::Off);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

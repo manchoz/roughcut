@@ -7,7 +7,7 @@ use roughcut_core::config::{
     UiMode,
 };
 use roughcut_core::dsp::{
-    LiveCalibrationTable, LiveTrackParams, SessionAnalysis, WaveformOverview,
+    BypassMode, LiveCalibrationTable, LiveTrackParams, SessionAnalysis, WaveformOverview,
 };
 use roughcut_core::export::ExportReport;
 use roughcut_core::ingest::{MultitrackSession, SessionProbe, SourceKind};
@@ -141,7 +141,7 @@ pub struct AppState {
     pub active_flavor_preset: Option<String>,
     pub active_setup: Option<String>,
     pub macros: MacroSettings,
-    pub bypass: bool,
+    pub bypass: BypassMode,
     pub monitor_gain_db: f32,
     pub auto_gain_target_dbfs: f32,
     pub subsonic_hpf_hz: f32,
@@ -184,7 +184,7 @@ impl AppState {
             flavor_engine,
             active_flavor_preset,
             macros,
-            bypass: false,
+            bypass: BypassMode::Off,
             monitor_gain_db: 0.0,
             auto_gain_target_dbfs: global_config.defaults.auto_gain_target_dbfs,
             subsonic_hpf_hz: global_config.defaults.subsonic_hpf_hz,

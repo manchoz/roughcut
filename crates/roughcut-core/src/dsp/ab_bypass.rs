@@ -5,7 +5,38 @@ use crate::dsp::primitives::{db_to_lin_f32, flush_subnormal, one_pole_coeff};
 use crate::dsp::DspError;
 use std::f64::consts::FRAC_PI_2;
 
-/// Zero-allocation real-time loudness-matched A/B bypass crossfader (`docs/FEASIBILITY.md` §4.1).
+/// Operating mode for the 3-way A/B bypass switch (`MATCH | FLAVOR | RAW`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum BypassMode {
+    /// Processed wet master bus (`FLAVOR`).
+    #[default]
+    Off = 0,
+    /// Loudness-matched dry bus (`MATCH`).
+    Matched = 1,
+    /// Unity-gain dry bus without loudness compensation (`RAW`).
+    Raw = 2,
+}
+
+impl BypassMode {
+    #[inline]
+    #[must_use]
+    pub const fn is_bypassed(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Matched,
+            2 => Self::Raw,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Zero-allocation real-time 3-way A/B bypass crossfader (`docs/FEASIBILITY.md` §4.1).
 #[derive(Debug, Clone)]
 pub struct LoudnessMatchedBypass {
     alpha_power: f64,
@@ -14,7 +45,10 @@ pub struct LoudnessMatchedBypass {
     p_dry: f64,
     p_wet: f64,
     g_ab: f64,
-    xfade: f64,
+    /// Equal-power blend position: `0.0` = wet (`FLAVOR`), `1.0` = dry (`MATCH`/`RAW`).
+    xfade_dry: f64,
+    /// Coherent linear dry gain blend: `0.0` = `g_ab` (`MATCH`), `1.0` = `1.0` (`RAW`).
+    xfade_raw: f64,
 }
 
 impl LoudnessMatchedBypass {
@@ -25,7 +59,7 @@ impl LoudnessMatchedBypass {
     const ACTIVE_POWER_GATE: f64 = 3.162_277_660_168_379_5e-6;
 
     #[must_use]
-    pub fn new(sample_rate: u32, initially_bypassed: bool) -> Self {
+    pub fn new(sample_rate: u32, initial_mode: BypassMode) -> Self {
         let fs = f64::from(sample_rate.max(1));
         Self {
             alpha_power: one_pole_coeff(Self::POWER_TAU_SEC, fs),
@@ -34,11 +68,20 @@ impl LoudnessMatchedBypass {
             p_dry: 0.0,
             p_wet: 0.0,
             g_ab: 1.0,
-            xfade: if initially_bypassed { 1.0 } else { 0.0 },
+            xfade_dry: if initial_mode.is_bypassed() {
+                1.0
+            } else {
+                0.0
+            },
+            xfade_raw: if initial_mode == BypassMode::Raw {
+                1.0
+            } else {
+                0.0
+            },
         }
     }
 
-    /// Updates dry/wet short-term power trackers and blends the loudness-matched output sample-by-sample.
+    /// Updates dry/wet short-term power trackers and blends the 3-way A/B output sample-by-sample.
     #[inline]
     pub fn process_stereo(
         &mut self,
@@ -46,7 +89,7 @@ impl LoudnessMatchedBypass {
         dry_r: f32,
         wet_l: f32,
         wet_r: f32,
-        bypassed: bool,
+        mode: BypassMode,
     ) -> (f32, f32) {
         let dl = f64::from(dry_l);
         let dr = f64::from(dry_r);
@@ -64,30 +107,54 @@ impl LoudnessMatchedBypass {
             self.g_ab = flush_subnormal(self.g_ab + self.alpha_gain * (target_gain - self.g_ab));
         }
 
-        let target_xfade = if bypassed { 1.0 } else { 0.0 };
-        if self.xfade < target_xfade {
-            self.xfade = (self.xfade + self.xfade_step).min(1.0);
-        } else if self.xfade > target_xfade {
-            self.xfade = (self.xfade - self.xfade_step).max(0.0);
+        // When dry weight is strictly zero, snap `xfade_raw` so `Off -> Raw` fades directly to
+        // unity dry without passing through `g_ab`.
+        if self.xfade_dry <= 0.0 && mode.is_bypassed() {
+            self.xfade_raw = if mode == BypassMode::Raw { 1.0 } else { 0.0 };
         }
 
-        let matched_dry_l = dl * self.g_ab;
-        let matched_dry_r = dr * self.g_ab;
+        let target_dry = if mode.is_bypassed() { 1.0 } else { 0.0 };
+        if self.xfade_dry < target_dry {
+            self.xfade_dry = (self.xfade_dry + self.xfade_step).min(1.0);
+        } else if self.xfade_dry > target_dry {
+            self.xfade_dry = (self.xfade_dry - self.xfade_step).max(0.0);
+        }
 
-        if self.xfade <= 0.0 {
+        // Hold `xfade_raw` when returning to `Off` so the fade back to wet stays on the active dry signal.
+        if mode.is_bypassed() {
+            let target_raw = if mode == BypassMode::Raw { 1.0 } else { 0.0 };
+            if self.xfade_raw < target_raw {
+                self.xfade_raw = (self.xfade_raw + self.xfade_step).min(1.0);
+            } else if self.xfade_raw > target_raw {
+                self.xfade_raw = (self.xfade_raw - self.xfade_step).max(0.0);
+            }
+        }
+
+        // Coherent linear gain ramp between phase-identical `MATCH` (`g_ab`) and `RAW` (`1.0`).
+        let dry_gain = self.g_ab + self.xfade_raw * (1.0 - self.g_ab);
+        let dry_out_l = dl * dry_gain;
+        let dry_out_r = dr * dry_gain;
+
+        if self.xfade_dry <= 0.0 {
             return (wet_l, wet_r);
         }
-        if self.xfade >= 1.0 {
-            return (matched_dry_l as f32, matched_dry_r as f32);
+        if self.xfade_dry >= 1.0 {
+            return (dry_out_l as f32, dry_out_r as f32);
         }
 
-        let theta = self.xfade * FRAC_PI_2;
+        let theta = self.xfade_dry * FRAC_PI_2;
         let w_wet = theta.cos();
         let w_dry = theta.sin();
         (
-            (w_wet * wl + w_dry * matched_dry_l) as f32,
-            (w_wet * wr + w_dry * matched_dry_r) as f32,
+            (w_wet * wl + w_dry * dry_out_l) as f32,
+            (w_wet * wr + w_dry * dry_out_r) as f32,
         )
+    }
+
+    /// Continuous RAW participation, including interrupted transitions to or from FLAVOR.
+    #[inline]
+    pub(super) fn raw_mix(&self) -> f64 {
+        self.xfade_dry * self.xfade_raw
     }
 
     #[inline]
@@ -96,11 +163,22 @@ impl LoudnessMatchedBypass {
         self.g_ab as f32
     }
 
-    pub fn reset(&mut self, bypassed: bool) {
+    pub fn reset(&mut self, mode: BypassMode) {
         self.p_dry = 0.0;
         self.p_wet = 0.0;
         self.g_ab = 1.0;
-        self.xfade = if bypassed { 1.0 } else { 0.0 };
+        self.snap_to(mode);
+    }
+
+    /// Settle a silent transport without losing the learned match gain.
+    /// Returns whether the audible path changed, so queued samples can be discarded.
+    pub(super) fn snap_to(&mut self, mode: BypassMode) -> bool {
+        let dry = if mode.is_bypassed() { 1.0 } else { 0.0 };
+        let raw = if mode == BypassMode::Raw { 1.0 } else { 0.0 };
+        let changed = self.xfade_dry != dry || (mode.is_bypassed() && self.xfade_raw != raw);
+        self.xfade_dry = dry;
+        self.xfade_raw = raw;
+        changed
     }
 }
 

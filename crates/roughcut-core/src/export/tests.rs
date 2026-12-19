@@ -563,7 +563,7 @@ fn multi_target_parallel_export_honors_lufs_ceilings_and_naming() {
         flavor.as_mut(),
         &resolved,
         &ExportOptions {
-            bypass: false,
+            bypass: BypassMode::Off,
             date_override: Some("2026-11-18".to_owned()),
             progress: Some(std::sync::Arc::new(move |ev| {
                 events_sink.lock().unwrap().push(ev);
@@ -651,6 +651,92 @@ fn extract_flac_picture_png(flac_bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn bypass_exports_preserve_all_three_masters_and_label_flac_tags() {
+    let dir = TempDirGuard::new("bypass_exports");
+    let session = synth_stereo_session(48_000, 1.0, dir.path().join("jam_03.wav"));
+    let store = crate::config::ConfigStore::from_dir(dir.path().join("cfg"));
+    let mut config = store
+        .resolve_effective(None, &RuntimeOverrides::default())
+        .expect("resolve export config");
+    config.flavor_engine = FlavorEngine::Swiss71;
+    config.export.formats = vec![ExportFormat::Flac];
+    config.export.embed_cover_art = true;
+    config.export.target_lufs = -14.0;
+    config.metadata.comment_prefix = Some("Live take".to_owned());
+
+    let mut originals = Vec::new();
+    for (bypass, suffix, badge) in [
+        (BypassMode::Off, "[SWISS-71]_-14LUFS", config.flavor_engine.display_name()),
+        (BypassMode::Matched, "[MATCH]_-14LUFS", "MATCH"),
+        (BypassMode::Raw, "[RAW]", "RAW"),
+    ] {
+        let mut flavor = create_flavor(config.flavor_engine);
+        let report = export_session(
+            &session,
+            flavor.as_mut(),
+            &config,
+            &ExportOptions {
+                bypass,
+                date_override: Some("2026-11-18".to_owned()),
+                progress: None,
+            },
+        )
+        .expect("export FLAC");
+        let artifact = &report.artifacts[0];
+        assert_eq!(
+            artifact.path,
+            report.output_dir.join(format!("2026-11-18_jam_03_{suffix}.flac"))
+        );
+        let bytes = fs::read(&artifact.path).unwrap();
+        let comment = format!("COMMENT=Live take | Rough/Cut [{badge}]");
+        assert!(bytes.windows(comment.len()).any(|w| w == comment.as_bytes()));
+        if bypass.is_bypassed() {
+            assert!(!bytes.windows(6).any(|w| w == b"DRIVE="));
+        }
+        if bypass == BypassMode::Raw {
+            assert_eq!(report.auto_calibrate_gain_db, 0.0);
+            assert_eq!(artifact.finalizer.norm_gain_db, 0.0);
+            assert!(artifact.finalizer.final_true_peak_dbtp <= -0.98);
+        }
+        let png = extract_flac_picture_png(&bytes);
+        let mut reader = png::Decoder::new(io::Cursor::new(png)).read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        reader.next_frame(&mut pixels).unwrap();
+        // Only a drawn LUFS chip has bright text above the waveform on the right.
+        let has_target = pixels
+            .chunks(500 * 4)
+            .take(100)
+            .any(|row| row[250 * 4..].iter().step_by(4).any(|&red| red > 128));
+        assert_eq!(has_target, bypass != BypassMode::Raw);
+        originals.push((artifact.path.clone(), bytes));
+    }
+    for (path, bytes) in originals {
+        assert!(fs::read(path).unwrap() == bytes, "earlier master overwritten");
+    }
+}
+
+#[test]
+fn bypass_labels_preserve_mp3_suffixes_and_only_show_applied_targets() {
+    use metadata::{filename_for_label, ExportLabel};
+    for (label, tag, chip) in [
+        (ExportLabel::Match(-13.5), "[MATCH]_-13.5LUFS", Some("-13.5 LUFS")),
+        (ExportLabel::Raw, "[RAW]", None),
+    ] {
+        assert_eq!(label.lufs_label(" ").as_deref(), chip);
+        for (format, suffix) in [
+            (ExportFormat::Mp3Hq, "hq"),
+            (ExportFormat::Mp3Chat, "chat"),
+            (ExportFormat::Mp3Light, "light"),
+        ] {
+            assert_eq!(
+                filename_for_label("2026-11-18", "jam", label, format, true),
+                format!("2026-11-18_jam_{tag}_{suffix}.mp3")
+            );
+        }
+    }
+}
+
+#[test]
 fn export_session_owned_matches_borrowed_and_cover_reflects_finalized_audio() {
     let dir = TempDirGuard::new("owned_and_cover");
     let borrowed_dir = dir.path().join("borrowed");
@@ -717,7 +803,7 @@ fn export_session_owned_matches_borrowed_and_cover_reflects_finalized_audio() {
     let cfg_owned = make_cfg(owned_dir);
 
     let opts = ExportOptions {
-        bypass: false,
+        bypass: BypassMode::Off,
         date_override: Some("2026-11-18".to_owned()),
         progress: None,
     };
@@ -890,7 +976,7 @@ fn export_session_with_analysis_matches_owned_bit_for_bit() {
     );
 
     let opts = ExportOptions {
-        bypass: false,
+        bypass: BypassMode::Off,
         date_override: Some("2026-11-18".to_owned()),
         progress: None,
     };
@@ -998,7 +1084,7 @@ fn export_stream_with_analysis_matches_export_session_with_analysis() {
     let cfg_stream = make_cfg(out_stream);
 
     let opts = ExportOptions {
-        bypass: false,
+        bypass: BypassMode::Off,
         date_override: Some("2026-12-19".to_owned()),
         progress: None,
     };

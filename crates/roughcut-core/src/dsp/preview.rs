@@ -2,7 +2,7 @@
 //! and dual-layer waveform overview builders (`docs/SPECS.md` §6, `docs/FEASIBILITY.md` §4 & §6).
 
 use crate::config::{FlavorEngine, MacroSettings, ResolvedConfig, ResolvedTrackConfig, UiMode};
-use crate::dsp::ab_bypass::LoudnessMatchedBypass;
+use crate::dsp::ab_bypass::{BypassMode, LoudnessMatchedBypass};
 use crate::dsp::analysis::{SessionAnalysis, StemAnalysis};
 use crate::dsp::calibrate::{
     calc_auto_calibrate_gain_db, StereoSumAccumulator, StereoSumMetrics,
@@ -91,7 +91,7 @@ pub struct LivePreviewFrameParams<'a> {
     pub mode: UiMode,
     pub flavor: FlavorEngine,
     pub macros: MacroSettings,
-    pub bypass: bool,
+    pub bypass: BypassMode,
     pub ceiling_dbtp: f32,
     pub monitor_gain_db: f32,
     pub tracks: &'a [LiveTrackParams],
@@ -103,7 +103,7 @@ impl Default for LivePreviewFrameParams<'_> {
             mode: UiMode::Master,
             flavor: FlavorEngine::Swiss71,
             macros: MacroSettings::default(),
-            bypass: false,
+            bypass: BypassMode::Off,
             ceiling_dbtp: LOSSLESS_CEILING_DBTP,
             monitor_gain_db: 0.0,
             tracks: &[],
@@ -165,6 +165,24 @@ impl ModeCrossfader {
             (w_player * f64::from(player_l) + w_master * f64::from(master_l)) as f32,
             (w_player * f64::from(player_r) + w_master * f64::from(master_r)) as f32,
         )
+    }
+
+    // PLAYER and settled RAW carry the very same dry samples. Blend out the
+    // equal-power gain bump continuously if bypass changes during a mode fade.
+    #[inline]
+    fn mix_with_raw(&self, player: (f32, f32), master: (f32, f32), raw: f64) -> (f32, f32) {
+        if raw >= 1.0 {
+            return player;
+        }
+        let power = self.mix_stereo(player.0, player.1, master.0, master.1);
+        if raw <= 0.0 {
+            return power;
+        }
+        let blend = |p: f32, m: f32, equal_power: f32| {
+            let linear = f64::from(p) * (1.0 - self.mix) + f64::from(m) * self.mix;
+            (f64::from(equal_power) * (1.0 - raw) + linear * raw) as f32
+        };
+        (blend(player.0, master.0, power.0), blend(player.1, master.1, power.1))
     }
 }
 
@@ -1073,7 +1091,7 @@ impl PreviewDspGraph {
             monitor_gain_smoother: OnePoleSmoother::new(MONITOR_SMOOTH_SEC, sr, 1.0),
             tone_eq,
             width_ms,
-            ab_bypass: LoudnessMatchedBypass::new(sr, false),
+            ab_bypass: LoudnessMatchedBypass::new(sr, BypassMode::Off),
             limiter: TruePeakLimiter::new(sr, clean_ceiling, PREVIEW_LOOKAHEAD_MS),
             last_ceiling_dbtp: clean_ceiling,
             vu: VuBallistics::new(sr),
@@ -1499,6 +1517,17 @@ impl PreviewDspGraph {
         if fading_out {
             self.transport_fade = (self.transport_fade - self.transport_fade_step).max(0.0);
         } else {
+            // The device may skip idle callbacks. Apply the selection on the first
+            // frame of the fade-in, before any audio enters the lookahead delay.
+            if self.transport_fade == 0.0 {
+                let previous_mix = self.mode_xfade.mix();
+                self.mode_xfade.reset(params.mode);
+                let bypass_changed =
+                    params.mode == UiMode::Master && self.ab_bypass.snap_to(params.bypass);
+                if previous_mix != self.mode_xfade.mix() || bypass_changed {
+                    self.limiter.reset();
+                }
+            }
             self.transport_fade = (self.transport_fade + self.transport_fade_step).min(1.0);
         }
         let transport_gain = self.transport_fade as f32;
@@ -1729,7 +1758,11 @@ impl PreviewDspGraph {
                 .process_stereo(dry_l, dry_r, wet_l, wet_r, params.bypass);
 
             let mix = self.mode_xfade.step_toward(params.mode);
-            let mixed = self.mode_xfade.mix_stereo(dry_l, dry_r, bl, br);
+            let mixed = self.mode_xfade.mix_with_raw(
+                (dry_l, dry_r),
+                (bl, br),
+                self.ab_bypass.raw_mix(),
+            );
             if params.mode == UiMode::Player && mix <= 0.0 {
                 self.master_branch_active = false;
                 self.vu.reset();
@@ -2990,7 +3023,11 @@ mod tests {
                 mode: UiMode::Master,
                 flavor: engine,
                 macros: MacroSettings::default(),
-                bypass: (i / 3_500) % 2 == 1,
+                bypass: if (i / 3_500) % 2 == 1 {
+                    BypassMode::Matched
+                } else {
+                    BypassMode::Off
+                },
                 ceiling_dbtp: LOSSLESS_CEILING_DBTP,
                 monitor_gain_db: 0.0,
                 tracks: &track_params,
@@ -3294,7 +3331,7 @@ mod tests {
             mode: UiMode::Master,
             flavor: FlavorEngine::Swiss71,
             macros: cfg.macros,
-            bypass: false,
+            bypass: BypassMode::Off,
             ceiling_dbtp: LOSSLESS_CEILING_DBTP,
             monitor_gain_db: 0.0,
             tracks: &[hard_left],
@@ -3336,6 +3373,141 @@ mod tests {
             left_rms_max > 0.15 && right_rms_max < 0.02 && left_rms_max > right_rms_max * 20.0,
             "expected left_bins active and right_bins near zero (L={left_rms_max}, R={right_rms_max})"
         );
+    }
+
+    #[test]
+    fn bypass_starts_and_resumes_on_the_selected_path() {
+        let sr = 48_000;
+        let session = make_two_track_session(sr, 1);
+        let analysis = analyze_session(&session, -18.0, 16.0);
+        let tracks = vec![LiveTrackParams::default(); session.tracks.len()];
+        let raw = LivePreviewFrameParams {
+            mode: UiMode::Master,
+            bypass: BypassMode::Raw,
+            tracks: &tracks,
+            ..Default::default()
+        };
+        let player = LivePreviewFrameParams { mode: UiMode::Player, ..raw };
+        let flavor = LivePreviewFrameParams { bypass: BypassMode::Off, ..raw };
+        let matched = LivePreviewFrameParams { bypass: BypassMode::Matched, ..raw };
+        let build = |frame| {
+            PreviewDspGraph::new(
+                &session, &analysis, LiveCalibrationTable::default(), 35.0,
+                raw.flavor, raw.macros, &tracks, raw.ceiling_dbtp, frame,
+            )
+        };
+
+        // A new MASTER graph can start without receiving a single idle callback.
+        for frame in [0, 12_000] {
+            let mut graph = build(frame);
+            let mut reference = build(frame);
+            reference.mode_xfade.reset(UiMode::Player);
+            reference.master_branch_active = false;
+            graph.set_playing(true);
+            reference.set_playing(true);
+            for _ in 0..1200 {
+                assert_eq!(
+                    graph.process_session_frame(&session, &raw),
+                    reference.process_session_frame(&session, &player),
+                );
+            }
+        }
+
+        // Both graphs keep the same wet and dry history. Only the monitored path differs.
+        for (before, after) in [(flavor, raw), (raw, flavor), (raw, matched), (flavor, player)] {
+            let mut graph = build(0);
+            let mut reference = build(0);
+            for (playing, frames) in [(true, 12_000), (false, 600)] {
+                graph.set_playing(playing);
+                reference.set_playing(playing);
+                for _ in 0..frames {
+                    graph.process_session_frame(&session, &before);
+                    reference.process_session_frame(&session, &after);
+                }
+            }
+            assert_eq!(graph.transport_fade, 0.0);
+            // Compare against a settled reference with no pre-pause samples queued.
+            reference.limiter.reset();
+            graph.set_playing(true);
+            reference.set_playing(true);
+            for _ in 0..1200 {
+                assert_eq!(
+                    graph.process_session_frame(&session, &after),
+                    reference.process_session_frame(&session, &after),
+                );
+            }
+            if after.mode == UiMode::Master {
+                assert_eq!(
+                    graph.ab_bypass.current_match_gain(),
+                    reference.ab_bypass.current_match_gain()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn player_raw_transitions_and_reversals_match_uninterrupted_player() {
+        let sr = 48_000;
+        let session = make_two_track_session(sr, 1);
+        let analysis = analyze_session(&session, -18.0, 16.0);
+        let tracks = vec![LiveTrackParams::default(); session.tracks.len()];
+        let player = LivePreviewFrameParams {
+            mode: UiMode::Player,
+            bypass: BypassMode::Raw,
+            tracks: &tracks,
+            ..Default::default()
+        };
+        let start = || {
+            let mut graph = PreviewDspGraph::new(
+                &session, &analysis, LiveCalibrationTable::default(), 35.0,
+                player.flavor, player.macros, &tracks, player.ceiling_dbtp, 0,
+            );
+            graph.mode_xfade.reset(UiMode::Player);
+            graph.master_branch_active = false;
+            graph.set_playing(true);
+            graph
+        };
+        let mut graph = start();
+        let mut reference = start();
+        let mut peak = 0.0_f32;
+        for (mode, frames) in [
+            (UiMode::Player, 1200),
+            (UiMode::Master, 1200),
+            (UiMode::Player, 360),
+            (UiMode::Master, 1200),
+            (UiMode::Player, 1200),
+        ] {
+            let params = LivePreviewFrameParams { mode, ..player };
+            for _ in 0..frames {
+                let expected = reference.process_session_frame(&session, &player);
+                let actual = graph.process_session_frame(&session, &params);
+                peak = peak.max(actual.0.abs()).max(actual.1.abs());
+                assert_eq!(actual, expected);
+                assert_eq!(graph.limiter_gr_db(), 0.0);
+            }
+            assert_eq!(graph.master_branch_active, mode == UiMode::Master || frames == 360);
+        }
+        assert!(peak > 0.0);
+    }
+
+    #[test]
+    fn bypass_changes_during_mode_fade_are_continuous() {
+        let mut fade = ModeCrossfader::new(48_000, UiMode::Player);
+        let mut bypass = LoudnessMatchedBypass::new(48_000, BypassMode::Raw);
+        let dry = (0.2, -0.2);
+        let mut prev = dry;
+        for i in 0..1440 {
+            fade.step_toward(if i < 720 { UiMode::Master } else { UiMode::Player });
+            let mode = match i {
+                300..450 => BypassMode::Off,
+                950..1080 => BypassMode::Matched,
+                _ => BypassMode::Raw,
+            };
+            let master = bypass.process_stereo(dry.0, dry.1, 0.4, -0.4, mode);
+            let out = fade.mix_with_raw(dry, master, bypass.raw_mix());
+            assert!((out.0 - prev.0).abs() < 0.005 && (out.1 - prev.1).abs() < 0.005);
+            prev = out;
+        }
     }
 
     #[test]

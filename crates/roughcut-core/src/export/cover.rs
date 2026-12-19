@@ -1,5 +1,6 @@
 //! Procedural 500×500 px PNG cover art generator (`docs/SPECS.md` §4, `docs/FEASIBILITY.md` §1).
 
+use super::metadata::ExportLabel;
 use crate::config::FlavorEngine;
 use crate::export::ExportError;
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
@@ -15,13 +16,25 @@ pub fn render_cover_png(
     flavor: FlavorEngine,
     target_lufs: f32,
 ) -> Result<Vec<u8>, ExportError> {
+    cover_for_label(left, right, ExportLabel::Flavor(flavor, target_lufs))
+}
+
+pub(super) fn cover_for_label(
+    left: &[f32],
+    right: &[f32],
+    label: ExportLabel,
+) -> Result<Vec<u8>, ExportError> {
     let mut pixmap = Pixmap::new(COVER_SIZE, COVER_SIZE)
         .ok_or_else(|| ExportError::CoverArt("failed to allocate 500x500 cover pixmap".to_owned()))?;
 
     // Outer industrial dark chassis (#141518).
     pixmap.fill(Color::from_rgba8(0x14, 0x15, 0x18, 0xFF));
 
-    let (ar, ag, ab) = flavor_accent_rgb(flavor);
+    let (ar, ag, ab) = match label {
+        ExportLabel::Flavor(flavor, _) => flavor_accent_rgb(flavor),
+        ExportLabel::Match(_) => (0xFF, 0xB3, 0x47),
+        ExportLabel::Raw => (0x88, 0xB4, 0xD8),
+    };
 
     // Inner recessed scope panel (#1E2025) + crisp bezel (#2C3038).
     fill_rect_rgba(&mut pixmap, 24.0, 24.0, 452.0, 452.0, 0x1E, 0x20, 0x25, 0xFF);
@@ -100,29 +113,26 @@ pub fn render_cover_png(
     draw_pixel_text(&mut pixmap, "C", 100.0, 48.0, 2.5, 0xE8, 0xEA, 0xEE, 0xFF);
 
     // Top-right target LUFS chip.
-    let lufs_label = if (target_lufs - target_lufs.round()).abs() < 0.05 {
-        format!("{} LUFS", target_lufs.round() as i32)
-    } else {
-        format!("{target_lufs:.1} LUFS")
-    };
-    let lufs_w = text_width(&lufs_label, 2.0) + 20.0;
-    let lufs_x = 460.0 - lufs_w;
-    fill_rect_rgba(&mut pixmap, lufs_x, 42.0, lufs_w, 28.0, 0x14, 0x15, 0x18, 0xFF);
-    stroke_rect_rgba(&mut pixmap, lufs_x, 42.0, lufs_w, 28.0, 0x35, 0x3A, 0x45, 0xFF, 1.0);
-    draw_pixel_text(
-        &mut pixmap,
-        &lufs_label,
-        lufs_x + 10.0,
-        49.0,
-        2.0,
-        0xA6,
-        0xAD,
-        0xBB,
-        0xFF,
-    );
+    if let Some(lufs_label) = label.lufs_label(" ") {
+        let lufs_w = text_width(&lufs_label, 2.0) + 20.0;
+        let lufs_x = 460.0 - lufs_w;
+        fill_rect_rgba(&mut pixmap, lufs_x, 42.0, lufs_w, 28.0, 0x14, 0x15, 0x18, 0xFF);
+        stroke_rect_rgba(&mut pixmap, lufs_x, 42.0, lufs_w, 28.0, 0x35, 0x3A, 0x45, 0xFF, 1.0);
+        draw_pixel_text(
+            &mut pixmap,
+            &lufs_label,
+            lufs_x + 10.0,
+            49.0,
+            2.0,
+            0xA6,
+            0xAD,
+            0xBB,
+            0xFF,
+        );
+    }
 
-    // Bottom Flavor badge pill.
-    let badge_text = flavor.display_name();
+    // Bottom mode badge.
+    let badge_text = label.display_name();
     let pill_w = (text_width(badge_text, 3.0) + 44.0).max(190.0);
     let pill_x = 250.0 - pill_w * 0.5;
     let pill_y = 408.0_f32;
@@ -304,8 +314,10 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
         'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
         'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
         'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
         'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
         'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
         'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
         'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
         'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],

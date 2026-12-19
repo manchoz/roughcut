@@ -28,9 +28,9 @@ Turn raw field recordings, hardware jam stems, and portable multitrack archives 
   * **`DRIVE`**, **`GLUE`**, **`TONE`** (symmetric Baxandall tilt EQ), and **`WIDTH`** (Mid/Side matrix with phase-coherent 130 Hz 4th-order Linkwitz-Riley bass-monoing).
 * **Simultaneous Multi-Format Export:**
   * Renders `wav` (24-bit PCM + RIFF chunks), `flac` (24-bit lossless), `mp3-hq` (320 kbps VBR), `mp3-chat` (~192 kbps VBR), `mp3-light` (~128 kbps VBR), and `aac` (256 kbps `.m4a`) in a single pass.
-  * Normalized to **-14.0 LUFS integrated** with format-aware ITU-R BS.1770-4 True-Peak ceilings (**-1.0 dBTP** lossless, **-1.5 dBTP** lossy), `--trim-silence`, `--max-size <MB>`, metadata tags, and procedural 500×500 px waveform cover art.
+  * FLAVOR and MATCH default to **-14.0 LUFS integrated**. All modes support format-aware ITU-R BS.1770-4 True-Peak ceilings (**-1.0 dBTP** lossless, **-1.5 dBTP** lossy), `--trim-silence`, `--max-size <MB>`, metadata tags, and procedural 500×500 px waveform cover art.
 * **Native Desktop GUI & Headless CLI:**
-  * Zero web runtimes—100% pure Rust (`eframe`/`wgpu` + lock-free `cpal` real-time preview with **`PLAYER | MASTER`** dual modes, immediate `< 250 ms` `rtrb` streaming startup, click-free `15 ms` mode crossfading, automatic `≤ 15 min` RAM promotion, bounded-RAM `> 15 min` streaming export, level-matched `A/B BYPASS`, GPU-rendered incandescent `GR` VU meter, progressive oscilloscope with toggleable `RAW` reference outline, and live `INFO` session readout).
+  * Zero web runtimes—100% pure Rust (`eframe`/`wgpu` + lock-free `cpal` real-time preview with **`PLAYER | MASTER`** dual modes, immediate `< 250 ms` `rtrb` streaming startup, click-free `15 ms` mode crossfading, automatic `≤ 15 min` RAM promotion, bounded-RAM `> 15 min` streaming export, three-way `MATCH | FLAVOR | RAW` switch, GPU-rendered incandescent `GR` VU meter, progressive oscilloscope with toggleable `RAW` reference outline, and live `INFO` session readout).
 
 ---
 
@@ -92,6 +92,18 @@ roughcut path/to/session.tp7 \
 roughcut path/to/marathon_jam.wv --flavor vca-bus --out mp3-chat --max-size 95
 ```
 
+### Compare the master with the dry mix
+
+Choose the signal before pressing Play or Render. All three modes keep stem edits and true-peak protection.
+
+| Signal | MASTER control | CLI option | What you hear |
+| --- | --- | --- | --- |
+| FLAVOR | Double-click the switch | Omit `--bypass` | The selected mastering flavor and macros |
+| MATCH | `B` | `--bypass` or `--bypass=matched` | The dry mix matched to the processed level for comparison |
+| RAW | `Shift+B` | `--bypass=raw` | The dry mix without loudness compensation or export normalization |
+
+RAW can be louder than MATCH. Start with a comfortable monitor level. Generated filenames distinguish the three versions, so you can [save all three in one folder](docs/USAGE.md#match-and-raw-dry-references).
+
 See [`docs/USAGE.md`](docs/USAGE.md) for the complete CLI flag reference, multi-format recipes, sidecar workflow, and output naming details.
 
 ### Desktop GUI (`roughcut-ui`)
@@ -103,7 +115,8 @@ cargo run --release -p roughcut-ui -- path/to/session.tp7
 ```
 
 * **Open & Stream Immediately:** Click **`OPEN SESSION`** (native macOS `NSOpenPanel` supporting `.tp7/` bundles including iCloud Drive, `.mka`, `.wv`, `.wav`/RF64, and stem folders), pick from **`RECENT`** cards (with live format/size/duration/sidecar metadata), or drag-and-drop onto the window or Dock icon. Sessions open into a ready-to-play `Paused` state in `< 250 ms` via lock-free `rtrb` streaming while Pass 1 analysis and progressive waveform scanning run in the background (`≤ 15 min` sessions promote seamlessly to RAM; `> 15 min` sessions stream end-to-end). Click **`INFO`** in the transport footer any time to open the full session probe & Pass 1 stem readout.
-* **Dual Modes (`PLAYER | MASTER`) & Shaping:** Toggle between the compact **`PLAYER`** multitrack mixer (`640 × 480` min window; `1`–`8` mute, `Shift+1`–`8` solo, direct Pass 1 → `-1.0 dBTP` safety limiter) and the full **`MASTER`** console (`1020 × 640` min window) with a click-free `15 ms` crossfade. In `MASTER`, switch between the 5 mastering flavors in real time, dial **`DRIVE` / `GLUE` / `TONE` / `WIDTH`**, monitor the full-height backlit **`dB` / `GR`** VU meter (with live `CEIL`, `OUT`, `LIM`, and `300 ms` markings), tweak per-stem **`TRIM` / `PAN` / `TAME` / `M` / `S`** with inline Pass 1 telemetry, and toggle **`A/B BYPASS`** or the fixed-scale **`RAW`** waveform outline overlay.
+* **Dual Modes (`PLAYER | MASTER`) & Shaping:** Toggle between the compact **`PLAYER`** multitrack mixer (`640 × 480` min window; `1`–`8` mute, `Shift+1`–`8` solo, direct Pass 1 → `-1.0 dBTP` safety limiter) and the full **`MASTER`** console (`1020 × 640` min window) with a click-free `15 ms` crossfade. In `MASTER`, switch between the 5 mastering flavors in real time, dial **`DRIVE` / `GLUE` / `TONE` / `WIDTH`**, monitor the full-height backlit **`dB` / `GR`** VU meter (with live `CEIL`, `OUT`, `LIM`, and `300 ms` markings), tweak per-stem **`TRIM` / `PAN` / `TAME` / `M` / `S`** with inline Pass 1 telemetry, and toggle the fixed-scale **`RAW`** waveform outline overlay.
+* In **MASTER**, click or drag the switch to change what you hear and what the next render exports. Press the active shortcut again to return to FLAVOR. The separate **RAW** waveform outline only changes the display.
 * **Export:** Select one or more output formats via the 5 bottom-deck pills (`WAV`, `FLAC`, `320`, `CHAT`, `AAC`) plus `MP3 Light` in the **`AUDIO`** utility menu, optionally configure silence trimming or a size cap, and click **`RENDER`** (shows `Analyzing…` until background Pass 1 completes; streams directly from disk for `> 15 min` sessions).
 
 See [`docs/USAGE.md`](docs/USAGE.md) for full CLI and Desktop GUI documentation.

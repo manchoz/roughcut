@@ -4,6 +4,7 @@ use crate::theme::{
     blend_color, with_alpha, AMBER_LED, BG_PANEL, BG_RECESS, BORDER_DARK, BORDER_SUBTLE,
     BTN_RENDER_BG, BTN_RENDER_TEXT, TEXT_ENGRAVED, TEXT_MUTED, TEXT_PRIMARY,
 };
+use roughcut_core::dsp::BypassMode;
 
 /// Renders a recessed hardware Flavor selector pill with a mechanical horizontal toggle-switch
 /// glyph on the left and clean uppercase faceplate lettering on the right.
@@ -288,159 +289,304 @@ pub fn draw_hardware_menu_button<R>(
     egui::InnerResponse::new(inner.map(|r| r.inner), response)
 }
 
-/// Renders a wide recessed `A/B BYPASS` hardware switch housing with a tactile right-hand pill
-/// toggle slider (`#E09F3E` warm amber glow when bypassed).
-pub fn draw_ab_bypass_switch(ui: &mut egui::Ui, bypassed: &mut bool) -> egui::Response {
-    let width = ui.available_width().clamp(168.0, 240.0);
-    let height = 30.0;
-    let (rect, mut response) =
-        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+/// Fixed height of the two-tier 3-position A/B slide switch widget.
+pub const AB_SWITCH_HEIGHT: f32 = 38.0;
 
-    if response.clicked() {
-        *bypassed = !*bypassed;
-        response.mark_changed();
+/// Maps a pointer `x` coordinate across `rect` into three equal detent thirds (`MATCH | FLAVOR | RAW`).
+fn ab_mode_for_x(rect: egui::Rect, x: f32) -> BypassMode {
+    let rel = x - rect.left();
+    let third = rect.width() / 3.0;
+    if rel < third {
+        BypassMode::Matched
+    } else if rel < third * 2.0 {
+        BypassMode::Off
+    } else {
+        BypassMode::Raw
+    }
+}
+
+/// Renders a recessed two-tier 3-position tactile slide switch ordered `MATCH · FLAVOR · RAW`.
+///
+/// Click any third (legend or track) to jump, drag horizontally across detents to slide, or
+/// double-click anywhere to reset to `FLAVOR` (`BypassMode::Off`).
+pub fn draw_ab_bypass_switch(
+    ui: &mut egui::Ui,
+    mode: &mut BypassMode,
+    flavor_accent: egui::Color32,
+) -> egui::Response {
+    const RAW_ICE: egui::Color32 = egui::Color32::from_rgb(0x88, 0xB4, 0xD8);
+    const DETENTS: [(BypassMode, &str); 3] = [
+        (BypassMode::Matched, "MATCH"),
+        (BypassMode::Off, "FLAVOR"),
+        (BypassMode::Raw, "RAW"),
+    ];
+
+    let width = ui.available_width().clamp(168.0, 240.0);
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(width, AB_SWITCH_HEIGHT), egui::Sense::click_and_drag());
+
+    let legend_y = rect.top() + 9.5;
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 8.0, rect.bottom() - 19.0),
+        egui::pos2(rect.right() - 8.0, rect.bottom() - 4.0),
+    );
+    let thumb_w = (track_rect.width() * 0.28).clamp(42.0, 54.0);
+    let thumb_h = track_rect.height() - 2.0;
+    let detent_left = track_rect.left() + thumb_w * 0.5 + 1.0;
+    let detent_right = track_rect.right() - thumb_w * 0.5 - 1.0;
+    let detent_center = (detent_left + detent_right) * 0.5;
+    let detent_xs = [detent_left, detent_center, detent_right];
+
+    if response.double_clicked() {
+        if *mode != BypassMode::Off {
+            *mode = BypassMode::Off;
+            response.mark_changed();
+        }
+    } else if response.dragged() || response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let target = ab_mode_for_x(rect, pos.x);
+            if *mode != target {
+                *mode = target;
+                response.mark_changed();
+            }
+        }
     }
 
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let hovered = response.hovered();
-        let active = *bypassed;
+    let target_t = match *mode {
+        BypassMode::Matched => 0.0_f32,
+        BypassMode::Off => 0.5_f32,
+        BypassMode::Raw => 1.0_f32,
+    };
+    let anim_t = ui
+        .ctx()
+        .animate_value_with_time(response.id.with("ab_slide"), target_t, 0.08);
+    let thumb_cx = egui::lerp(detent_left..=detent_right, anim_t);
 
-        let housing_fill = if active {
-            blend_color(egui::Color32::from_rgb(0x28, 0x22, 0x18), AMBER_LED, 0.10)
-        } else if hovered {
-            egui::Color32::from_rgb(0x1E, 0x21, 0x26)
+    if ui.is_rect_visible(rect) {
+        let clip = ui.painter().clip_rect().intersect(rect.expand(4.0));
+        let painter = ui.painter().with_clip_rect(clip);
+        let hover_pos = response.hover_pos();
+
+        let active_led = match *mode {
+            BypassMode::Matched => AMBER_LED,
+            BypassMode::Off => flavor_accent,
+            BypassMode::Raw => RAW_ICE,
+        };
+        let bypassed = *mode != BypassMode::Off;
+
+        // Outer anodized housing: underside drop shadow, tinted body, outer/inner borders, top bevel.
+        painter.rect_filled(
+            rect.translate(egui::vec2(0.0, 2.0)),
+            egui::Rounding::same(5.0),
+            egui::Color32::from_black_alpha(78),
+        );
+        let body_fill = if bypassed {
+            blend_color(egui::Color32::from_rgb(0x17, 0x19, 0x1D), active_led, 0.07)
         } else {
             egui::Color32::from_rgb(0x17, 0x19, 0x1D)
         };
-
-        let inner_stroke = if active {
-            with_alpha(AMBER_LED, 150)
-        } else if hovered {
-            with_alpha(TEXT_MUTED, 110)
+        painter.rect(
+            rect,
+            egui::Rounding::same(4.5),
+            body_fill,
+            egui::Stroke::new(1.0_f32, BORDER_DARK),
+        );
+        let inner_border = if bypassed {
+            blend_color(BORDER_SUBTLE, active_led, 0.35)
         } else {
             BORDER_SUBTLE
         };
-
-        // Subtle underside drop shadow + outer housing bezel + top inner bevel highlight.
-        painter.rect_filled(
-            rect.translate(egui::vec2(0.0, 2.0)),
-            egui::Rounding::same(4.5),
-            egui::Color32::from_black_alpha(70),
-        );
-        painter.rect(
-            rect,
-            egui::Rounding::same(4.0),
-            housing_fill,
-            egui::Stroke::new(1.0_f32, BORDER_DARK),
-        );
         painter.rect_stroke(
             rect.shrink(1.0),
-            egui::Rounding::same(3.0),
-            egui::Stroke::new(0.8_f32, inner_stroke),
+            egui::Rounding::same(3.5),
+            egui::Stroke::new(0.8_f32, inner_border),
         );
         painter.line_segment(
             [
-                egui::pos2(rect.left() + 4.0, rect.top() + 1.2),
-                egui::pos2(rect.right() - 4.0, rect.top() + 1.2),
+                egui::pos2(rect.left() + 5.0, rect.top() + 1.2),
+                egui::pos2(rect.right() - 5.0, rect.top() + 1.2),
             ],
-            egui::Stroke::new(0.8_f32, egui::Color32::from_white_alpha(if active { 18 } else { 10 })),
+            egui::Stroke::new(0.8_f32, egui::Color32::from_white_alpha(16)),
         );
 
-        // Engraved `A/B BYPASS` caption on the left.
-        let label_color = if active {
-            AMBER_LED
-        } else if hovered {
-            TEXT_PRIMARY
-        } else {
-            TEXT_ENGRAVED
-        };
-        painter.text(
-            egui::pos2(rect.left() + 12.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            "A/B BYPASS",
-            egui::FontId::new(11.0, egui::FontFamily::Proportional),
-            label_color,
-        );
-
-        // Tactile pill toggle slider on the right.
-        let track_w = 34.0;
-        let track_h = 16.0;
-        let track_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 10.0 - track_w, rect.center().y - track_h * 0.5),
-            egui::vec2(track_w, track_h),
-        );
-        let track_fill = if active {
-            blend_color(BG_RECESS, AMBER_LED, 0.24)
-        } else {
-            egui::Color32::from_rgb(0x0B, 0x0D, 0x10)
-        };
-        painter.rect(
-            track_rect,
-            egui::Rounding::same(track_h * 0.5),
-            track_fill,
-            egui::Stroke::new(1.0_f32, BORDER_DARK),
-        );
-        painter.rect_stroke(
-            track_rect.shrink(0.8),
-            egui::Rounding::same((track_h * 0.5 - 0.8).max(1.0)),
-            egui::Stroke::new(
-                0.8_f32,
-                if active {
-                    with_alpha(AMBER_LED, 180)
-                } else {
-                    with_alpha(BORDER_SUBTLE, 130)
-                },
-            ),
-        );
-
-        let knob_r = 5.8;
-        let knob_cx = if active {
-            track_rect.right() - 8.0
-        } else {
-            track_rect.left() + 8.0
-        };
-        let knob_center = egui::pos2(knob_cx, track_rect.center().y);
-
-        if active {
-            painter.circle_filled(knob_center, knob_r + 4.0, with_alpha(AMBER_LED, 55));
-            painter.circle_filled(
-                knob_center,
-                knob_r,
-                blend_color(AMBER_LED, TEXT_PRIMARY, 0.25),
-            );
-            painter.circle_stroke(
-                knob_center,
-                knob_r,
-                egui::Stroke::new(0.9_f32, BORDER_DARK),
-            );
-            painter.circle_filled(
-                knob_center + egui::vec2(-1.4, -1.4),
-                1.6,
-                with_alpha(egui::Color32::WHITE, 160),
-            );
-        } else {
-            painter.circle_filled(
-                knob_center + egui::vec2(0.0, 1.0),
-                knob_r,
-                egui::Color32::from_black_alpha(130),
-            );
-            painter.circle_filled(
-                knob_center,
-                knob_r,
-                egui::Color32::from_rgb(0x4D, 0x52, 0x5B),
-            );
-            painter.circle_stroke(
-                knob_center,
-                knob_r,
-                egui::Stroke::new(0.9_f32, BORDER_DARK),
-            );
-            painter.circle_filled(
-                knob_center + egui::vec2(-1.3, -1.3),
-                1.4,
-                with_alpha(TEXT_PRIMARY, 85),
+        // Top tier engraved legends centered over each physical detent.
+        let font = egui::FontId::new(9.5, egui::FontFamily::Proportional);
+        for (i, ((detent_mode, label), &dx)) in DETENTS.iter().zip(detent_xs.iter()).enumerate() {
+            let active = *mode == *detent_mode;
+            let third_left = rect.left() + (rect.width() / 3.0) * i as f32;
+            let third_right = third_left + rect.width() / 3.0;
+            let hovered = hover_pos.is_some_and(|p| {
+                rect.contains(p) && p.x >= third_left && p.x <= third_right
+            });
+            let text_col = if active {
+                match detent_mode {
+                    BypassMode::Matched => AMBER_LED,
+                    BypassMode::Off => TEXT_PRIMARY,
+                    BypassMode::Raw => RAW_ICE,
+                }
+            } else if hovered {
+                TEXT_PRIMARY
+            } else {
+                TEXT_ENGRAVED
+            };
+            painter.text(
+                egui::pos2(dx, legend_y),
+                egui::Align2::CENTER_CENTER,
+                *label,
+                font.clone(),
+                text_col,
             );
         }
+
+        // Bottom tier recessed slide groove.
+        let track_rounding = egui::Rounding::same(track_rect.height() * 0.5);
+        painter.rect(
+            track_rect,
+            track_rounding,
+            egui::Color32::from_rgb(0x0B, 0x0D, 0x10),
+            egui::Stroke::new(1.0_f32, BORDER_DARK),
+        );
+        // Inner top shadow and bottom rim highlight inside the groove.
+        painter.line_segment(
+            [
+                egui::pos2(track_rect.left() + 6.0, track_rect.top() + 1.2),
+                egui::pos2(track_rect.right() - 6.0, track_rect.top() + 1.2),
+            ],
+            egui::Stroke::new(1.0_f32, egui::Color32::from_black_alpha(110)),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(track_rect.left() + 6.0, track_rect.bottom() - 0.8),
+                egui::pos2(track_rect.right() - 6.0, track_rect.bottom() - 0.8),
+            ],
+            egui::Stroke::new(0.8_f32, egui::Color32::from_white_alpha(14)),
+        );
+
+        // 3 subtle detent dimples along the track centerline.
+        let track_cy = track_rect.center().y;
+        for &dx in &detent_xs {
+            painter.circle_filled(
+                egui::pos2(dx, track_cy),
+                1.4,
+                egui::Color32::from_white_alpha(26),
+            );
+        }
+
+        // Smooth GPU vertex-colored horizontal halo inside the groove centered on the thumb.
+        let halo_clip = track_rect.shrink(1.0);
+        let halo_half = thumb_w * 0.95;
+        let halo_left = (thumb_cx - halo_half).max(halo_clip.left());
+        let halo_right = (thumb_cx + halo_half).min(halo_clip.right());
+        if halo_right > halo_left {
+            let center_col = with_alpha(active_led, 68);
+            let edge_col = |x: f32| {
+                let d = ((x - thumb_cx).abs() / halo_half).clamp(0.0, 1.0);
+                with_alpha(active_led, ((1.0 - d) * 68.0).round() as u8)
+            };
+            let mut halo_mesh = egui::Mesh::default();
+            let stops = [
+                (halo_left, edge_col(halo_left)),
+                (thumb_cx.clamp(halo_left, halo_right), center_col),
+                (halo_right, edge_col(halo_right)),
+            ];
+            for (idx, &(x, col)) in stops.iter().enumerate() {
+                let v = halo_mesh.vertices.len() as u32;
+                halo_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: egui::pos2(x, halo_clip.top()),
+                    uv: egui::epaint::WHITE_UV,
+                    color: col,
+                });
+                halo_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: egui::pos2(x, halo_clip.bottom()),
+                    uv: egui::epaint::WHITE_UV,
+                    color: col,
+                });
+                if idx > 0 {
+                    let prev = v - 2;
+                    halo_mesh.add_triangle(prev, v, prev + 1);
+                    halo_mesh.add_triangle(prev + 1, v, v + 1);
+                }
+            }
+            let mesh_clip = painter.clip_rect().intersect(halo_clip);
+            if mesh_clip.is_positive() {
+                painter
+                    .with_clip_rect(mesh_clip)
+                    .add(egui::Shape::mesh(halo_mesh));
+            }
+        }
+
+        // Machined metallic slider cap with brushed sheen, vertical grip ribs, and LED slit.
+        let thumb_rect = egui::Rect::from_center_size(
+            egui::pos2(thumb_cx, track_cy),
+            egui::vec2(thumb_w, thumb_h),
+        );
+        let thumb_rounding = egui::Rounding::same(thumb_h * 0.42);
+
+        painter.rect_filled(
+            thumb_rect.translate(egui::vec2(0.0, 1.2)),
+            thumb_rounding,
+            egui::Color32::from_black_alpha(120),
+        );
+        painter.rect_filled(
+            thumb_rect,
+            thumb_rounding,
+            egui::Color32::from_rgb(0x30, 0x35, 0x3D),
+        );
+        paint_brushed_metallic_sheen(
+            &painter,
+            thumb_rect.shrink(1.0),
+            egui::Color32::from_rgb(0x30, 0x35, 0x3D),
+            egui::Color32::from_rgb(0x48, 0x4E, 0x58),
+            egui::Color32::from_rgb(0x5A, 0x61, 0x6D),
+        );
+        painter.rect_stroke(
+            thumb_rect,
+            thumb_rounding,
+            egui::Stroke::new(1.0_f32, BORDER_DARK),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(thumb_rect.left() + 4.0, thumb_rect.top() + 1.0),
+                egui::pos2(thumb_rect.right() - 4.0, thumb_rect.top() + 1.0),
+            ],
+            egui::Stroke::new(0.8_f32, egui::Color32::from_white_alpha(28)),
+        );
+
+        // Two pairs of fine vertical grip ribs flanking the center LED slit.
+        for offset in [-10.5_f32, -7.0, 7.0, 10.5] {
+            let rx = thumb_cx + offset;
+            painter.line_segment(
+                [
+                    egui::pos2(rx, thumb_rect.top() + 2.5),
+                    egui::pos2(rx, thumb_rect.bottom() - 2.5),
+                ],
+                egui::Stroke::new(0.9_f32, egui::Color32::from_black_alpha(115)),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(rx + 0.9, thumb_rect.top() + 2.5),
+                    egui::pos2(rx + 0.9, thumb_rect.bottom() - 2.5),
+                ],
+                egui::Stroke::new(0.6_f32, egui::Color32::from_white_alpha(24)),
+            );
+        }
+
+        // Recessed glowing center LED slit.
+        let slit_rect = egui::Rect::from_center_size(
+            thumb_rect.center(),
+            egui::vec2(3.0, 8.0),
+        );
+        painter.rect_filled(
+            slit_rect.expand(2.2),
+            egui::Rounding::same(3.2),
+            with_alpha(active_led, 70),
+        );
+        painter.rect(
+            slit_rect,
+            egui::Rounding::same(1.5),
+            blend_color(active_led, egui::Color32::WHITE, 0.25),
+            egui::Stroke::new(0.6_f32, egui::Color32::from_black_alpha(130)),
+        );
     }
 
     response
@@ -642,5 +788,223 @@ fn paint_brushed_metallic_sheen(
     let clip = painter.clip_rect().intersect(rect);
     if clip.is_positive() {
         painter.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_frame(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+        mode: &mut BypassMode,
+    ) -> bool {
+        let mut changed = false;
+        let inp = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(224.0, AB_SWITCH_HEIGHT),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(inp, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none())
+                .show(ctx, |ui| {
+                    let resp = draw_ab_bypass_switch(ui, mode, AMBER_LED);
+                    if resp.changed() {
+                        changed = true;
+                    }
+                });
+        });
+        changed
+    }
+
+    fn click_at(ctx: &egui::Context, pos: egui::Pos2, mode: &mut BypassMode) -> bool {
+        let mut changed = false;
+        let mut t = ctx.input(|i| i.time);
+        let click_events = [
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        for ev in click_events {
+            t += 0.5;
+            if run_frame(ctx, t, vec![ev], mode) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    #[test]
+    fn ab_bypass_switch_clicks_each_segment_directly() {
+        let ctx = egui::Context::default();
+        let mut mode = BypassMode::Off;
+
+        // First settle layout frame.
+        run_frame(&ctx, 0.0, vec![], &mut mode);
+
+        // Left detent (track area) -> MATCH
+        assert!(click_at(&ctx, egui::pos2(38.0, 28.0), &mut mode));
+        assert_eq!(mode, BypassMode::Matched);
+
+        // Clicking MATCH again reports unchanged.
+        assert!(!click_at(&ctx, egui::pos2(38.0, 28.0), &mut mode));
+        assert_eq!(mode, BypassMode::Matched);
+
+        // Right detent (legend area) -> RAW
+        assert!(click_at(&ctx, egui::pos2(186.0, 9.0), &mut mode));
+        assert_eq!(mode, BypassMode::Raw);
+
+        // Center detent -> FLAVOR (Off)
+        assert!(click_at(&ctx, egui::pos2(112.0, 28.0), &mut mode));
+        assert_eq!(mode, BypassMode::Off);
+    }
+
+    #[test]
+    fn ab_bypass_switch_drags_between_detents() {
+        let ctx = egui::Context::default();
+        let mut mode = BypassMode::Off;
+
+        run_frame(&ctx, 0.0, vec![], &mut mode);
+
+        // Pointer down on left third (MATCH), then drag across center to right third (RAW).
+        let left = egui::pos2(32.0, 28.0);
+        let center = egui::pos2(112.0, 28.0);
+        let right = egui::pos2(192.0, 28.0);
+
+        run_frame(
+            &ctx,
+            0.1,
+            vec![
+                egui::Event::PointerMoved(left),
+                egui::Event::PointerButton {
+                    pos: left,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut mode,
+        );
+        // Drag slightly within left third -> enters Matched.
+        assert!(run_frame(
+            &ctx,
+            0.15,
+            vec![egui::Event::PointerMoved(egui::pos2(44.0, 28.0))],
+            &mut mode,
+        ));
+        assert_eq!(mode, BypassMode::Matched);
+
+        // Drag to center third -> Off (FLAVOR).
+        assert!(run_frame(
+            &ctx,
+            0.20,
+            vec![egui::Event::PointerMoved(center)],
+            &mut mode,
+        ));
+        assert_eq!(mode, BypassMode::Off);
+
+        // Drag to right third -> Raw.
+        assert!(run_frame(
+            &ctx,
+            0.25,
+            vec![egui::Event::PointerMoved(right)],
+            &mut mode,
+        ));
+        assert_eq!(mode, BypassMode::Raw);
+
+        // Release pointer.
+        run_frame(
+            &ctx,
+            0.30,
+            vec![egui::Event::PointerButton {
+                pos: right,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut mode,
+        );
+        assert_eq!(mode, BypassMode::Raw);
+    }
+
+    #[test]
+    fn ab_bypass_switch_double_click_resets_to_flavor() {
+        let ctx = egui::Context::default();
+
+        for start_pos in [egui::pos2(38.0, 28.0), egui::pos2(186.0, 28.0)] {
+            let mut mode = if start_pos.x < 100.0 {
+                BypassMode::Matched
+            } else {
+                BypassMode::Raw
+            };
+            let base_t = ctx.input(|i| i.time) + 1.0;
+            run_frame(&ctx, base_t, vec![], &mut mode);
+
+            // Rapid double-click at the same position resets to FLAVOR (Off).
+            let mut changed = false;
+            let seq = [
+                (0.02, vec![egui::Event::PointerMoved(start_pos)]),
+                (
+                    0.04,
+                    vec![egui::Event::PointerButton {
+                        pos: start_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                ),
+                (
+                    0.06,
+                    vec![egui::Event::PointerButton {
+                        pos: start_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                ),
+                (
+                    0.10,
+                    vec![egui::Event::PointerButton {
+                        pos: start_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                ),
+                (
+                    0.12,
+                    vec![egui::Event::PointerButton {
+                        pos: start_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                ),
+            ];
+            for (dt, evs) in seq {
+                if run_frame(&ctx, base_t + dt, evs, &mut mode) {
+                    changed = true;
+                }
+            }
+            assert!(changed);
+            assert_eq!(mode, BypassMode::Off);
+        }
     }
 }

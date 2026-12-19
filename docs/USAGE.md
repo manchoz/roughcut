@@ -119,19 +119,23 @@ target/release/roughcut path/to/session.tp7 \
 target/release/roughcut path/to/session.tp7
 ```
 
-### Loudness-Matched A/B Dry Bypass Reference
+### MATCH and RAW dry references
 
-Renders the pre-conditioned dry sum matched to the exact integrated loudness of the processed bus (useful for blind A/B listening):
+Use MATCH to judge the effect of mastering at comparable loudness. Use RAW to check the level of the dry mix. Both keep stem processing, trim, pan, mute, solo and true-peak limiting. RAW skips loudness matching and normalization, so its level may be higher or lower.
+
+Run these commands with the same session and settings to compare all three versions in one directory.
 
 ```bash
-target/release/roughcut path/to/session.tp7 \
-  --flavor vca-bus --bypass --no-cover \
-  --out wav --out-dir ./out/bypass_ref
+target/release/roughcut path/to/session.tp7 --out wav --out-dir ./out/compare
+target/release/roughcut path/to/session.tp7 --bypass=matched --out wav --out-dir ./out/compare
+target/release/roughcut path/to/session.tp7 --bypass=raw --out wav --out-dir ./out/compare
 ```
+
+Bare `--bypass` selects MATCH. Use the equals sign for an explicit mode. A space leaves the next argument available for the input path. Bypass applies to the current invocation and is omitted from saved sidecars.
 
 ### Single-File 24-Bit Audition Preview (`--preview-wav`)
 
-Writes a single calibrated 24-bit WAV (`-14.0 LUFS` / `-1.0 dBTP`) directly to an explicit path (mutually exclusive with `--out`):
+Writes a 24-bit WAV using the selected mode and lossless peak ceiling. Choose a distinct path for each preview. This option conflicts with `--out`.
 
 ```bash
 target/release/roughcut path/to/session.tp7 \
@@ -161,7 +165,9 @@ target/release/roughcut --init-config
 | `aac` | `.m4a` | LC-AAC 256 kbps (`ffmpeg` pipe) | `-1.5 dBTP` | On | MP4 `ilst` (`©nam`, `©ART`, `©alb`, `©day`, `tmpo`, `©cmt`, `covr`) |
 
 * **Default Output Directory:** `./RoughCut/` subfolder next to the source file/bundle (or inside a stem directory), overridable via `--out-dir <DIR>` or `config.toml`.
-* **Filename Convention:** `<YYYY-MM-DD>_<session>_[<FLAVOR>]_-14LUFS.<ext>` (e.g., `2026-11-18_jam03_[SWISS-71]_-14LUFS.mp3`). When multiple MP3 profiles are exported in the same run (e.g., `--out mp3-hq,mp3-chat`), `_hq`, `_chat`, or `_light` is appended before `.mp3` to prevent collisions.
+* Generated names include the date, session and signal. At the default target, example endings are `[SWISS-71]_-14LUFS.wav`, `[MATCH]_-14LUFS.wav` and `[RAW].wav`. The LUFS label gives the target. Limiting can affect the measured result. RAW omits the target from the name and cover.
+* Rendering to the same name again can overwrite the previous version. Use a separate directory to keep multiple takes of the same mode. For `--preview-wav`, supply a unique path for each take.
+* When exporting multiple MP3 profiles together, Rough/Cut appends `_hq`, `_chat` or `_light` before `.mp3`.
 
 ---
 
@@ -185,8 +191,8 @@ target/release/roughcut --init-config
 | `--exclude <TRACKS>` | Comma-separated 1-based indices | Exclude (mute) stereo pair or mono tracks by `TRK` index (alias: `--mute`) |
 | `--only <TRACKS>` | Comma-separated 1-based indices | Include only (solo) specified `TRK` indices, overriding prior solos and unmuting selected tracks unless also in `--exclude` (alias: `--solo`) |
 | `--no-progress` | Flag | Disable the interactive terminal throbber / progress bar on `stderr` |
-| `--bypass` | Flag | Render loudness-matched dry A/B bypass signal instead of processed bus |
-| `--preview-wav <OUT_WAV>` | Path | Write a calibrated 24-bit WAV preview (`-14.0 LUFS` / `-1.0 dBTP`); conflicts with `--out` |
+| `--bypass[=MODE]` | `matched` or `raw` | Render the dry mix with loudness matching (default for bare `--bypass`) or without matching and normalization. Both retain true-peak protection. |
+| `--preview-wav <OUT_WAV>` | Path | Write a 24-bit preview in the selected mode. Conflicts with `--out` |
 | `--out <FORMATS>` | Comma-separated | Export targets: `wav`, `flac`, `mp3-hq`, `mp3-chat`, `mp3-light`, `aac` (omitting `--out`, `--inspect`, `--probe`, `--preview-wav`, and `--save-session` exports configured/sidecar formats) |
 | `--out-dir <DIR>` | `./RoughCut/` | Custom output directory for `--out` exports |
 | `--trim-silence` | Flag | Force leading/trailing silence trimming (`-55 dBFS`, `1.0 s` pre-roll, `100 ms` fades) |
@@ -228,13 +234,21 @@ cargo run --release -p roughcut-ui -- path/to/session.tp7
 * **Immediate Streaming Startup & `INFO` Readout:** Opening a session pre-buffers via lock-free `rtrb` streaming into a ready-to-play `Paused` state (`< 250 ms`, no autoplay) while Pass 1 analysis and progressive waveform scanning run in the background. Sessions `≤ 15 min` promote seamlessly into RAM; sessions `> 15 min` stream end-to-end (playback, auto-calibration, processed waveform, and offline export) with bounded memory. Click **`INFO`** in the bottom transport footer any time to open the full session probe & Pass 1 stem readout (`TRK`, `CH`, `NAME`, `PEAK`, `RMS`, `GAIN`, `STATE`; press `Esc` or `×` to dismiss).
 
 ### `PLAYER | MASTER` Modes
-* **Top-Bar Mode Toggle:** Switch between **`PLAYER`** and **`MASTER`** any time without reloading audio or losing stem edits (`ui.mode` persists in `config.toml`, defaulting to `master`). Switching executes a click-free `15 ms` equal-power crossfade.
+* **Top-Bar Mode Toggle:** Switch between **`PLAYER`** and **`MASTER`** any time without reloading audio or losing stem edits (`ui.mode` persists in `config.toml`, defaulting to `master`). During playback the transition takes 15 ms. PLAYER and RAW share the same dry mix. If you switch while paused, playback resumes on the selected signal.
 * **`PLAYER` Mode (Compact Multitrack Mixer):** Relaxes the minimum window size to `640 × 480` in a stacked vertical layout: raw progressive waveform (with a buffer watermark on sequential `.wv` / `.wav.xz` streams), transport bar (`PLAY/PAUSE`, `LOOP`, timecode, `MON` gain), and a full-width **`STEMS`** mixer (`M`, `S`, `T` Auto-Peak Tamer, `PAN`, `TRIM`, with hover tooltips on truncated names). Routes the Pass 1 stem sum directly through the `-1.0 dBTP` safety True-Peak limiter, bypassing mastering flavors and macros.
-* **`MASTER` Mode (Full Mastering Console):** Enforces a `1020 × 640` minimum window with the collapsible left `STEMS` drawer, 5 analog flavor pills, 4 macro knobs, backlit `GR` VU meter, `A/B BYPASS`, and the **`RENDER`** deck (displays `Analyzing…` until background Pass 1 completes). Switching audio output devices in the **`AUDIO`** menu seamlessly resumes playback at the current playhead for both RAM-promoted and streaming sessions.
+* **`MASTER` Mode (Full Mastering Console):** Enforces a `1020 × 640` minimum window with the collapsible left `STEMS` drawer, 5 analog flavor pills, 4 macro knobs, backlit `GR` VU meter, the three-way A/B switch, and the **`RENDER`** deck (displays `Analyzing…` until background Pass 1 completes). Switching audio output devices in the **`AUDIO`** menu seamlessly resumes playback at the current playhead for both RAM-promoted and streaming sessions.
+
+### Comparing signals in MASTER
+
+Click or drag the switch to **MATCH**, **FLAVOR** or **RAW**. Press `B` for MATCH or `Shift+B` for RAW. Repeat the active shortcut or double-click the switch to return to FLAVOR. You can select a signal before pressing Play.
+
+The switch also selects the signal for **RENDER**. The **RAW** outline in the waveform footer only changes the display. In MATCH and RAW the flavor gain-reduction needle rests at zero. The **LIM** light and hover reading still show when the safety limiter reduces peaks.
+
+Changing the switch during a render leaves that job running with its original selection. If a different signal is selected when the job finishes, a notification identifies the completed version and **RENDER** becomes available again. The files remain in the output folder. **DONE — REVEAL** and **COPY** are available when the completed mode matches the selection. Changing modes afterward clears those controls.
 
 ### Waveform, Mixer & Mastering Rack
 * **Progressive Oscilloscope:** Renders the processed split-stereo (`L`/`R`) waveform progressively left-to-right on a fixed **`0 dBFS`** scale (`0 dB`, `-6`, `-inf` symmetric right-axis ticks) with a Flavor-accented edge gradient and a dedicated top marker bar. Toggle **`RAW`** in the transport footer to overlay the pre-processed reference outline without rescaling (raw peaks above `0 dBFS` highlight in red at the rail), click **`PK 1`–`PK 3`** or WAV cue triangles in the top marker bar to jump directly to peaks/cues, or `Shift`+drag across the waveform to set an **`[A]`/`[B]`** loop region.
-* **Master Bus & VU Meter:** Select one of the 5 flavors in the top header (`SWISS 71`, `TUBE 60`, `BRIT 70`, `US 2520`, `VCA BUS`), dial **`DRIVE`**, **`GLUE`**, **`TONE`**, and **`WIDTH`**, and watch live bus compression on the full-height backlit **`dB` / `GR`** analog VU meter (showing `300 ms` ballistics, the top-right `LIM` ceiling LED, active `CEIL` dBTP, and fixed-width live `OUT` peak dBFS; hover for full numeric telemetry).
+* **Master Bus & VU Meter:** Select one of the 5 flavors in the top header (`SWISS 71`, `TUBE 60`, `BRIT 70`, `US 2520`, `VCA BUS`), dial **`DRIVE`**, **`GLUE`**, **`TONE`**, and **`WIDTH`**, and watch live bus compression on the full-height backlit **`dB` / `GR`** analog VU meter (showing `300 ms` ballistics, the top-right `LIM` ceiling LED, active `CEIL` dBTP, and live peak readings labeled `OUT`, `MATCH` or `RAW`; hover for full numeric telemetry).
 * **Stems Panel:** Adjust per-stem **`TRIM`**, **`PAN`**, **`TAME`**, **`M`** (Mute), and **`S`** (Solo) alongside taller horizontal stereo/mono VU meters and an inline quick-info line (`ST`/`MONO`, gated RMS, crest factor, and `AUTO` trim on wider drawers). Strict solo semantics apply—muting the only soloed stem produces silence rather than unmuting other stems.
 * **Render Panel:** Toggle one or more output formats via the 5 bottom-deck pills (`WAV`, `FLAC`, `320`, `CHAT`, `AAC`) plus `MP3 Light (~128 kbps)` in the **`AUDIO`** utility menu, configure silence trimming or a lossy `--max-size` cap, and click **`RENDER`**.
 
@@ -254,7 +268,8 @@ Shortcuts are suppressed while a text input has focus.
 | `1` – `8` | `PLAYER` | Mute / unmute visible stem `1`–`8` |
 | `Shift+1` – `Shift+8` | `PLAYER` | Solo / unsolo visible stem `1`–`8` |
 | `1` – `5` | `MASTER` | Switch mastering flavor (`SWISS 71` → `VCA BUS`) |
-| `B` | `MASTER` | Toggle loudness-matched `A/B BYPASS` |
+| `B` | `MASTER` | Toggle MATCH and FLAVOR for playback and render |
+| `Shift+B` | `MASTER` | Toggle RAW and FLAVOR for playback and render |
 
 ---
 

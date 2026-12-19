@@ -4,6 +4,7 @@
 use portable_atomic::AtomicF32;
 use roughcut_core::config::{FlavorEngine, MacroSettings, UiMode};
 use roughcut_core::dsp::limiter::LOSSLESS_CEILING_DBTP;
+use roughcut_core::dsp::BypassMode;
 use roughcut_core::dsp::preview::{
     flavor_engine_from_index, flavor_engine_index, LiveCalibrationTable, LivePreviewFrameParams,
     LiveTrackParams, PreviewDspGraph, PreviewTelemetrySnapshot, StereoCubicResampler,
@@ -82,7 +83,7 @@ pub struct AudioSharedParams {
     width: AtomicF32,
     ceiling_dbtp: AtomicF32,
     monitor_gain_db: AtomicF32,
-    bypass: AtomicBool,
+    bypass: AtomicU8,
     track_count: AtomicUsize,
     tracks: [AtomicTrackParams; MAX_LIVE_TRACKS],
 }
@@ -101,7 +102,7 @@ impl AudioSharedParams {
             width: AtomicF32::new(macros.width),
             ceiling_dbtp: AtomicF32::new(LOSSLESS_CEILING_DBTP),
             monitor_gain_db: AtomicF32::new(0.0),
-            bypass: AtomicBool::new(false),
+            bypass: AtomicU8::new(BypassMode::Off as u8),
             track_count: AtomicUsize::new(0),
             tracks: std::array::from_fn(|_| AtomicTrackParams::default()),
         }
@@ -144,10 +145,10 @@ impl AudioSharedParams {
         self.width.store(macros.width, Ordering::Relaxed);
     }
 
-    /// Sets the level-matched `A/B BYPASS` state.
+    /// Sets the 3-way `MATCH | FLAVOR | RAW` bypass state.
     #[inline]
-    pub fn set_bypass(&self, bypass: bool) {
-        self.bypass.store(bypass, Ordering::Relaxed);
+    pub fn set_bypass(&self, bypass: BypassMode) {
+        self.bypass.store(bypass as u8, Ordering::Relaxed);
     }
 
     /// Sets the active True-Peak limiter ceiling in `dBTP`.
@@ -206,7 +207,7 @@ impl AudioSharedParams {
             tone: self.tone.load(Ordering::Relaxed),
             width: self.width.load(Ordering::Relaxed),
         };
-        let bypass = self.bypass.load(Ordering::Relaxed);
+        let bypass = BypassMode::from_u8(self.bypass.load(Ordering::Relaxed));
         let ceiling_dbtp = self.ceiling_dbtp.load(Ordering::Relaxed);
         let monitor_gain_db = self.monitor_gain_db.load(Ordering::Relaxed);
         let count = self.track_count();
@@ -967,7 +968,7 @@ mod tests {
         };
         shared.set_flavor(FlavorEngine::Tube60);
         shared.set_macros(macros);
-        shared.set_bypass(true);
+        shared.set_bypass(BypassMode::Matched);
         shared.set_ceiling_dbtp(LOSSY_CEILING_DBTP);
         shared.set_monitor_gain_db(-6.5);
 
@@ -1000,7 +1001,13 @@ mod tests {
         let frame_params = shared.read_into(&mut buf);
         assert_eq!(frame_params.flavor, FlavorEngine::Tube60);
         assert_eq!(frame_params.macros, macros);
-        assert!(frame_params.bypass);
+        assert_eq!(frame_params.bypass, BypassMode::Matched);
+        shared.set_bypass(BypassMode::Raw);
+        assert_eq!(shared.read_into(&mut buf).bypass, BypassMode::Raw);
+        shared.set_bypass(BypassMode::Off);
+        assert_eq!(shared.read_into(&mut buf).bypass, BypassMode::Off);
+        shared.set_bypass(BypassMode::Matched);
+        let frame_params = shared.read_into(&mut buf);
         assert!((frame_params.ceiling_dbtp - LOSSY_CEILING_DBTP).abs() < 1e-6);
         assert!((frame_params.monitor_gain_db - (-6.5)).abs() < 1e-6);
         assert_eq!(frame_params.tracks.len(), 2);

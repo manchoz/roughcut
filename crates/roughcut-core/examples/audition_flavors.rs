@@ -80,7 +80,7 @@ fn run() -> Result<(), String> {
 
     let default_opts = PipelineOptions::default();
     let bypass_opts = PipelineOptions {
-        bypass: true,
+        bypass: roughcut_core::dsp::BypassMode::Matched,
         ..PipelineOptions::default()
     };
 

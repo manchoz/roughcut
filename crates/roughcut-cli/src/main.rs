@@ -7,7 +7,7 @@ use roughcut_core::config::{
     ResolvedTrackConfig, RuntimeOverrides, TrackOverride, WavBitDepth,
 };
 use roughcut_core::dsp::{
-    analyze_session, process_session_with_progress, PipelineOptions, PipelineOutput,
+    analyze_session, process_session_with_progress, BypassMode, PipelineOptions, PipelineOutput,
     SessionAnalysis,
 };
 use roughcut_core::export::{
@@ -22,6 +22,20 @@ use roughcut_core::progress::{ProgressEvent, ProgressStage};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliBypassMode {
+    Matched,
+    Raw,
+}
+
+fn bypass_mode_from_cli(value: Option<CliBypassMode>) -> BypassMode {
+    match value {
+        None => BypassMode::Off,
+        Some(CliBypassMode::Matched) => BypassMode::Matched,
+        Some(CliBypassMode::Raw) => BypassMode::Raw,
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliWavBitDepth {
@@ -99,11 +113,18 @@ struct Cli {
     #[arg(long)]
     mono_channels: bool,
 
-    /// Render loudness-matched dry A/B bypass signal instead of processed bus
-    #[arg(long)]
-    bypass: bool,
+    /// Render the dry mix. Bare --bypass uses matched loudness. --bypass=raw skips LUFS normalization. Both retain true-peak limiting.
+    #[arg(
+        long,
+        value_enum,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "matched",
+        value_name = "MODE"
+    )]
+    bypass: Option<CliBypassMode>,
 
-    /// Write a calibrated 24-bit WAV preview (-14.0 LUFS / -1.0 dBTP) for auditioning
+    /// Write a 24-bit WAV preview with the selected bypass mode and lossless peak ceiling
     #[arg(long, value_name = "OUT_WAV", conflicts_with = "out")]
     preview_wav: Option<PathBuf>,
 
@@ -330,12 +351,13 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         let session_name = session.name.clone();
         let source_path = session.source_path.clone();
         let sample_rate = session.metadata.sample_rate;
+        let bypass = bypass_mode_from_cli(cli.bypass);
         let report = export_session_owned(
             session,
             flavor.as_mut(),
             &resolved,
             &ExportOptions {
-                bypass: cli.bypass,
+                bypass,
                 date_override: None,
                 progress: progress_cb.clone(),
             },
@@ -356,7 +378,7 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
                 &resolved.flavor_name,
                 &report,
                 &resolved.tracks,
-                cli.bypass,
+                bypass,
             );
         }
         print_export_report(&report, sample_rate);
@@ -379,9 +401,10 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         return Ok(());
     }
 
+    let bypass = bypass_mode_from_cli(cli.bypass);
     let mut pipeline_opts =
         PipelineOptions::from_resolved_config(&resolved, resolved.export.lossless_true_peak_dbtp);
-    pipeline_opts.bypass = cli.bypass;
+    pipeline_opts.bypass = bypass;
 
     let output = process_session_with_progress(
         &session,
@@ -414,13 +437,13 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
             &resolved.flavor_name,
             &output,
             &resolved.tracks,
-            cli.bypass,
+            bypass,
         );
     }
 
     if let Some(out_wav) = cli.preview_wav.as_deref() {
         println!(
-            "Wrote 24-bit calibrated preview WAV: {} ({:.2} LUFS, {:.2} dBTP)",
+            "Wrote 24-bit preview WAV: {} ({:.2} LUFS, {:.2} dBTP)",
             out_wav.display(),
             output.finalizer.final_lufs,
             output.finalizer.final_true_peak_dbtp
@@ -548,7 +571,7 @@ fn print_export_session_header(
     flavor_name: &str,
     report: &ExportReport,
     track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
-    bypass: bool,
+    bypass: BypassMode,
 ) {
     let flavor_label = if flavor_name == flavor_id {
         flavor_id.to_owned()
@@ -583,7 +606,11 @@ fn print_export_session_header(
         format_db(report.sum_metrics.integrated_lufs),
         report.sum_metrics.crest_factor_db,
         report.auto_calibrate_gain_db,
-        if bypass { " | A/B BYPASS=ON" } else { "" }
+        match bypass {
+            BypassMode::Off => "",
+            BypassMode::Matched => " | A/B BYPASS=MATCH",
+            BypassMode::Raw => " | A/B BYPASS=RAW",
+        }
     );
 }
 
@@ -825,7 +852,7 @@ fn print_inspection(
     flavor_name: &str,
     out: &PipelineOutput,
     track_configs: &BTreeMap<usize, ResolvedTrackConfig>,
-    bypass: bool,
+    bypass: BypassMode,
 ) {
     print_session_header(
         &session.name,
@@ -847,7 +874,11 @@ fn print_inspection(
         format_db(out.sum_metrics.integrated_lufs),
         out.sum_metrics.crest_factor_db,
         out.auto_calibrate_gain_db,
-        if bypass { " | A/B BYPASS=ON" } else { "" }
+        match bypass {
+            BypassMode::Off => "",
+            BypassMode::Matched => " | A/B BYPASS=MATCH",
+            BypassMode::Raw => " | A/B BYPASS=RAW",
+        }
     );
     println!(
         "Final   : Pre-Norm={} | Norm={:+.2} dB | Final={} | TruePeak={} | LimGR={:.2} dB",
@@ -997,6 +1028,54 @@ mod tests {
         run_session(&store, &in_wav, &cli).expect("run_session bypass preview");
 
         let reloaded = load_session(&out_wav, &IngestOptions::default()).expect("reload bypass wav");
+        assert_eq!(reloaded.metadata.num_frames, frames);
+    }
+
+    #[test]
+    fn cli_bypass_modes_parse_and_render_raw_preview() {
+        let dir = TempDirGuard::new("bypass_modes");
+        let cfg_dir = dir.path().join("cfg");
+        let in_wav = dir.path().join("input.wav");
+        let raw_wav = dir.path().join("out_raw.wav");
+        let sr = 48_000u32;
+        let frames = sr as usize;
+
+        write_test_stereo_wav(&in_wav, sr, frames);
+
+        // Omitted -> Off
+        let omitted = Cli::try_parse_from(["roughcut", in_wav.to_str().unwrap()])
+            .expect("parse omitted bypass");
+        assert_eq!(bypass_mode_from_cli(omitted.bypass), BypassMode::Off);
+
+        // Bare `--bypass` -> Matched (and does NOT consume positional input path)
+        let bare = Cli::try_parse_from(["roughcut", "--bypass", in_wav.to_str().unwrap()])
+            .expect("parse bare bypass");
+        assert_eq!(bypass_mode_from_cli(bare.bypass), BypassMode::Matched);
+        assert_eq!(bare.input_path.as_deref(), Some(in_wav.as_path()));
+
+        // Explicit `--bypass=matched`
+        let matched =
+            Cli::try_parse_from(["roughcut", "--bypass=matched", in_wav.to_str().unwrap()])
+                .expect("parse matched bypass");
+        assert_eq!(bypass_mode_from_cli(matched.bypass), BypassMode::Matched);
+
+        // Explicit `--bypass=raw` + end-to-end preview WAV render
+        let raw = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--bypass=raw",
+            "--preview-wav",
+            raw_wav.to_str().unwrap(),
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse raw bypass");
+        assert_eq!(bypass_mode_from_cli(raw.bypass), BypassMode::Raw);
+
+        let store = ConfigStore::resolve(raw.config_dir.as_deref()).expect("resolve config store");
+        run_session(&store, &in_wav, &raw).expect("run_session raw bypass preview");
+        let reloaded =
+            load_session(&raw_wav, &IngestOptions::default()).expect("reload raw bypass wav");
         assert_eq!(reloaded.metadata.num_frames, frames);
     }
 

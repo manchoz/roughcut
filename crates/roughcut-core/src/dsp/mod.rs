@@ -14,7 +14,7 @@ pub mod primitives;
 #[cfg(test)]
 mod tests;
 
-pub use ab_bypass::{match_dry_buffer_to_wet_lufs, LoudnessMatchedBypass};
+pub use ab_bypass::{match_dry_buffer_to_wet_lufs, BypassMode, LoudnessMatchedBypass};
 pub use analysis::{
     analyze_session, analyze_stem, SessionAnalysis, StemAnalysis, StreamingSessionAnalyzer,
 };
