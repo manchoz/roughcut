@@ -6,7 +6,7 @@ use crate::audio::shared::{
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, FromSample, SampleFormat, SampleRate, SizedSample, Stream, StreamConfig,
+    BufferSize, DeviceId, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange,
 };
 use roughcut_core::config::{ResolvedConfig, UiMode};
@@ -28,6 +28,7 @@ type OpenedAudioStream = (Stream, Producer<AudioCommand>, Consumer<RetiredAudioR
 /// Enumerated audio output device descriptor for UI device selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioOutputDeviceInfo {
+    pub id: String,
     pub name: String,
     pub is_default: bool,
 }
@@ -36,8 +37,8 @@ pub struct AudioOutputDeviceInfo {
 pub struct AudioEngine {
     host: Option<cpal::Host>,
     stream: Option<Stream>,
-    selected_device_name: Option<String>,
-    active_device_name: Option<String>,
+    selected_device_id: Option<String>,
+    active_device_id: Option<String>,
     device_sr: u32,
     session_sr: u32,
     shared: Arc<AudioSharedParams>,
@@ -46,6 +47,10 @@ pub struct AudioEngine {
     retired_rx: Consumer<RetiredAudioResource>,
     last_error: Option<String>,
     last_loop: Option<(usize, usize)>,
+    #[cfg(test)]
+    test_devices: Vec<AudioOutputDeviceInfo>,
+    #[cfg(test)]
+    test_list_calls: std::cell::Cell<usize>,
 }
 
 impl AudioEngine {
@@ -63,8 +68,8 @@ impl AudioEngine {
         let mut engine = Self {
             host,
             stream: None,
-            selected_device_name: None,
-            active_device_name: None,
+            selected_device_id: None,
+            active_device_id: None,
             device_sr: 0,
             session_sr: 0,
             shared,
@@ -73,6 +78,10 @@ impl AudioEngine {
             retired_rx,
             last_error: None,
             last_loop: None,
+            #[cfg(test)]
+            test_devices: Vec::new(),
+            #[cfg(test)]
+            test_list_calls: std::cell::Cell::new(0),
         };
 
         if let Err(err) = engine.open_stream(DEFAULT_FALLBACK_SR) {
@@ -95,8 +104,8 @@ impl AudioEngine {
         Self {
             host: None,
             stream: None,
-            selected_device_name: None,
-            active_device_name: None,
+            selected_device_id: None,
+            active_device_id: None,
             device_sr: 0,
             session_sr: 0,
             shared,
@@ -105,7 +114,19 @@ impl AudioEngine {
             retired_rx,
             last_error: Some("headless test audio engine".to_owned()),
             last_loop: None,
+            test_devices: Vec::new(),
+            test_list_calls: std::cell::Cell::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_output_devices(&mut self, devices: Vec<AudioOutputDeviceInfo>) {
+        self.test_devices = devices;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_list_output_devices_calls(&self) -> usize {
+        self.test_list_calls.get()
     }
 
     /// Returns the shared lock-free parameter block read by the audio callback.
@@ -126,43 +147,52 @@ impl AudioEngine {
         self.last_error.as_deref()
     }
 
-    /// Returns the currently active `cpal` output device name, if a stream is open.
+    /// Returns the user-selected output device ID (`None` means system default).
     #[must_use]
-    pub fn active_device_name(&self) -> Option<&str> {
-        self.active_device_name.as_deref()
-    }
-
-    /// Returns the user-selected output device name (`None` means system default).
-    #[must_use]
-    pub fn selected_device_name(&self) -> Option<&str> {
-        self.selected_device_name.as_deref()
+    pub fn selected_device_id(&self) -> Option<&str> {
+        self.selected_device_id.as_deref()
     }
 
     /// Lists available audio output devices, placing the system default first.
     #[must_use]
     pub fn list_output_devices(&self) -> Vec<AudioOutputDeviceInfo> {
+        #[cfg(test)]
+        if self.host.is_none() {
+            self.test_list_calls.set(self.test_list_calls.get() + 1);
+            let mut devices = self.test_devices.clone();
+            sort_output_devices(&mut devices);
+            return devices;
+        }
+
         let Some(host) = self.host.as_ref() else {
             return Vec::new();
         };
-        let default_name = host
+        let default_id = host
             .default_output_device()
-            .and_then(|dev| dev.name().ok());
+            .and_then(|dev| dev.id().ok())
+            .map(|id| id.to_string());
 
         let mut devices = Vec::new();
         if let Ok(iter) = host.output_devices() {
             for dev in iter {
-                if let Ok(name) = dev.name() {
-                    let is_default = default_name.as_deref() == Some(name.as_str());
-                    devices.push(AudioOutputDeviceInfo { name, is_default });
-                }
+                let Ok(dev_id) = dev.id() else {
+                    continue;
+                };
+                let id = dev_id.to_string();
+                let name = dev
+                    .description()
+                    .map(|desc| desc.name().to_owned())
+                    .unwrap_or_else(|_| id.clone());
+                let is_default = default_id.as_deref() == Some(id.as_str());
+                devices.push(AudioOutputDeviceInfo {
+                    id,
+                    name,
+                    is_default,
+                });
             }
         }
 
-        devices.sort_by(|a, b| {
-            b.is_default
-                .cmp(&a.is_default)
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        sort_output_devices(&mut devices);
         devices
     }
 
@@ -349,11 +379,11 @@ impl AudioEngine {
         let _ = self.push_command(AudioCommand::UpdateCalibration(calib));
     }
 
-    /// Switches to `device_name` (`None` = system default) and seamlessly resumes at the
+    /// Switches to `device_id` (`None` = system default) and seamlessly resumes at the
     /// current playhead frame and playing state when a session is loaded.
     pub fn select_output_device(
         &mut self,
-        device_name: Option<String>,
+        device_id: Option<String>,
         current_session: Option<(
             &Arc<MultitrackSession>,
             &SessionAnalysis,
@@ -367,7 +397,7 @@ impl AudioEngine {
         let resume_frame = prev_snap.playhead_frame;
         let was_playing = prev_snap.is_playing;
 
-        self.selected_device_name = device_name;
+        self.selected_device_id = device_id;
         let target_sr = current_session.as_ref().map_or_else(
             || {
                 if self.session_sr > 0 {
@@ -450,27 +480,29 @@ impl AudioEngine {
             .host
             .as_ref()
             .ok_or_else(|| "audio host unavailable in headless mode".to_owned())?;
-        if let Some(wanted) = self.selected_device_name.as_deref() {
-            let devices = host
-                .output_devices()
-                .map_err(|e| format!("failed to enumerate audio output devices: {e}"))?;
-            for dev in devices {
-                if let Ok(name) = dev.name() {
-                    if name == wanted {
-                        return Ok((dev, name));
-                    }
-                }
+        if let Some(wanted) = self.selected_device_id.as_deref() {
+            let parsed_id = wanted
+                .parse::<DeviceId>()
+                .map_err(|e| format!("invalid audio output device id '{wanted}': {e}"))?;
+            let dev = host
+                .device_by_id(&parsed_id)
+                .ok_or_else(|| format!("audio output device '{wanted}' not found"))?;
+            if !dev.supports_output() {
+                return Err(format!(
+                    "audio device '{wanted}' does not support output"
+                ));
             }
-            return Err(format!("audio output device '{wanted}' not found"));
+            return Ok((dev, wanted.to_owned()));
         }
 
         let dev = host
             .default_output_device()
             .ok_or_else(|| "no default audio output device available".to_owned())?;
-        let name = dev
-            .name()
-            .unwrap_or_else(|_| "Default Output Device".to_owned());
-        Ok((dev, name))
+        let id = dev
+            .id()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|_| "default".to_owned());
+        Ok((dev, id))
     }
 
     fn should_reopen_stream(&self, target_sr: u32) -> bool {
@@ -478,11 +510,11 @@ impl AudioEngine {
             return true;
         };
 
-        let Ok((device, resolved_name)) = self.resolve_target_device() else {
+        let Ok((device, resolved_id)) = self.resolve_target_device() else {
             return true;
         };
 
-        if self.active_device_name.as_deref() != Some(resolved_name.as_str()) {
+        if self.active_device_id.as_deref() != Some(resolved_id.as_str()) {
             return true;
         }
 
@@ -497,30 +529,37 @@ impl AudioEngine {
         // Drop any existing stream on the UI thread before opening the replacement stream
         // so exclusive-mode backends never contend and dropped processors never free on audio threads.
         self.stream = None;
-        self.active_device_name = None;
+        self.active_device_id = None;
         self.device_sr = 0;
         self.drain_retired();
 
-        let (device, device_name) = self.resolve_target_device()?;
+        let (device, device_id) = self.resolve_target_device()?;
         let selection = select_stream_config(&device, preferred_sr)?;
+        let describe_device = || {
+            device
+                .description()
+                .map(|desc| desc.name().to_owned())
+                .unwrap_or_else(|_| device_id.clone())
+        };
 
         let (stream, cmd_tx, retired_rx) =
-            match self.try_open_with_config(&device, &selection.preferred_config, selection.format)
-            {
+            match self.try_open_with_config(&device, selection.preferred_config, selection.format) {
                 Ok(opened) => opened,
                 Err(first_err)
                     if !matches!(selection.preferred_config.buffer_size, BufferSize::Default) =>
                 {
-                    let mut fallback_cfg = selection.preferred_config.clone();
+                    let mut fallback_cfg = selection.preferred_config;
                     fallback_cfg.buffer_size = BufferSize::Default;
-                    self.try_open_with_config(&device, &fallback_cfg, selection.format)
+                    self.try_open_with_config(&device, fallback_cfg, selection.format)
                         .map_err(|fallback_err| {
+                            let device_name = describe_device();
                             format!(
                                 "failed to open output stream on '{device_name}': {first_err}; fallback failed: {fallback_err}"
                             )
                         })?
                 }
                 Err(err) => {
+                    let device_name = describe_device();
                     return Err(format!(
                         "failed to open output stream on '{device_name}': {err}"
                     ));
@@ -530,7 +569,7 @@ impl AudioEngine {
         self.stream = Some(stream);
         self.cmd_tx = cmd_tx;
         self.retired_rx = retired_rx;
-        self.active_device_name = Some(device_name);
+        self.active_device_id = Some(device_id);
         self.device_sr = selection.actual_sr;
         self.last_error = None;
         self.telemetry.set_stream_error(false);
@@ -545,7 +584,7 @@ impl AudioEngine {
     fn try_open_with_config(
         &self,
         device: &cpal::Device,
-        config: &StreamConfig,
+        config: StreamConfig,
         format: SampleFormat,
     ) -> Result<OpenedAudioStream, String> {
         let (cmd_tx, cmd_rx) = RingBuffer::new(CMD_RING_CAPACITY);
@@ -560,6 +599,15 @@ impl AudioEngine {
 
         let stream = match format {
             SampleFormat::F32 => build_typed_stream::<f32>(device, config, processor, telemetry_err),
+            SampleFormat::I32 => build_typed_stream::<i32>(device, config, processor, telemetry_err),
+            SampleFormat::I24 => {
+                build_typed_stream::<cpal::I24>(device, config, processor, telemetry_err)
+            }
+            SampleFormat::F64 => build_typed_stream::<f64>(device, config, processor, telemetry_err),
+            SampleFormat::U32 => build_typed_stream::<u32>(device, config, processor, telemetry_err),
+            SampleFormat::U24 => {
+                build_typed_stream::<cpal::U24>(device, config, processor, telemetry_err)
+            }
             SampleFormat::I16 => build_typed_stream::<i16>(device, config, processor, telemetry_err),
             SampleFormat::U16 => build_typed_stream::<u16>(device, config, processor, telemetry_err),
             other => {
@@ -593,16 +641,37 @@ struct StreamSelection {
     actual_sr: u32,
 }
 
+fn sort_output_devices(devices: &mut [AudioOutputDeviceInfo]) {
+    devices.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 fn is_supported_sample_format(format: SampleFormat) -> bool {
     matches!(
         format,
-        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+        SampleFormat::F32
+            | SampleFormat::I32
+            | SampleFormat::I24
+            | SampleFormat::F64
+            | SampleFormat::U32
+            | SampleFormat::U24
+            | SampleFormat::I16
+            | SampleFormat::U16
     )
 }
 
 fn format_rank(format: SampleFormat) -> u8 {
     match format {
-        SampleFormat::F32 => 3,
+        SampleFormat::F32 => 8,
+        SampleFormat::I32 => 7,
+        SampleFormat::I24 => 6,
+        SampleFormat::F64 => 5,
+        SampleFormat::U32 => 4,
+        SampleFormat::U24 => 3,
         SampleFormat::I16 => 2,
         SampleFormat::U16 => 1,
         _ => 0,
@@ -629,8 +698,8 @@ fn device_supports_sample_rate(device: &cpal::Device, target_sr: u32) -> bool {
     for range in ranges {
         if is_supported_sample_format(range.sample_format())
             && range.channels() >= 2
-            && range.min_sample_rate().0 <= target_sr
-            && target_sr <= range.max_sample_rate().0
+            && range.min_sample_rate() <= target_sr
+            && target_sr <= range.max_sample_rate()
         {
             return true;
         }
@@ -672,12 +741,12 @@ fn select_stream_config(device: &cpal::Device, preferred_sr: u32) -> Result<Stre
     let exact_match = ranges
         .iter()
         .copied()
-        .filter(|r| r.min_sample_rate().0 <= preferred_sr && preferred_sr <= r.max_sample_rate().0)
+        .filter(|r| r.min_sample_rate() <= preferred_sr && preferred_sr <= r.max_sample_rate())
         .max_by_key(|r| (channel_rank(r.channels()), format_rank(r.sample_format())))
-        .and_then(|r| r.try_with_sample_rate(SampleRate(preferred_sr)));
+        .and_then(|r| r.try_with_sample_rate(preferred_sr));
 
     if let Some(cfg) = exact_match {
-        let actual_sr = cfg.sample_rate().0;
+        let actual_sr = cfg.sample_rate();
         let format = cfg.sample_format();
         return Ok(StreamSelection {
             preferred_config: stream_config_from_supported(&cfg),
@@ -689,7 +758,7 @@ fn select_stream_config(device: &cpal::Device, preferred_sr: u32) -> Result<Stre
     // 2. Fall back to the device's default stereo output config (`StereoCubicResampler` handles rate).
     if let Ok(default_cfg) = device.default_output_config() {
         if is_supported_sample_format(default_cfg.sample_format()) && default_cfg.channels() >= 2 {
-            let actual_sr = default_cfg.sample_rate().0;
+            let actual_sr = default_cfg.sample_rate();
             let format = default_cfg.sample_format();
             return Ok(StreamSelection {
                 preferred_config: stream_config_from_supported(&default_cfg),
@@ -704,9 +773,9 @@ fn select_stream_config(device: &cpal::Device, preferred_sr: u32) -> Result<Stre
         .into_iter()
         .max_by_key(|r| (channel_rank(r.channels()), format_rank(r.sample_format())))
     {
-        let clamped_sr = preferred_sr.clamp(best.min_sample_rate().0, best.max_sample_rate().0);
-        let cfg = best.with_sample_rate(SampleRate(clamped_sr));
-        let actual_sr = cfg.sample_rate().0;
+        let clamped_sr = preferred_sr.clamp(best.min_sample_rate(), best.max_sample_rate());
+        let cfg = best.with_sample_rate(clamped_sr);
+        let actual_sr = cfg.sample_rate();
         let format = cfg.sample_format();
         return Ok(StreamSelection {
             preferred_config: stream_config_from_supported(&cfg),
@@ -720,10 +789,10 @@ fn select_stream_config(device: &cpal::Device, preferred_sr: u32) -> Result<Stre
 
 fn build_typed_stream<T>(
     device: &cpal::Device,
-    config: &StreamConfig,
+    config: StreamConfig,
     mut processor: AudioCallbackProcessor,
     telemetry_err: Arc<AudioTelemetry>,
-) -> Result<Stream, cpal::BuildStreamError>
+) -> Result<Stream, cpal::Error>
 where
     T: SizedSample + FromSample<f32>,
 {
@@ -751,4 +820,43 @@ where
         },
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_format_support_and_rank_ordering() {
+        let ranked = [
+            SampleFormat::F32,
+            SampleFormat::I32,
+            SampleFormat::I24,
+            SampleFormat::F64,
+            SampleFormat::U32,
+            SampleFormat::U24,
+            SampleFormat::I16,
+            SampleFormat::U16,
+        ];
+
+        for fmt in ranked {
+            assert!(
+                is_supported_sample_format(fmt),
+                "expected {fmt:?} to be supported"
+            );
+        }
+        assert!(!is_supported_sample_format(SampleFormat::I8));
+        assert_eq!(format_rank(SampleFormat::I8), 0);
+
+        for pair in ranked.windows(2) {
+            assert!(
+                format_rank(pair[0]) > format_rank(pair[1]),
+                "expected {:?} rank ({}) > {:?} rank ({})",
+                pair[0],
+                format_rank(pair[0]),
+                pair[1],
+                format_rank(pair[1])
+            );
+        }
+    }
 }

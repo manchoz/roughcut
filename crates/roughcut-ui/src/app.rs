@@ -131,6 +131,7 @@ pub struct RoughCutApp {
     workers: WorkerManager,
     file_open_hub: FileOpenHub,
     cached_devices: Vec<AudioOutputDeviceInfo>,
+    audio_menu_was_open: bool,
     setup_save_open: bool,
     setup_save_name: String,
     flavor_save_open: bool,
@@ -179,14 +180,13 @@ impl RoughCutApp {
             shared.set_ceiling_dbtp(state.active_preview_ceiling_dbtp());
             shared.set_monitor_gain_db(state.monitor_gain_db);
         }
-        let cached_devices = audio_engine.list_output_devices();
-
         Self {
             state,
             audio_engine,
             workers: WorkerManager::new(),
             file_open_hub,
-            cached_devices,
+            cached_devices: Vec::new(),
+            audio_menu_was_open: false,
             setup_save_open: false,
             setup_save_name: String::new(),
             flavor_save_open: false,
@@ -1616,15 +1616,19 @@ impl RoughCutApp {
                         None
                     };
 
-                    let audio_menu =
-                        draw_hardware_menu_button(ui, "audio_menu", "AUDIO", audio_dot, |ui| {
+                    let mut audio_menu_rendered = false;
+                    draw_hardware_menu_button(ui, "audio_menu", "AUDIO", audio_dot, |ui| {
+                        audio_menu_rendered = true;
+                        if !self.audio_menu_was_open {
+                            self.cached_devices = self.audio_engine.list_output_devices();
+                        }
                             ui.set_min_width(240.0);
                             ui.label(
                                 egui::RichText::new("OUTPUT DEVICE")
                                     .small()
                                     .color(TEXT_MUTED),
                             );
-                            let is_default_sel = self.audio_engine.selected_device_name().is_none();
+                            let is_default_sel = self.audio_engine.selected_device_id().is_none();
                             if ui
                                 .selectable_label(is_default_sel, "System Default")
                                 .clicked()
@@ -1634,8 +1638,8 @@ impl RoughCutApp {
                             }
                             let devices = self.cached_devices.clone();
                             for dev in devices {
-                                let is_sel = self.audio_engine.selected_device_name()
-                                    == Some(dev.name.as_str());
+                                let is_sel = self.audio_engine.selected_device_id()
+                                    == Some(dev.id.as_str());
                                 let label = if dev.is_default {
                                     format!("{} (Default)", dev.name)
                                 } else {
@@ -1643,7 +1647,7 @@ impl RoughCutApp {
                                 };
                                 if ui.selectable_label(is_sel, label).clicked() {
                                     ui.close_menu();
-                                    self.select_output_device(Some(dev.name), ctx);
+                                    self.select_output_device(Some(dev.id), ctx);
                                 }
                             }
 
@@ -1703,9 +1707,7 @@ impl RoughCutApp {
                             }
                         });
 
-                    if audio_menu.response.clicked() {
-                        self.cached_devices = self.audio_engine.list_output_devices();
-                    }
+                    self.audio_menu_was_open = audio_menu_rendered;
 
                     // `PRESETS` menu button
                     draw_hardware_menu_button(ui, "presets_menu", "PRESETS", None, |ui| {
@@ -2733,7 +2735,7 @@ impl RoughCutApp {
                         ui.label(egui::RichText::new(err).small().color(TEXT_PRIMARY));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("RETRY").clicked() {
-                                let dev = self.audio_engine.selected_device_name().map(str::to_owned);
+                                let dev = self.audio_engine.selected_device_id().map(str::to_owned);
                                 self.select_output_device(dev, ctx);
                             }
                         });
@@ -5136,6 +5138,193 @@ mod tests {
         inp.events.push(key_event(egui::Key::B, true));
         let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
         assert_eq!(app.state.bypass, BypassMode::Off);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_menu_refreshes_devices_on_first_open() {
+        fn collect_text_entries(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+            match shape {
+                egui::Shape::Text(ts) => {
+                    out.push((
+                        egui::Rect::from_min_size(ts.pos, ts.galley.size()),
+                        ts.galley.text().to_owned(),
+                    ));
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_text_entries(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn click_at(pos: egui::Pos2) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1360.0, 820.0),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            }
+        }
+
+        fn frame_input() -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1360.0, 820.0),
+                )),
+                ..Default::default()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "roughcut_audio_menu_refresh_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::resolve(Some(&dir)).expect("config store");
+        let mut app = RoughCutApp::new_for_test(store, FileOpenHub::new_with_cli_arg(None));
+
+        // Simulate hot-plugging DX3 Pro+ after app startup.
+        app.audio_engine.set_test_output_devices(vec![
+            AudioOutputDeviceInfo {
+                id: "coreaudio:builtin".to_owned(),
+                name: "Built-in Output".to_owned(),
+                is_default: true,
+            },
+            AudioOutputDeviceInfo {
+                id: "coreaudio:dx3".to_owned(),
+                name: "DX3 Pro+".to_owned(),
+                is_default: false,
+            },
+        ]);
+        assert_eq!(
+            app.audio_engine.test_list_output_devices_calls(),
+            0,
+            "startup must not enumerate output devices before AUDIO opens"
+        );
+
+        let ctx = egui::Context::default();
+        // Settle layout and locate the AUDIO menu button.
+        let mut audio_pos = None;
+        for _ in 0..2 {
+            let out = ctx.run(frame_input(), |ctx| app.update_ui(ctx));
+            let mut entries = Vec::new();
+            for s in &out.shapes {
+                collect_text_entries(&s.shape, &mut entries);
+            }
+            if let Some((rect, _)) = entries.into_iter().find(|(_, text)| text == "AUDIO") {
+                audio_pos = Some(rect.center());
+            }
+        }
+        let audio_pos = audio_pos.expect("AUDIO menu button must be visible");
+
+        // Open AUDIO menu: DX3 Pro+ must appear on the first open frame, calling list_output_devices once.
+        let out_open = ctx.run(click_at(audio_pos), |ctx| app.update_ui(ctx));
+        let mut entries = Vec::new();
+        for s in &out_open.shapes {
+            collect_text_entries(&s.shape, &mut entries);
+        }
+        // In egui bar menus, clicking opens the popup on the next immediate repaint frame.
+        let out_open = if entries.iter().any(|(_, t)| t == "DX3 Pro+") {
+            out_open
+        } else {
+            ctx.run(frame_input(), |ctx| app.update_ui(ctx))
+        };
+        let mut entries = Vec::new();
+        for s in &out_open.shapes {
+            collect_text_entries(&s.shape, &mut entries);
+        }
+        let dx3_pos = entries
+            .iter()
+            .find(|(_, t)| t == "DX3 Pro+")
+            .map(|(rect, _)| rect.center())
+            .unwrap_or_else(|| {
+                panic!(
+                    "DX3 Pro+ must appear on first AUDIO menu open; got: {:?}",
+                    entries.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(
+            app.audio_engine.test_list_output_devices_calls(),
+            1,
+            "list_output_devices must be called exactly once when AUDIO opens"
+        );
+
+        // Staying open across subsequent frames must not re-query devices.
+        let _ = ctx.run(frame_input(), |ctx| app.update_ui(ctx));
+        assert_eq!(
+            app.audio_engine.test_list_output_devices_calls(),
+            1,
+            "list_output_devices must not be re-called while AUDIO remains open"
+        );
+
+        // Click DX3 Pro+ row: must pass dev.id (not dev.name) and close the menu.
+        let _ = ctx.run(click_at(dx3_pos), |ctx| app.update_ui(ctx));
+        let _ = ctx.run(frame_input(), |ctx| app.update_ui(ctx));
+        assert_eq!(app.audio_engine.selected_device_id(), Some("coreaudio:dx3"));
+
+        // Hot-plug a second DAC and reopen AUDIO.
+        app.audio_engine.set_test_output_devices(vec![
+            AudioOutputDeviceInfo {
+                id: "coreaudio:builtin".to_owned(),
+                name: "Built-in Output".to_owned(),
+                is_default: true,
+            },
+            AudioOutputDeviceInfo {
+                id: "coreaudio:dx3".to_owned(),
+                name: "DX3 Pro+".to_owned(),
+                is_default: false,
+            },
+            AudioOutputDeviceInfo {
+                id: "coreaudio:dac2".to_owned(),
+                name: "Studio Monitor DAC".to_owned(),
+                is_default: false,
+            },
+        ]);
+
+        let out_reopen = ctx.run(click_at(audio_pos), |ctx| app.update_ui(ctx));
+        let mut entries = Vec::new();
+        for s in &out_reopen.shapes {
+            collect_text_entries(&s.shape, &mut entries);
+        }
+        let out_reopen = if entries.iter().any(|(_, t)| t == "Studio Monitor DAC") {
+            out_reopen
+        } else {
+            ctx.run(frame_input(), |ctx| app.update_ui(ctx))
+        };
+        let mut entries = Vec::new();
+        for s in &out_reopen.shapes {
+            collect_text_entries(&s.shape, &mut entries);
+        }
+        assert!(
+            entries.iter().any(|(_, t)| t == "Studio Monitor DAC"),
+            "newly connected DAC must appear on first AUDIO reopen frame"
+        );
+        assert_eq!(
+            app.audio_engine.test_list_output_devices_calls(),
+            2,
+            "list_output_devices must be called once more on reopen"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
