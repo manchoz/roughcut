@@ -398,16 +398,14 @@ impl AudioEngine {
         let was_playing = prev_snap.is_playing;
 
         self.selected_device_id = device_id;
-        let target_sr = current_session.as_ref().map_or_else(
-            || {
-                if self.session_sr > 0 {
-                    self.session_sr
-                } else {
-                    DEFAULT_FALLBACK_SR
-                }
-            },
-            |(session, ..)| session.metadata.sample_rate.max(1),
-        );
+        let fallback_sr = if self.session_sr > 0 {
+            self.session_sr
+        } else {
+            DEFAULT_FALLBACK_SR
+        };
+        let target_sr = current_session.as_ref().map_or(fallback_sr, |(session, ..)| {
+            session.metadata.sample_rate.max(1)
+        });
 
         if let Err(err) = self.open_stream(target_sr) {
             self.last_error = Some(err.clone());
