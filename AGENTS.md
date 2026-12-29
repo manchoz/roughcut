@@ -22,6 +22,7 @@ Do NOT preload `docs/*` or skills at session start. Load a file ONLY when the ta
 | `docs/FEASIBILITY.md` | Touching `.tp7/` 32-bit FLAC, `.wav.xz`, RIFF offset shifts, bypass architecture, crate choices, or RT budgets. |
 | `docs/DSP_MATH.md` | Implementing or tuning DSP equations, filter coefficients, or macro mappings (never invent DSP constants). |
 | `docs/mka_format_spec.md` | Touching `.mka` Matroska Audio ingest, EBML parsing, `manifest.json`, or `session.json` (v1..v3) validation. |
+| `GLOSSARY.md` / `docs/adr/` | Naming domain concepts, changing gain staging / calibration invariants, or checking prior architectural trade-offs. |
 | `.agents/skills/<domain>/SKILL.md` | Executing domain-specific workflows (e.g., `roughcut-audition`, release packaging, profiling). |
 
 When a doc exceeds 150 lines, run `rg -n "^## "` first and read only the matching section.

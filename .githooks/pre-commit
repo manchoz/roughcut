@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fast local guardrail matching CI (.github/workflows/ci.yml)
+if rg -i '\b(nagra|neve|ssl|api)\b' crates/; then
+  echo "error: commercial trademark term detected in crates/" >&2
+  exit 1
+fi
+
+cargo check --workspace --message-format=short --quiet
