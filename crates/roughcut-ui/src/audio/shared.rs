@@ -531,6 +531,7 @@ pub enum AudioCommand {
     },
     UpdateAutoTrims {
         trims: [f32; MAX_LIVE_TRACKS],
+        is_silent: [bool; MAX_LIVE_TRACKS],
         len: usize,
         ramp_ms: f32,
     },
@@ -693,12 +694,14 @@ impl AudioCallbackProcessor {
                 }
                 AudioCommand::UpdateAutoTrims {
                     trims,
+                    is_silent,
                     len,
                     ramp_ms,
                 } => {
                     if let Some(slot) = self.active.as_deref_mut() {
                         let n = len.min(MAX_LIVE_TRACKS);
-                        slot.graph.update_auto_trims(&trims[..n], ramp_ms);
+                        slot.graph
+                            .update_auto_trim_states(&trims[..n], &is_silent[..n], ramp_ms);
                     }
                 }
                 AudioCommand::UpdateTotalFrames(total_frames) => {
@@ -909,6 +912,7 @@ mod tests {
             setup_name: None,
             macros: MacroSettings::default(),
             auto_gain_target_dbfs: -18.0,
+            auto_trim_mode: roughcut_core::config::AutoTrimMode::Linked,
             subsonic_hpf_hz: 35.0,
             tame_crest_threshold_db: 16.0,
             include_silent_tracks: false,

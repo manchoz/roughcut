@@ -43,7 +43,7 @@ pub fn calc_auto_calibrate_gain_db_with_params(
         12.0
     };
     let cf_offset = (cf - 12.0).clamp(-4.0, 8.0);
-    (l_ref - integrated_lufs - k_cf * cf_offset).clamp(-15.0, 15.0)
+    (l_ref - integrated_lufs - k_cf * cf_offset).clamp(-24.0, 15.0)
 }
 
 /// Closed-form Auto-Calibrate gain in dB for a built-in [`FlavorEngine`] (`DSP_MATH.md` §2).

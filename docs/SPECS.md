@@ -62,15 +62,15 @@ roughcut/
 ### Pass 1: Offline Analysis & Deterministic Pre-Conditioning
 
 1. **Session Scan:** Computes integrated LUFS (`ebur128`), RMS, and **Crest Factor** (dB) per stem and on the raw sum. Identifies the **top 3 highest-energy timestamps** for quick-jump markers in the UI.
-2. **Auto-Gain Staging (`TRIM`):** Normalizes each active stem to a nominal working level (default target -18.0 dBFS RMS, overridable by setup profile or user trim).
+2. **Auto-Gain Staging (`TRIM`):** Aligns active stems to a nominal working level (default target -18.0 dBFS RMS) using `auto_trim_mode` (`linked` default anchors all stems to the loudest non-silent stem to preserve recorded balance; `independent` levels each stem separately; `off` disables automatic trim), overridable by setup profile, sidecar, CLI `--auto-trim`, GUI `STEMS` drawer selector, or manual `User Trim`.
 3. **Master Subsonic Filter:** Linear/transparent high-pass filter (30–40 Hz) prior to non-linear bus stages.
 4. **Auto-Peak Tamer (`TAME` per channel):**
-   * Automatically enabled when a stem's Crest Factor exceeds 16.0 dB (overridable via boolean `TAME` toggle per track; no manual compression knobs exposed on input channels).
+   * Automatically enabled when a stem's Crest Factor exceeds 16.0 dB **and** its post-auto-trim peak exceeds `-9.0 dBFS` (the soft-knee entry; overridable via boolean `TAME` toggle per track; no manual compression knobs exposed on input channels).
    * Applies a transparent soft-knee peak tamer (~2:1 ratio, fast-medium attack, adaptive release) acting exclusively on isolated peaks above -6.0 dBFS nominal.
 
 ### Pass 2: Summing, Auto-Calibration & Mastering Flavors
 
-Before entering the selected Master Flavor, an **Auto-Calibrate** gain stage scales the summed signal into the processor's sweet spot to yield **2.0–4.0 dB of natural Gain Reduction**.
+Before entering the selected Master Flavor, an **Auto-Calibrate** gain stage (`[-24.0, +15.0]` dB, measured on the pre-conditioned stereo sum **before** per-stem Flavor stages for live/offline parity) scales the summed signal into the processor's sweet spot to yield **2.0–4.0 dB of natural Gain Reduction**. Live Preview freezes calibration while `Solo` is active; Offline Export recalibrates on soloed stems.
 
 #### Built-in Flavor Engines (5 Orthogonal Historical Archetypes)
 
@@ -171,7 +171,7 @@ Managed via `directories` in OS-standard config paths (`~/.config/roughcut/` on 
 ### `roughcut-cli` (`roughcut`)
 
 * Exposes full core functionality headlessly:
-  `roughcut <input_path> [--setup <name>] [--flavor <swiss-71|tube-60|brit-70|us-2520|vca-bus>] [--drive <0..1>] [--glue <0..1>] [--tone <-1..1>] [--width <0..2>] [--bypass[=matched|raw]] [--out <formats>] [--max-size <MB>] [--trim-silence]`
+  `roughcut <input_path> [--setup <name>] [--flavor <swiss-71|tube-60|brit-70|us-2520|vca-bus>] [--auto-trim <linked|independent|off>] [--drive <0..1>] [--glue <0..1>] [--tone <-1..1>] [--width <0..2>] [--bypass[=matched|raw]] [--out <formats>] [--max-size <MB>] [--trim-silence]`
 * Omission selects FLAVOR. Bare `--bypass` selects MATCH without consuming the positional input. Explicit values require `=`. See [dry reference examples](USAGE.md#match-and-raw-dry-references).
 * Utility flags: `--init-config`, `--inspect` (prints metadata, `acid` BPM, active `.tp7/`/`wv` channels, LUFS, Crest Factor), `--save-session`.
 

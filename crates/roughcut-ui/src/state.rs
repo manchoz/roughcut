@@ -144,6 +144,7 @@ pub struct AppState {
     pub bypass: BypassMode,
     pub monitor_gain_db: f32,
     pub auto_gain_target_dbfs: f32,
+    pub auto_trim_mode: roughcut_core::config::AutoTrimMode,
     pub subsonic_hpf_hz: f32,
     pub tame_crest_threshold_db: f32,
     pub include_silent_tracks: bool,
@@ -187,6 +188,7 @@ impl AppState {
             bypass: BypassMode::Off,
             monitor_gain_db: 0.0,
             auto_gain_target_dbfs: global_config.defaults.auto_gain_target_dbfs,
+            auto_trim_mode: global_config.defaults.auto_trim_mode,
             subsonic_hpf_hz: global_config.defaults.subsonic_hpf_hz,
             tame_crest_threshold_db: global_config.defaults.tame_crest_threshold_db,
             include_silent_tracks: global_config.defaults.include_silent_tracks,
@@ -240,6 +242,7 @@ impl AppState {
         self.active_setup = resolved_config.setup_name;
         self.macros = resolved_config.macros.clamped();
         self.auto_gain_target_dbfs = resolved_config.auto_gain_target_dbfs;
+        self.auto_trim_mode = resolved_config.auto_trim_mode;
         self.subsonic_hpf_hz = resolved_config.subsonic_hpf_hz;
         self.tame_crest_threshold_db = resolved_config.tame_crest_threshold_db;
         self.include_silent_tracks = resolved_config.include_silent_tracks;
@@ -378,10 +381,12 @@ impl AppState {
 
         let prev_include_silent = self.include_silent_tracks;
         let prev_ag = self.auto_gain_target_dbfs;
+        let prev_auto_trim_mode = self.auto_trim_mode;
         let prev_hpf = self.subsonic_hpf_hz;
         let prev_tame = self.tame_crest_threshold_db;
 
         self.auto_gain_target_dbfs = self.global_config.defaults.auto_gain_target_dbfs;
+        self.auto_trim_mode = self.global_config.defaults.auto_trim_mode;
         self.subsonic_hpf_hz = self.global_config.defaults.subsonic_hpf_hz;
         self.tame_crest_threshold_db = self.global_config.defaults.tame_crest_threshold_db;
         self.include_silent_tracks = self.global_config.defaults.include_silent_tracks;
@@ -390,6 +395,9 @@ impl AppState {
             self.active_setup = Some(s.name.clone());
             if let Some(v) = s.auto_gain_target_dbfs {
                 self.auto_gain_target_dbfs = v;
+            }
+            if let Some(v) = s.auto_trim_mode {
+                self.auto_trim_mode = v;
             }
             if let Some(v) = s.subsonic_hpf_hz {
                 self.subsonic_hpf_hz = v;
@@ -412,6 +420,7 @@ impl AppState {
         }
 
         let needs_reanalyze = (self.auto_gain_target_dbfs - prev_ag).abs() > 1e-5
+            || self.auto_trim_mode != prev_auto_trim_mode
             || (self.subsonic_hpf_hz - prev_hpf).abs() > 1e-5
             || (self.tame_crest_threshold_db - prev_tame).abs() > 1e-5;
 
@@ -432,10 +441,11 @@ impl AppState {
             let new_analysis_opt = {
                 let sess = self.session.as_ref().expect("session checked above");
                 sess.session.as_ref().map(|arc| {
-                    roughcut_core::dsp::analyze_session(
+                    roughcut_core::dsp::analyze_session_with_mode(
                         arc,
                         self.auto_gain_target_dbfs,
                         self.tame_crest_threshold_db,
+                        self.auto_trim_mode,
                     )
                 })
             };
@@ -504,6 +514,43 @@ impl AppState {
         }
 
         Ok(SetupApplyEffect::ControlsOnly)
+    }
+
+    /// Switches `auto_trim_mode` and re-applies the Pass 1 trim policy in place when analysis exists.
+    /// Returns `(auto_trims, is_silent_flags)` if live audio strips should be updated.
+    pub fn set_auto_trim_mode(
+        &mut self,
+        mode: roughcut_core::config::AutoTrimMode,
+    ) -> Option<(Vec<f32>, Vec<bool>)> {
+        if self.auto_trim_mode == mode {
+            return None;
+        }
+        self.auto_trim_mode = mode;
+        let sess = self.session.as_mut()?;
+        let an = sess.analysis.as_mut()?;
+        roughcut_core::dsp::apply_auto_trim_policy(
+            &mut an.stems,
+            self.auto_gain_target_dbfs,
+            self.tame_crest_threshold_db,
+            mode,
+        );
+        let mut trims = Vec::with_capacity(sess.tracks.len());
+        let mut silents = Vec::with_capacity(sess.tracks.len());
+        for (idx, track) in sess.tracks.iter_mut().enumerate() {
+            if let Some(sa) =
+                roughcut_core::dsp::find_stem_analysis(an, idx, track.track_index)
+            {
+                track.is_silent = sa.is_silent;
+                track.auto_trim_db = if sa.is_silent { 0.0 } else { sa.auto_trim_db };
+                track.auto_tame_recommended = sa.auto_tame_recommended;
+                if !track.user_touched {
+                    track.tame = !sa.is_silent && sa.auto_tame_recommended;
+                }
+            }
+            trims.push(track.auto_trim_db);
+            silents.push(track.is_silent);
+        }
+        Some((trims, silents))
     }
 
     /// Toggles `fmt` in `export_config.formats`, keeping at least one active format selected.
@@ -579,6 +626,7 @@ impl AppState {
             setup_name: self.active_setup.clone(),
             macros: self.macros.clamped(),
             auto_gain_target_dbfs: self.auto_gain_target_dbfs,
+            auto_trim_mode: self.auto_trim_mode,
             subsonic_hpf_hz: self.subsonic_hpf_hz,
             tame_crest_threshold_db: self.tame_crest_threshold_db,
             include_silent_tracks: self.include_silent_tracks,
@@ -643,6 +691,7 @@ impl AppState {
                 width: Some(macros.width),
             },
             auto_gain_target_dbfs: Some(self.auto_gain_target_dbfs),
+            auto_trim_mode: Some(self.auto_trim_mode),
             subsonic_hpf_hz: Some(self.subsonic_hpf_hz),
             tame_crest_threshold_db: Some(self.tame_crest_threshold_db),
             include_silent_tracks: Some(self.include_silent_tracks),
@@ -693,6 +742,7 @@ impl AppState {
             name: name.to_owned(),
             description: None,
             auto_gain_target_dbfs: Some(self.auto_gain_target_dbfs),
+            auto_trim_mode: Some(self.auto_trim_mode),
             subsonic_hpf_hz: Some(self.subsonic_hpf_hz),
             tame_crest_threshold_db: Some(self.tame_crest_threshold_db),
             include_silent_tracks: Some(self.include_silent_tracks),
@@ -1106,6 +1156,7 @@ mod tests {
             name: "hot-ag".to_owned(),
             description: None,
             auto_gain_target_dbfs: Some(-12.0),
+            auto_trim_mode: None,
             subsonic_hpf_hz: Some(45.0),
             tame_crest_threshold_db: Some(14.0),
             include_silent_tracks: None,
@@ -1125,6 +1176,7 @@ mod tests {
             name: "with-silent".to_owned(),
             description: None,
             auto_gain_target_dbfs: None,
+            auto_trim_mode: None,
             subsonic_hpf_hz: None,
             tame_crest_threshold_db: None,
             include_silent_tracks: Some(true),

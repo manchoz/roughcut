@@ -489,6 +489,65 @@ impl GlobalConfig {
     }
 }
 
+/// Pass 1 Auto-Trim policy (`docs/adr/0001-input-gain-staging-and-calibration.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoTrimMode {
+    /// One shared offset anchored to the loudest non-silent stem (preserves mix balance).
+    #[default]
+    Linked,
+    /// Normalize each non-silent stem independently to `auto_gain_target_dbfs`.
+    Independent,
+    /// Disable automatic Pass 1 trim (`auto_trim_db = 0.0`).
+    Off,
+}
+
+impl AutoTrimMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linked => "linked",
+            Self::Independent => "independent",
+            Self::Off => "off",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Linked => "LINKED",
+            Self::Independent => "INDEP",
+            Self::Off => "OFF",
+        }
+    }
+
+    #[must_use]
+    pub const fn all() -> [Self; 3] {
+        [Self::Linked, Self::Independent, Self::Off]
+    }
+}
+
+impl fmt::Display for AutoTrimMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AutoTrimMode {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linked" => Ok(Self::Linked),
+            "independent" | "indep" => Ok(Self::Independent),
+            "off" | "none" => Ok(Self::Off),
+            other => Err(ConfigError::Validation(format!(
+                "unknown auto_trim_mode '{other}': expected 'linked', 'independent', or 'off'"
+            ))),
+        }
+    }
+}
+
 /// Default DSP and ingest behavior in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -499,6 +558,8 @@ pub struct ProcessingDefaults {
     pub setup: Option<String>,
     /// Auto-gain staging target level (`-18.0 dBFS` nominal).
     pub auto_gain_target_dbfs: f32,
+    /// Pass 1 Auto-Trim policy (`linked` default preserves recorded mix balance).
+    pub auto_trim_mode: AutoTrimMode,
     /// Master subsonic high-pass cutoff in Hz (`35.0 Hz` nominal).
     pub subsonic_hpf_hz: f32,
     /// Crest factor threshold above which per-channel `TAME` activates automatically (`16.0 dB`).
@@ -515,6 +576,7 @@ impl Default for ProcessingDefaults {
             flavor: FlavorEngine::default().id().to_owned(),
             setup: None,
             auto_gain_target_dbfs: -18.0,
+            auto_trim_mode: AutoTrimMode::default(),
             subsonic_hpf_hz: 35.0,
             tame_crest_threshold_db: 16.0,
             include_silent_tracks: false,
@@ -821,6 +883,8 @@ pub struct SetupProfile {
     #[serde(default)]
     pub auto_gain_target_dbfs: Option<f32>,
     #[serde(default)]
+    pub auto_trim_mode: Option<AutoTrimMode>,
+    #[serde(default)]
     pub subsonic_hpf_hz: Option<f32>,
     #[serde(default)]
     pub tame_crest_threshold_db: Option<f32>,
@@ -838,6 +902,7 @@ impl SetupProfile {
             name: name.into(),
             description: None,
             auto_gain_target_dbfs: None,
+            auto_trim_mode: None,
             subsonic_hpf_hz: None,
             tame_crest_threshold_db: None,
             include_silent_tracks: None,
@@ -967,6 +1032,7 @@ pub struct SessionSidecar {
     pub flavor: Option<String>,
     pub macros: MacroOverrides,
     pub auto_gain_target_dbfs: Option<f32>,
+    pub auto_trim_mode: Option<AutoTrimMode>,
     pub subsonic_hpf_hz: Option<f32>,
     pub tame_crest_threshold_db: Option<f32>,
     pub include_silent_tracks: Option<bool>,
@@ -983,6 +1049,7 @@ impl Default for SessionSidecar {
             flavor: None,
             macros: MacroOverrides::default(),
             auto_gain_target_dbfs: None,
+            auto_trim_mode: None,
             subsonic_hpf_hz: None,
             tame_crest_threshold_db: None,
             include_silent_tracks: None,
@@ -1026,6 +1093,7 @@ pub struct RuntimeOverrides {
     pub flavor: Option<String>,
     pub macros: MacroOverrides,
     pub auto_gain_target_dbfs: Option<f32>,
+    pub auto_trim_mode: Option<AutoTrimMode>,
     pub subsonic_hpf_hz: Option<f32>,
     pub tame_crest_threshold_db: Option<f32>,
     pub include_silent_tracks: Option<bool>,
@@ -1173,6 +1241,7 @@ pub struct ResolvedConfig {
     pub setup_name: Option<String>,
     pub macros: MacroSettings,
     pub auto_gain_target_dbfs: f32,
+    pub auto_trim_mode: AutoTrimMode,
     pub subsonic_hpf_hz: f32,
     pub tame_crest_threshold_db: f32,
     pub include_silent_tracks: bool,

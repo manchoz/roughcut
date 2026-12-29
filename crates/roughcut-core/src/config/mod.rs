@@ -7,11 +7,11 @@ pub mod types;
 pub use resolve::resolve_config;
 pub use store::{ConfigStore, CONFIG_DIR_ENV};
 pub use types::{
-    validate_profile_name, ConfigError, ExportConfig, ExportFormat, ExportOverrides, FlavorEngine,
-    FlavorProfile, GlobalConfig, MacroOverrides, MacroSettings, MetadataConfig, MetadataOverrides,
-    OutputDirectoryMode, ProcessingDefaults, ResolvedConfig, ResolvedMetadataConfig,
-    ResolvedTrackConfig, RuntimeOverrides, SessionSidecar, SetupProfile, TrackOverride, UiConfig,
-    UiMode, WavBitDepth, CONFIG_SCHEMA_VERSION, MAX_RECENT_SESSIONS,
+    validate_profile_name, AutoTrimMode, ConfigError, ExportConfig, ExportFormat, ExportOverrides,
+    FlavorEngine, FlavorProfile, GlobalConfig, MacroOverrides, MacroSettings, MetadataConfig,
+    MetadataOverrides, OutputDirectoryMode, ProcessingDefaults, ResolvedConfig,
+    ResolvedMetadataConfig, ResolvedTrackConfig, RuntimeOverrides, SessionSidecar, SetupProfile,
+    TrackOverride, UiConfig, UiMode, WavBitDepth, CONFIG_SCHEMA_VERSION, MAX_RECENT_SESSIONS,
 };
 
 #[cfg(test)]

@@ -814,13 +814,20 @@ impl RoughCutApp {
                     }
                 }
                 WorkerEvent::AnalysisReady {
-                    analysis,
+                    mut analysis,
                     total_frames,
                     ..
                 } => {
+                    roughcut_core::dsp::apply_auto_trim_policy(
+                        &mut analysis.stems,
+                        self.state.auto_gain_target_dbfs,
+                        self.state.tame_crest_threshold_db,
+                        self.state.auto_trim_mode,
+                    );
                     let is_playing = self.audio_engine.telemetry().snapshot().is_playing;
                     let ramp_ms = if is_playing { 300.0 } else { 0.0 };
                     let mut auto_trims = Vec::new();
+                    let mut is_silent_flags = Vec::new();
                     let mut calib_opt = None;
                     let mut has_ram = false;
                     let track_map = self.state.resolved_track_map(false);
@@ -864,6 +871,7 @@ impl RoughCutApp {
                                 }
                             }
                             auto_trims.push(track.auto_trim_db);
+                            is_silent_flags.push(track.is_silent);
                         }
 
                         if let Some(ram) = &sess.session {
@@ -911,7 +919,11 @@ impl RoughCutApp {
                         let tracks = self.state.live_track_params();
                         self.audio_engine.shared().set_tracks(&tracks);
                         if !auto_trims.is_empty() {
-                            self.audio_engine.update_auto_trims(&auto_trims, ramp_ms);
+                            self.audio_engine.update_auto_trim_states(
+                                &auto_trims,
+                                &is_silent_flags,
+                                ramp_ms,
+                            );
                         }
                         if let Some(cal) = calib_opt {
                             let cal_ramp =
@@ -1838,6 +1850,78 @@ impl RoughCutApp {
         }
     }
 
+    fn draw_auto_trim_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        accent: egui::Color32,
+        is_playing: bool,
+    ) -> bool {
+        let mut pending_auto_trim_mode = None;
+        let current_mode = self.state.auto_trim_mode;
+        egui::Frame::none()
+            .fill(BG_RECESS)
+            .inner_margin(egui::Margin::symmetric(10.0, 9.0))
+            .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        embossed_label(
+                            ui,
+                            "AUTO-TRIM",
+                            egui::FontId::new(9.5, egui::FontFamily::Proportional),
+                            TEXT_ENGRAVED,
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for mode in roughcut_core::config::AutoTrimMode::all()
+                                    .into_iter()
+                                    .rev()
+                                {
+                                    let active = current_mode == mode;
+                                    let pill_w = match mode {
+                                        roughcut_core::config::AutoTrimMode::Linked => 48.0,
+                                        roughcut_core::config::AutoTrimMode::Independent => 44.0,
+                                        roughcut_core::config::AutoTrimMode::Off => 41.0,
+                                    };
+                                    let tip = match mode {
+                                        roughcut_core::config::AutoTrimMode::Linked => {
+                                            "Session-linked: shared offset anchored to loudest stem (preserves mix balance)"
+                                        }
+                                        roughcut_core::config::AutoTrimMode::Independent => {
+                                            "Independent: normalize each stem to target RMS"
+                                        }
+                                        roughcut_core::config::AutoTrimMode::Off => {
+                                            "Off: disable automatic Pass 1 trim (0.0 dB)"
+                                        }
+                                    };
+                                    if draw_format_micro_pill(ui, mode.label(), active, accent, pill_w)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        pending_auto_trim_mode = Some(mode);
+                                    }
+                                }
+                            },
+                        );
+                    },
+                );
+            });
+        if let Some(mode) = pending_auto_trim_mode {
+            if let Some((trims, silents)) = self.state.set_auto_trim_mode(mode) {
+                let ramp_ms = if is_playing { 60.0 } else { 0.0 };
+                self.audio_engine
+                    .update_auto_trim_states(&trims, &silents, ramp_ms);
+                return true;
+            }
+        }
+        false
+    }
+
     fn draw_stems_drawer(&mut self, ctx: &egui::Context, telemetry: &TelemetrySnapshot) {
         if !self.state.stems_drawer_open || self.state.session.is_none() {
             return;
@@ -1860,6 +1944,11 @@ impl RoughCutApp {
             )
             .show(ctx, |ui| {
                 let panel_rect = ui.max_rect();
+                ui.spacing_mut().item_spacing.y = 0.0;
+
+                if self.draw_auto_trim_bar(ui, accent, telemetry.is_playing) {
+                    mix_changed = true;
+                }
 
                 let avail_h = ui.available_height();
                 egui::ScrollArea::vertical()
@@ -2493,6 +2582,10 @@ impl RoughCutApp {
         let any_solo = self.state.any_solo_active();
         let mut mix_changed = false;
         let mut solo_changed = false;
+        let player_accent = flavor_accent(self.state.flavor_engine);
+        if self.draw_auto_trim_bar(ui, player_accent, telemetry.is_playing) {
+            mix_changed = true;
+        }
         let row_h = 34.0;
         let header_h = 18.0;
 

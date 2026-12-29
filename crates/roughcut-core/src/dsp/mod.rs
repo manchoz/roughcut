@@ -16,7 +16,8 @@ mod tests;
 
 pub use ab_bypass::{match_dry_buffer_to_wet_lufs, BypassMode, LoudnessMatchedBypass};
 pub use analysis::{
-    analyze_session, analyze_stem, SessionAnalysis, StemAnalysis, StreamingSessionAnalyzer,
+    analyze_session, analyze_session_with_mode, analyze_stem, apply_auto_trim_policy,
+    SessionAnalysis, StemAnalysis, StreamingSessionAnalyzer, TAME_KNEE_ENTRY_DBFS,
 };
 pub use calibrate::{
     calc_auto_calibrate_gain, calc_auto_calibrate_gain_db,

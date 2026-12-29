@@ -3,12 +3,12 @@ mod progress;
 use clap::{Parser, ValueEnum};
 use progress::CliProgress;
 use roughcut_core::config::{
-    ConfigStore, ExportFormat, ExportOverrides, MacroOverrides, OutputDirectoryMode,
+    AutoTrimMode, ConfigStore, ExportFormat, ExportOverrides, MacroOverrides, OutputDirectoryMode,
     ResolvedTrackConfig, RuntimeOverrides, TrackOverride, WavBitDepth,
 };
 use roughcut_core::dsp::{
-    analyze_session, process_session_with_progress, BypassMode, PipelineOptions, PipelineOutput,
-    SessionAnalysis,
+    analyze_session_with_mode, process_session_with_progress, BypassMode, PipelineOptions,
+    PipelineOutput, SessionAnalysis,
 };
 use roughcut_core::export::{
     export_session_owned, write_preview_wav_24bit, ExportOptions, ExportReport,
@@ -34,6 +34,23 @@ fn bypass_mode_from_cli(value: Option<CliBypassMode>) -> BypassMode {
         None => BypassMode::Off,
         Some(CliBypassMode::Matched) => BypassMode::Matched,
         Some(CliBypassMode::Raw) => BypassMode::Raw,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliAutoTrimMode {
+    Linked,
+    Independent,
+    Off,
+}
+
+impl From<CliAutoTrimMode> for AutoTrimMode {
+    fn from(val: CliAutoTrimMode) -> Self {
+        match val {
+            CliAutoTrimMode::Linked => Self::Linked,
+            CliAutoTrimMode::Independent => Self::Independent,
+            CliAutoTrimMode::Off => Self::Off,
+        }
     }
 }
 
@@ -112,6 +129,10 @@ struct Cli {
     /// Treat interleaved >2-channel .wav/.wv channels as individual mono tracks
     #[arg(long)]
     mono_channels: bool,
+
+    /// Pass 1 Auto-Trim policy (linked preserves jam balance; independent levels each stem; off disables)
+    #[arg(long, value_enum, value_name = "MODE")]
+    auto_trim: Option<CliAutoTrimMode>,
 
     /// Render the dry mix. Bare --bypass uses matched loudness. --bypass=raw skips LUFS normalization. Both retain true-peak limiting.
     #[arg(
@@ -273,6 +294,9 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         if cli.include_silent {
             sidecar.include_silent_tracks = Some(true);
         }
+        if let Some(mode) = cli.auto_trim {
+            sidecar.auto_trim_mode = Some(AutoTrimMode::from(mode));
+        }
         apply_export_overrides_to_sidecar(&mut sidecar.export, &export_overrides);
         merge_track_overrides_into_sidecar(
             &mut sidecar.tracks,
@@ -292,6 +316,7 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
             tone: cli.tone,
             width: cli.width,
         },
+        auto_trim_mode: cli.auto_trim.map(AutoTrimMode::from),
         include_silent_tracks: cli.include_silent.then_some(true),
         export: export_overrides,
         tracks: track_overrides,
@@ -391,10 +416,11 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
             ProgressStage::Analysis,
             format!("{} tracks", session.tracks.len()),
         ));
-        let analysis = analyze_session(
+        let analysis = analyze_session_with_mode(
             &session,
             resolved.auto_gain_target_dbfs,
             resolved.tame_crest_threshold_db,
+            resolved.auto_trim_mode,
         );
         progress.finish();
         print_pass1_inspection(&session, &analysis, &resolved.tracks);

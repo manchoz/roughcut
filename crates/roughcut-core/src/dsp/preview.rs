@@ -454,11 +454,19 @@ impl LiveChannelStrip {
         self.is_silent
     }
 
-    /// Updates the strip's Pass 1 `auto_trim_db` (used for live reconciliation after async Pass 1).
-    /// When `ramp_ms > 0.0`, adjusts the dedicated `auto_trim_smoother` time constant for a
-    /// click-free ramp without slowing manual `trim_db` edits; when `ramp_ms <= 0.0`, snaps immediately.
+    /// Updates the strip's Pass 1 `auto_trim_db` while keeping `is_silent` unchanged.
+    /// Use [`Self::set_auto_trim_state`] to reconcile both authoritative `is_silent` and
+    /// `auto_trim_db` after async Pass 1. When `ramp_ms > 0.0`, adjusts the dedicated
+    /// `auto_trim_smoother` time constant for a click-free ramp without slowing manual `trim_db`
+    /// edits; when `ramp_ms <= 0.0`, snaps immediately.
     pub fn set_auto_trim_db(&mut self, auto_trim_db: f32, ramp_ms: f32) {
-        let clean = if self.is_silent {
+        self.set_auto_trim_state(auto_trim_db, self.is_silent, ramp_ms);
+    }
+
+    /// Reconciles both authoritative `is_silent` and `auto_trim_db` from Pass 1 analysis.
+    pub fn set_auto_trim_state(&mut self, auto_trim_db: f32, is_silent: bool, ramp_ms: f32) {
+        self.is_silent = is_silent;
+        let clean = if is_silent {
             0.0
         } else {
             sanitize_finite(auto_trim_db, self.auto_trim_db)
@@ -1283,10 +1291,20 @@ impl PreviewDspGraph {
         }
     }
 
-    /// Updates Pass 1 `auto_trim_db` values across live channel strips (used for async Pass 1 reconciliation).
-    pub fn update_auto_trims(&mut self, auto_trims: &[f32], ramp_ms: f32) {
-        for (strip, &trim_db) in self.strips.iter_mut().zip(auto_trims.iter()) {
-            strip.set_auto_trim_db(trim_db, ramp_ms);
+    /// Reconciles both Pass 1 `auto_trim_db` and authoritative `is_silent` flags across live strips.
+    pub fn update_auto_trim_states(
+        &mut self,
+        auto_trims: &[f32],
+        is_silent_flags: &[bool],
+        ramp_ms: f32,
+    ) {
+        for ((strip, &trim_db), &is_silent) in self
+            .strips
+            .iter_mut()
+            .zip(auto_trims.iter())
+            .zip(is_silent_flags.iter())
+        {
+            strip.set_auto_trim_state(trim_db, is_silent, ramp_ms);
         }
     }
 
@@ -2803,6 +2821,7 @@ mod tests {
             setup_name: None,
             macros: MacroSettings::default(),
             auto_gain_target_dbfs: -18.0,
+            auto_trim_mode: crate::config::AutoTrimMode::Linked,
             subsonic_hpf_hz: 35.0,
             tame_crest_threshold_db: 16.0,
             include_silent_tracks: false,

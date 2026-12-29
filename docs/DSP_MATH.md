@@ -189,12 +189,13 @@ $$
 
 ### 1.2 Auto-Gain Staging (`TRIM`)
 
-Each active stem $i$ (`!is_silent`) is normalized to the nominal console operating level $L_{\text{nom}} = -18.0\text{ dBFS}$ RMS (overridable by setup profile $L_{\text{nom}}$ and user per-track trim $U_{\text{trim,dB},i} \in [-24.0, +24.0]\text{ dB}$):
+By default (`auto_trim_mode = "linked"`), RoughCut applies a single shared Pass 1 offset anchored to the loudest non-silent stem's gated RMS so relative live-jam/rehearsal mix balance is preserved while per-stem stages operate at nominal level $L_{\text{nom}} = -18.0\text{ dBFS}$ RMS (overridable by setup profile, sidecar, or CLI/GUI). Opt-in `independent` mode normalizes each non-silent stem separately to $L_{\text{nom}}$, and `off` sets $G_{\text{auto,dB},i} = 0.0$.
 
 $$
 G_{\text{auto,dB},i} = \begin{cases}
-0.0 & \text{if stem } i \text{ is silent} \\
-\mathrm{clamp}\left(L_{\text{nom}} - \text{RMS} _ {\text{gated,dBFS},i}, -24.0, +24.0\right) & \text{otherwise}
+0.0 & \text{if stem } i \text{ is silent or mode is } \texttt{off} \\
+\mathrm{clamp}\left(L_{\text{nom}} - \max_{j \text{ active}} \text{RMS} _ {\text{gated,dBFS},j}, -24.0, +24.0\right) & \text{if mode is } \texttt{linked} \text{ (default)} \\
+\mathrm{clamp}\left(L_{\text{nom}} - \text{RMS} _ {\text{gated,dBFS},i}, -24.0, +24.0\right) & \text{if mode is } \texttt{independent}
 \end{cases}
 $$
 
@@ -217,7 +218,7 @@ $$
 
 ### 1.4 Auto-Peak Tamer (`TAME`)
 
-Automatically enabled on stem $i$ when $\text{CF} _ {\text{dB},i} > 16.0\text{ dB}$ (unless explicitly toggled off by the user in GUI/Setup Profile):
+Automatically enabled on stem $i$ when $\text{CF} _ {\text{dB},i} > 16.0\text{ dB}$ **and** post-auto-trim peak $\left(\text{peak}_{\text{dBFS},i} + G_{\text{auto,dB},i}\right) > -9.0\text{ dBFS}$ (the soft-knee entry of `TAME`; overridable via the per-track `TAME` toggle in GUI/Setup Profile):
 
 **1. Instantaneous Stereo-Linked Peak Detector:**
 
@@ -292,14 +293,14 @@ $$
 
 When $M_{\text{active}}$ pre-conditioned stems are summed, the resulting stereo bus integrated loudness $L_{\text{sum}}$ (in LUFS) and crest factor $\text{CF} _ {\text{sum}}$ (in dB) vary by up to $15\text{ dB}$ depending on track count, stereo correlation, and transient density.
 
-To guarantee that every Flavor operates in its analog sweet spot—producing **2.0–4.0 dB of natural Gain Reduction** at the default macro setting `GLUE = 0.5`—`roughcut-core::dsp::calibrate` computes a deterministic linear scaling factor prior to the Master Flavor bus stage:
+To guarantee that every Flavor operates in its analog sweet spot—producing **2.0–4.0 dB of natural Gain Reduction** at the default macro setting `GLUE = 0.5`—`roughcut-core::dsp::calibrate` computes a deterministic linear scaling factor prior to the Master Flavor bus stage. Both Live Preview and Offline Export measure $L_{\text{sum}}$ and $\text{CF}_{\text{sum}}$ on the pre-conditioned, panned stereo sum **before** per-stem Flavor stages (see `docs/adr/0001-input-gain-staging-and-calibration.md`). Live Preview freezes calibration while `Solo` is active (`ignore_solo = true`) for safe auditioning; Offline Export recalibrates on soloed stems (`ignore_solo = false`).
 
 ### Closed-Form Equation
 
 $$
 \boxed{\begin{aligned}
 G_{\text{cal,dB}}\left(L_{\text{sum}}, \text{CF} _ {\text{sum}}, \text{flavor}\right) &= \mathrm{clamp}\Bigl(L_{\text{ref}}(\text{flavor}) - L_{\text{sum}} \\
-&\quad - k_{\text{cf}}(\text{flavor}) \cdot \mathrm{clamp}\left(\text{CF} _ {\text{sum}} - 12.0, -4.0, +8.0\right), -15.0, +15.0\Bigr)
+&\quad - k_{\text{cf}}(\text{flavor}) \cdot \mathrm{clamp}\left(\text{CF} _ {\text{sum}} - 12.0, -4.0, +8.0\right), -24.0, +15.0\Bigr)
 \end{aligned}}
 $$
 

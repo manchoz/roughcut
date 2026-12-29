@@ -243,6 +243,7 @@ fn setup_flavor_and_sidecar_toml_roundtrip() {
             width: None,
         },
         auto_gain_target_dbfs: None,
+        auto_trim_mode: None,
         subsonic_hpf_hz: None,
         tame_crest_threshold_db: None,
         include_silent_tracks: None,
@@ -548,6 +549,7 @@ fn five_tier_precedence_and_track_merging() {
         name: "live-rig".to_owned(),
         description: None,
         auto_gain_target_dbfs: Some(-17.0),
+        auto_trim_mode: None,
         subsonic_hpf_hz: Some(38.0),
         tame_crest_threshold_db: None,
         include_silent_tracks: Some(true),
@@ -600,6 +602,7 @@ fn five_tier_precedence_and_track_merging() {
             width: None,      // inherits global 1.05
         },
         auto_gain_target_dbfs: Some(-16.0), // overrides setup -17.0
+        auto_trim_mode: None,
         subsonic_hpf_hz: None,              // inherits setup 38.0
         tame_crest_threshold_db: None,      // inherits global 16.0
         include_silent_tracks: None,        // inherits setup true

@@ -9,15 +9,16 @@
 
 use crate::config::store::ConfigStore;
 use crate::config::types::{
-    validate_profile_name, ConfigError, FlavorEngine, FlavorProfile, GlobalConfig, ResolvedConfig,
-    ResolvedMetadataConfig, ResolvedTrackConfig, RuntimeOverrides, SessionSidecar, SetupProfile,
-    TrackOverride,
+    validate_profile_name, AutoTrimMode, ConfigError, FlavorEngine, FlavorProfile, GlobalConfig,
+    ResolvedConfig, ResolvedMetadataConfig, ResolvedTrackConfig, RuntimeOverrides, SessionSidecar,
+    SetupProfile, TrackOverride,
 };
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
 struct EffectiveProcessing {
     auto_gain_target_dbfs: f32,
+    auto_trim_mode: AutoTrimMode,
     subsonic_hpf_hz: f32,
     tame_crest_threshold_db: f32,
     include_silent_tracks: bool,
@@ -27,12 +28,16 @@ impl EffectiveProcessing {
     fn apply(
         &mut self,
         auto_gain_target_dbfs: Option<f32>,
+        auto_trim_mode: Option<AutoTrimMode>,
         subsonic_hpf_hz: Option<f32>,
         tame_crest_threshold_db: Option<f32>,
         include_silent_tracks: Option<bool>,
     ) {
         if let Some(v) = auto_gain_target_dbfs {
             self.auto_gain_target_dbfs = v;
+        }
+        if let Some(v) = auto_trim_mode {
+            self.auto_trim_mode = v;
         }
         if let Some(v) = subsonic_hpf_hz {
             self.subsonic_hpf_hz = v;
@@ -87,6 +92,7 @@ pub fn resolve_config(
     let mut macros = global.defaults.macros;
     let mut processing = EffectiveProcessing {
         auto_gain_target_dbfs: global.defaults.auto_gain_target_dbfs,
+        auto_trim_mode: global.defaults.auto_trim_mode,
         subsonic_hpf_hz: global.defaults.subsonic_hpf_hz,
         tame_crest_threshold_db: global.defaults.tame_crest_threshold_db,
         include_silent_tracks: global.defaults.include_silent_tracks,
@@ -106,6 +112,7 @@ pub fn resolve_config(
     if let Some(s) = setup {
         processing.apply(
             s.auto_gain_target_dbfs,
+            s.auto_trim_mode,
             s.subsonic_hpf_hz,
             s.tame_crest_threshold_db,
             s.include_silent_tracks,
@@ -121,6 +128,7 @@ pub fn resolve_config(
         macros.apply_overrides(&sc.macros);
         processing.apply(
             sc.auto_gain_target_dbfs,
+            sc.auto_trim_mode,
             sc.subsonic_hpf_hz,
             sc.tame_crest_threshold_db,
             sc.include_silent_tracks,
@@ -134,6 +142,7 @@ pub fn resolve_config(
     macros.apply_overrides(&runtime.macros);
     processing.apply(
         runtime.auto_gain_target_dbfs,
+        runtime.auto_trim_mode,
         runtime.subsonic_hpf_hz,
         runtime.tame_crest_threshold_db,
         runtime.include_silent_tracks,
@@ -148,6 +157,7 @@ pub fn resolve_config(
         setup_name,
         macros,
         auto_gain_target_dbfs: processing.auto_gain_target_dbfs,
+        auto_trim_mode: processing.auto_trim_mode,
         subsonic_hpf_hz: processing.subsonic_hpf_hz,
         tame_crest_threshold_db: processing.tame_crest_threshold_db,
         include_silent_tracks: processing.include_silent_tracks,

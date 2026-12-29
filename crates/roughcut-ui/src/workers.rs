@@ -7,7 +7,7 @@ use roughcut_core::config::{
 };
 use roughcut_core::dsp::analysis::SILENCE_THRESHOLD_DBFS;
 use roughcut_core::dsp::{
-    analyze_session, compute_live_calibration, compute_live_calibration_from_reader,
+    compute_live_calibration, compute_live_calibration_from_reader,
     compute_processed_waveform_overview_from_reader_streaming,
     compute_processed_waveform_overview_streaming, compute_raw_waveform_overview, BypassMode,
     LiveCalibrationTable, ProgressiveWaveformBuilder, SessionAnalysis, StreamingSessionAnalyzer,
@@ -455,6 +455,24 @@ impl WorkerManager {
             let mut provisional_auto_trims = Vec::with_capacity(probe.tracks.len());
             let mut provisional_tames = Vec::with_capacity(probe.tracks.len());
             let mut explicit_user_touched = Vec::with_capacity(probe.tracks.len());
+            let auto_trim_mode = resolved_config.auto_trim_mode;
+            let linked_prov_trim = match auto_trim_mode {
+                roughcut_core::config::AutoTrimMode::Linked => {
+                    let max_rms = probe
+                        .tracks
+                        .iter()
+                        .filter(|tp| !tp.is_silent.unwrap_or(false))
+                        .filter_map(|tp| tp.rms_dbfs)
+                        .filter(|rms| rms.is_finite() && *rms > SILENCE_THRESHOLD_DBFS)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    if max_rms.is_finite() {
+                        (resolved_config.auto_gain_target_dbfs - max_rms).clamp(-24.0, 24.0)
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
             for tp in &probe.tracks {
                 let is_silent = tp.is_silent.unwrap_or(false);
                 let (prov_trim, prov_tame) = if is_silent {
@@ -462,12 +480,20 @@ impl WorkerManager {
                 } else {
                     match tp.rms_dbfs {
                         Some(rms) if rms.is_finite() && rms > SILENCE_THRESHOLD_DBFS => {
-                            let trim = (resolved_config.auto_gain_target_dbfs - rms)
-                                .clamp(-24.0, 24.0);
+                            let trim = match auto_trim_mode {
+                                roughcut_core::config::AutoTrimMode::Linked => linked_prov_trim,
+                                roughcut_core::config::AutoTrimMode::Independent => {
+                                    (resolved_config.auto_gain_target_dbfs - rms).clamp(-24.0, 24.0)
+                                }
+                                roughcut_core::config::AutoTrimMode::Off => 0.0,
+                            };
                             let tame = tp
                                 .peak_dbfs
                                 .filter(|p| p.is_finite())
-                                .is_some_and(|p| (p - rms) > resolved_config.tame_crest_threshold_db);
+                                .is_some_and(|p| {
+                                    (p - rms) > resolved_config.tame_crest_threshold_db
+                                        && (p + trim) > roughcut_core::dsp::TAME_KNEE_ENTRY_DBFS
+                                });
                             (trim, tame)
                         }
                         _ => (0.0, false),
@@ -506,6 +532,7 @@ impl WorkerManager {
                 .map(|sc| sc.metadata.clone())
                 .unwrap_or_default();
             let ag_target_dbfs = resolved_config.auto_gain_target_dbfs;
+            let auto_trim_mode = resolved_config.auto_trim_mode;
             let tame_threshold_db = resolved_config.tame_crest_threshold_db;
 
             let _ = tx.send(WorkerEvent::SessionProbed {
@@ -526,7 +553,12 @@ impl WorkerManager {
             // If the container was already decoded into memory (e.g. `.mka`), share it directly
             // with Pass 1 analysis and RAM promotion without a second decode or ring overhead.
             if let Some(predecoded) = reader.predecoded_session() {
-                let analysis = analyze_session(&predecoded, ag_target_dbfs, tame_threshold_db);
+                let analysis = roughcut_core::dsp::analyze_session_with_mode(
+                    &predecoded,
+                    ag_target_dbfs,
+                    tame_threshold_db,
+                    auto_trim_mode,
+                );
                 let overview = compute_raw_waveform_overview(&predecoded, OVERVIEW_BINS);
                 let total_frames = predecoded
                     .tracks
@@ -605,6 +637,7 @@ impl WorkerManager {
                         analysis_opts,
                         analysis_probe,
                         ag_target_dbfs,
+                        auto_trim_mode,
                         tame_threshold_db,
                         analysis_seek,
                         promote_to_ram,
@@ -1210,6 +1243,7 @@ impl StreamingAnalysisLoop {
         active_gen: Arc<AtomicU64>,
         probe: SessionProbe,
         ag_target_dbfs: f32,
+        auto_trim_mode: roughcut_core::config::AutoTrimMode,
         tame_threshold_db: f32,
         seek_ctrl: Arc<StreamSeekControl>,
         promote_to_ram: bool,
@@ -1235,7 +1269,12 @@ impl StreamingAnalysisLoop {
         Self {
             generation,
             active_gen,
-            analyzer: StreamingSessionAnalyzer::new(&probe, ag_target_dbfs, tame_threshold_db),
+            analyzer: StreamingSessionAnalyzer::with_mode(
+                &probe,
+                ag_target_dbfs,
+                tame_threshold_db,
+                auto_trim_mode,
+            ),
             waveform: ProgressiveWaveformBuilder::new(total_frames, sr, OVERVIEW_BINS),
             probe,
             ram_tracks,
@@ -1374,6 +1413,7 @@ fn run_analysis_from_stream(
     opts: IngestOptions,
     probe: SessionProbe,
     ag_target_dbfs: f32,
+    auto_trim_mode: roughcut_core::config::AutoTrimMode,
     tame_threshold_db: f32,
     seek_ctrl: Arc<StreamSeekControl>,
     promote_to_ram: bool,
@@ -1388,6 +1428,7 @@ fn run_analysis_from_stream(
         active_gen,
         probe,
         ag_target_dbfs,
+        auto_trim_mode,
         tame_threshold_db,
         seek_ctrl,
         promote_to_ram,
@@ -1551,13 +1592,14 @@ mod tests {
                 },
             ],
         });
-        let analysis = analyze_session(&session, -18.0, 16.0);
+        let analysis = roughcut_core::dsp::analyze_session(&session, -18.0, 16.0);
         let config = ResolvedConfig {
             flavor_name: FlavorEngine::Swiss71.id().to_owned(),
             flavor_engine: FlavorEngine::Swiss71,
             setup_name: None,
             macros: MacroSettings::default(),
             auto_gain_target_dbfs: -18.0,
+            auto_trim_mode: roughcut_core::config::AutoTrimMode::Linked,
             subsonic_hpf_hz: 35.0,
             tame_crest_threshold_db: 16.0,
             include_silent_tracks: false,

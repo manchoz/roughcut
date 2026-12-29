@@ -1,10 +1,11 @@
 //! Two-pass offline session processor and real-time stereo master bus processor (`docs/SPECS.md` §3).
 
-use crate::config::{MacroSettings, ResolvedConfig, ResolvedTrackConfig};
+use crate::config::{AutoTrimMode, MacroSettings, ResolvedConfig, ResolvedTrackConfig};
 use crate::dsp::ab_bypass::{match_dry_buffer_to_wet_lufs, BypassMode, LoudnessMatchedBypass};
-use crate::dsp::analysis::{analyze_session, measure_stereo_lufs, SessionAnalysis};
+use crate::dsp::analysis::{analyze_session_with_mode, measure_stereo_lufs, SessionAnalysis};
 use crate::dsp::calibrate::{
-    calc_auto_calibrate_gain_db_with_params, measure_stereo_sum_metrics, StereoSumMetrics,
+    calc_auto_calibrate_gain_db_with_params, measure_stereo_sum_metrics, StereoSumAccumulator,
+    StereoSumMetrics,
 };
 use crate::dsp::flavor::{FlavorParams, MasteringFlavor};
 use crate::dsp::limiter::{
@@ -27,6 +28,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineOptions {
     pub auto_gain_target_dbfs: f32,
+    pub auto_trim_mode: AutoTrimMode,
     pub subsonic_hpf_hz: f32,
     pub tame_crest_threshold_db: f32,
     pub macros: MacroSettings,
@@ -41,6 +43,7 @@ impl Default for PipelineOptions {
     fn default() -> Self {
         Self {
             auto_gain_target_dbfs: -18.0,
+            auto_trim_mode: AutoTrimMode::default(),
             subsonic_hpf_hz: 35.0,
             tame_crest_threshold_db: 16.0,
             macros: MacroSettings::default(),
@@ -59,6 +62,7 @@ impl PipelineOptions {
     pub fn from_resolved_config(cfg: &ResolvedConfig, ceiling_dbtp: f32) -> Self {
         Self {
             auto_gain_target_dbfs: cfg.auto_gain_target_dbfs,
+            auto_trim_mode: cfg.auto_trim_mode,
             subsonic_hpf_hz: cfg.subsonic_hpf_hz,
             tame_crest_threshold_db: cfg.tame_crest_threshold_db,
             macros: cfg.macros,
@@ -132,10 +136,11 @@ pub fn prepare_session_with_progress(
             format!("{} tracks", session.tracks.len()),
         ),
     );
-    let analysis = analyze_session(
+    let analysis = analyze_session_with_mode(
         session,
         options.auto_gain_target_dbfs,
         options.tame_crest_threshold_db,
+        options.auto_trim_mode,
     );
     emit_progress(
         progress,
@@ -181,10 +186,11 @@ pub fn prepare_session_owned_with_progress(
             format!("{} tracks", session.tracks.len()),
         ),
     );
-    let analysis = analyze_session(
+    let analysis = analyze_session_with_mode(
         &session,
         options.auto_gain_target_dbfs,
         options.tame_crest_threshold_db,
+        options.auto_trim_mode,
     );
     emit_progress(
         progress,
@@ -315,10 +321,11 @@ pub fn render_master_bus_streaming_with_progress(
                 format!("{} tracks", session.tracks.len()),
             ),
         );
-        analyze_session(
+        analyze_session_with_mode(
             session,
             options.auto_gain_target_dbfs,
             options.tame_crest_threshold_db,
+            options.auto_trim_mode,
         )
     };
 
@@ -396,10 +403,27 @@ pub fn render_master_bus_streaming_with_progress(
     let mut bus_r = vec![0.0_f32; n_frames];
     let mut dry_buf = (options.bypass == BypassMode::Matched && per_channel)
         .then(|| (vec![0.0_f32; n_frames], vec![0.0_f32; n_frames]));
+    let mut pre_channel_acc = (per_channel && dry_buf.is_none() && options.bypass != BypassMode::Raw)
+        .then(|| StereoSumAccumulator::new(sr));
+    let mut pre_scratch_l = if pre_channel_acc.is_some() {
+        vec![0.0_f32; STREAM_CHUNK_FRAMES.min(n_frames)]
+    } else {
+        Vec::new()
+    };
+    let mut pre_scratch_r = if pre_channel_acc.is_some() {
+        vec![0.0_f32; STREAM_CHUNK_FRAMES.min(n_frames)]
+    } else {
+        Vec::new()
+    };
 
     let mut pos = 0usize;
     while pos < n_frames {
         let end = (pos + STREAM_CHUNK_FRAMES).min(n_frames);
+        let chunk_len = end - pos;
+        if pre_channel_acc.is_some() {
+            pre_scratch_l[..chunk_len].fill(0.0);
+            pre_scratch_r[..chunk_len].fill(0.0);
+        }
         let mut slot = 0usize;
         for stem in &mut active_stems {
             let gl = stem.gain_l;
@@ -429,6 +453,24 @@ pub fn render_master_bus_streaming_with_progress(
                                 } else {
                                     pre
                                 };
+                                out_l[i] += y * gl;
+                                out_r[i] += y * gr;
+                            }
+                        } else if pre_channel_acc.is_some() {
+                            let sub_len = avail_end - pos;
+                            let dl = &mut pre_scratch_l[..sub_len];
+                            let dr = &mut pre_scratch_r[..sub_len];
+                            for (i, &s) in ch[pos..avail_end].iter().enumerate() {
+                                let pre = stem.cond.process_mono_sample(s);
+                                dl[i] += pre * gl;
+                                dr[i] += pre * gr;
+                                let y = flavor.process_channel_sample(
+                                    slot,
+                                    trk_idx,
+                                    0,
+                                    pre,
+                                    flavor_params,
+                                );
                                 out_l[i] += y * gl;
                                 out_r[i] += y * gr;
                             }
@@ -494,6 +536,35 @@ pub fn render_master_bus_streaming_with_progress(
                                 out_l[i] += yl * gl;
                                 out_r[i] += yr * gr;
                             }
+                        } else if pre_channel_acc.is_some() {
+                            let sub_len = avail_end - pos;
+                            let dl = &mut pre_scratch_l[..sub_len];
+                            let dr = &mut pre_scratch_r[..sub_len];
+                            for (i, (&sl, &sr_s)) in l[pos..avail_end]
+                                .iter()
+                                .zip(&r[pos..avail_end])
+                                .enumerate()
+                            {
+                                let (pre_l, pre_r) = stem.cond.process_stereo_sample(sl, sr_s);
+                                dl[i] += pre_l * gl;
+                                dr[i] += pre_r * gr;
+                                let yl = flavor.process_channel_sample(
+                                    slot_l,
+                                    trk_idx,
+                                    0,
+                                    pre_l,
+                                    flavor_params,
+                                );
+                                let yr = flavor.process_channel_sample(
+                                    slot_r,
+                                    trk_idx,
+                                    1,
+                                    pre_r,
+                                    flavor_params,
+                                );
+                                out_l[i] += yl * gl;
+                                out_r[i] += yr * gr;
+                            }
                         } else {
                             for (i, (&sl, &sr_s)) in l[pos..avail_end]
                                 .iter()
@@ -530,6 +601,9 @@ pub fn render_master_bus_streaming_with_progress(
                 }
             }
         }
+        if let Some(acc) = pre_channel_acc.as_mut() {
+            acc.push_chunk(&pre_scratch_l[..chunk_len], &pre_scratch_r[..chunk_len]);
+        }
         pos = end;
     }
 
@@ -537,10 +611,21 @@ pub fn render_master_bus_streaming_with_progress(
         dry_buf = Some((bus_l.clone(), bus_r.clone()));
     }
 
+    // Measure Auto-Calibrate on the pre-conditioned sum before per-channel flavor stages
+    // (100% parity with live preview `compute_live_calibration`).
+    let sum_metrics = if let Some(acc) = pre_channel_acc {
+        acc.finish(n_frames)
+    } else if let Some((ref dl, ref dr)) = dry_buf {
+        measure_stereo_sum_metrics(dl, dr, sr)
+    } else {
+        measure_stereo_sum_metrics(&bus_l, &bus_r, sr)
+    };
+
     finish_master_bus_render(
         sr,
         n_frames,
         analysis,
+        sum_metrics,
         bus_l,
         bus_r,
         dry_buf,
@@ -733,10 +818,12 @@ pub fn render_master_bus_from_reader_with_progress(
             dl.resize(known_frames, 0.0);
             dr.resize(known_frames, 0.0);
         }
+        let sum_metrics = measure_stereo_sum_metrics(&bus_l, &bus_r, sr);
         return finish_master_bus_render(
             sr,
             known_frames,
             analysis.clone(),
+            sum_metrics,
             bus_l,
             bus_r,
             dry_buf,
@@ -752,6 +839,18 @@ pub fn render_master_bus_from_reader_with_progress(
         .map_err(|e| DspError::LoudnessMeter(format!("stream rewind failed: {e}")))?;
 
     const CHUNK_FRAMES: usize = 16_384;
+    let mut pre_channel_acc = (per_channel && dry_buf.is_none() && options.bypass != BypassMode::Raw)
+        .then(|| StereoSumAccumulator::new(sr));
+    let mut pre_scratch_l = if pre_channel_acc.is_some() {
+        vec![0.0_f32; CHUNK_FRAMES]
+    } else {
+        Vec::new()
+    };
+    let mut pre_scratch_r = if pre_channel_acc.is_some() {
+        vec![0.0_f32; CHUNK_FRAMES]
+    } else {
+        Vec::new()
+    };
     let flavor_label = flavor.display_name();
     emit_progress(
         progress,
@@ -776,21 +875,38 @@ pub fn render_master_bus_from_reader_with_progress(
         let end = start + len;
         bus_l.resize(end, 0.0);
         bus_r.resize(end, 0.0);
-        let dry_slices = dry_buf.as_mut().map(|(dl, dr)| {
-            dl.resize(end, 0.0);
-            dr.resize(end, 0.0);
-            (&mut dl[start..end], &mut dr[start..end])
-        });
+        if pre_channel_acc.is_some() {
+            pre_scratch_l[..len].fill(0.0);
+            pre_scratch_r[..len].fill(0.0);
+            mix_reader_chunk_into_stereo(
+                &chunk,
+                len,
+                &mut active_stems,
+                (options.bypass != BypassMode::Raw).then_some((flavor, per_channel, flavor_params)),
+                &mut bus_l[start..end],
+                &mut bus_r[start..end],
+                Some((&mut pre_scratch_l[..len], &mut pre_scratch_r[..len])),
+            );
+            if let Some(acc) = pre_channel_acc.as_mut() {
+                acc.push_chunk(&pre_scratch_l[..len], &pre_scratch_r[..len]);
+            }
+        } else {
+            let dry_slices = dry_buf.as_mut().map(|(dl, dr)| {
+                dl.resize(end, 0.0);
+                dr.resize(end, 0.0);
+                (&mut dl[start..end], &mut dr[start..end])
+            });
 
-        mix_reader_chunk_into_stereo(
-            &chunk,
-            len,
-            &mut active_stems,
-            (options.bypass != BypassMode::Raw).then_some((flavor, per_channel, flavor_params)),
-            &mut bus_l[start..end],
-            &mut bus_r[start..end],
-            dry_slices,
-        );
+            mix_reader_chunk_into_stereo(
+                &chunk,
+                len,
+                &mut active_stems,
+                (options.bypass != BypassMode::Raw).then_some((flavor, per_channel, flavor_params)),
+                &mut bus_l[start..end],
+                &mut bus_r[start..end],
+                dry_slices,
+            );
+        }
 
         if known_frames > 0 {
             let frac = (end as f32 / known_frames as f32).clamp(0.0, 1.0);
@@ -810,10 +926,19 @@ pub fn render_master_bus_from_reader_with_progress(
         dry_buf = Some((bus_l.clone(), bus_r.clone()));
     }
 
+    let sum_metrics = if let Some(acc) = pre_channel_acc {
+        acc.finish(n_frames)
+    } else if let Some((ref dl, ref dr)) = dry_buf {
+        measure_stereo_sum_metrics(dl, dr, sr)
+    } else {
+        measure_stereo_sum_metrics(&bus_l, &bus_r, sr)
+    };
+
     finish_master_bus_render(
         sr,
         n_frames,
         analysis.clone(),
+        sum_metrics,
         bus_l,
         bus_r,
         dry_buf,
@@ -855,22 +980,25 @@ pub fn render_master_bus_with_progress(
         glue: options.macros.glue.clamp(0.0, 1.0),
     };
 
-    let (bus_l, bus_r, dry_buf) = if options.bypass == BypassMode::Raw {
+    let (bus_l, bus_r, dry_buf, sum_metrics) = if options.bypass == BypassMode::Raw {
         let sum = sum_preconditioned_stems(&prepared.stems, n_frames);
-        (sum.0, sum.1, None)
+        let metrics = measure_stereo_sum_metrics(&sum.0, &sum.1, sr);
+        (sum.0, sum.1, None, metrics)
     } else if flavor.has_per_channel_stage() {
-        let dry = (options.bypass == BypassMode::Matched)
-            .then(|| sum_preconditioned_stems(&prepared.stems, n_frames));
+        let pre_sum = sum_preconditioned_stems(&prepared.stems, n_frames);
+        let metrics = measure_stereo_sum_metrics(&pre_sum.0, &pre_sum.1, sr);
+        let dry = (options.bypass == BypassMode::Matched).then_some(pre_sum);
         let (bl, br) =
             sum_with_per_channel_flavor(&prepared.stems, n_frames, flavor, flavor_params);
-        (bl, br, dry)
+        (bl, br, dry, metrics)
     } else {
         let sum = sum_preconditioned_stems(&prepared.stems, n_frames);
+        let metrics = measure_stereo_sum_metrics(&sum.0, &sum.1, sr);
         if options.bypass == BypassMode::Matched {
             let dry = sum.clone();
-            (sum.0, sum.1, Some(dry))
+            (sum.0, sum.1, Some(dry), metrics)
         } else {
-            (sum.0, sum.1, None)
+            (sum.0, sum.1, None, metrics)
         }
     };
 
@@ -878,6 +1006,7 @@ pub fn render_master_bus_with_progress(
         sr,
         n_frames,
         prepared.analysis.clone(),
+        sum_metrics,
         bus_l,
         bus_r,
         dry_buf,
@@ -893,6 +1022,7 @@ fn finish_master_bus_render(
     sr: u32,
     n_frames: usize,
     analysis: SessionAnalysis,
+    sum_metrics: StereoSumMetrics,
     mut bus_l: Vec<f32>,
     mut bus_r: Vec<f32>,
     mut dry_buf: Option<(Vec<f32>, Vec<f32>)>,
@@ -901,8 +1031,6 @@ fn finish_master_bus_render(
     options: &PipelineOptions,
     progress: Option<&ProgressCallback>,
 ) -> Result<MasterBusRender, DspError> {
-    // Pass 2: Crest-aware Auto-Calibrate prior to Master Flavor bus.
-    let sum_metrics = measure_stereo_sum_metrics(&bus_l, &bus_r, sr);
     let flavor_label = flavor.display_name();
 
     if options.bypass == BypassMode::Raw {

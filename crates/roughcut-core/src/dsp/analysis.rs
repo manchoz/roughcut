@@ -1,5 +1,6 @@
 //! Pass 1 offline session scan & top-3 energy peak detection (`docs/DSP_MATH.md` §1.1).
 
+use crate::config::AutoTrimMode;
 use crate::dsp::primitives::EPS_FLOOR;
 use crate::dsp::DspError;
 use crate::ingest::{AudioChunk, MultitrackSession, SessionProbe, StemChannels, StemTrack};
@@ -9,6 +10,9 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 /// Silence threshold in dBFS (`docs/FEASIBILITY.md` §5.4).
 pub const SILENCE_THRESHOLD_DBFS: f32 = -70.0;
+
+/// Soft-knee entry of `AutoPeakTamer` (`-6.0 dBFS` threshold - `6.0 / 2` knee width).
+pub const TAME_KNEE_ENTRY_DBFS: f32 = -9.0;
 
 /// Per-stem metrics computed during Pass 1 offline analysis.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,7 +82,9 @@ pub fn analyze_stem(
         (auto_gain_target_dbfs - gated_rms_dbfs).clamp(-24.0, 24.0)
     };
 
-    let auto_tame_recommended = !is_silent && crest_factor_db > tame_crest_threshold_db;
+    let auto_tame_recommended = !is_silent
+        && crest_factor_db > tame_crest_threshold_db
+        && (peak_dbfs + auto_trim_db) > TAME_KNEE_ENTRY_DBFS;
 
     StemAnalysis {
         track_index: track.track_index,
@@ -93,19 +99,82 @@ pub fn analyze_stem(
     }
 }
 
-/// Runs parallel Pass 1 analysis across every stem and computes raw-sum + top-3 peak timestamps.
+/// Applies the configured [`AutoTrimMode`] and `TAME` knee-entry gate across session stems.
+pub fn apply_auto_trim_policy(
+    stems: &mut [StemAnalysis],
+    auto_gain_target_dbfs: f32,
+    tame_crest_threshold_db: f32,
+    mode: AutoTrimMode,
+) {
+    let linked_trim_db = match mode {
+        AutoTrimMode::Linked => {
+            let max_rms_dbfs = stems
+                .iter()
+                .filter(|s| !s.is_silent && s.gated_rms_dbfs.is_finite())
+                .map(|s| s.gated_rms_dbfs)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if max_rms_dbfs.is_finite() {
+                (auto_gain_target_dbfs - max_rms_dbfs).clamp(-24.0, 24.0)
+            } else {
+                0.0
+            }
+        }
+        AutoTrimMode::Independent | AutoTrimMode::Off => 0.0,
+    };
+
+    for stem in stems.iter_mut() {
+        stem.auto_trim_db = if stem.is_silent {
+            0.0
+        } else {
+            match mode {
+                AutoTrimMode::Linked => linked_trim_db,
+                AutoTrimMode::Independent => {
+                    (auto_gain_target_dbfs - stem.gated_rms_dbfs).clamp(-24.0, 24.0)
+                }
+                AutoTrimMode::Off => 0.0,
+            }
+        };
+        stem.auto_tame_recommended = !stem.is_silent
+            && stem.crest_factor_db > tame_crest_threshold_db
+            && (stem.peak_dbfs + stem.auto_trim_db) > TAME_KNEE_ENTRY_DBFS;
+    }
+}
+
+/// Runs parallel Pass 1 analysis across every stem using the default [`AutoTrimMode::Linked`].
 #[must_use]
 pub fn analyze_session(
     session: &MultitrackSession,
     auto_gain_target_dbfs: f32,
     tame_crest_threshold_db: f32,
 ) -> SessionAnalysis {
+    analyze_session_with_mode(
+        session,
+        auto_gain_target_dbfs,
+        tame_crest_threshold_db,
+        AutoTrimMode::Linked,
+    )
+}
+
+/// Runs parallel Pass 1 analysis across every stem and applies `auto_trim_mode`.
+#[must_use]
+pub fn analyze_session_with_mode(
+    session: &MultitrackSession,
+    auto_gain_target_dbfs: f32,
+    tame_crest_threshold_db: f32,
+    auto_trim_mode: AutoTrimMode,
+) -> SessionAnalysis {
     let sr = session.metadata.sample_rate.max(1);
-    let stems: Vec<StemAnalysis> = session
+    let mut stems: Vec<StemAnalysis> = session
         .tracks
         .par_iter()
         .map(|track| analyze_stem(track, sr, auto_gain_target_dbfs, tame_crest_threshold_db))
         .collect();
+    apply_auto_trim_policy(
+        &mut stems,
+        auto_gain_target_dbfs,
+        tame_crest_threshold_db,
+        auto_trim_mode,
+    );
 
     let n_frames = session
         .tracks
@@ -139,6 +208,7 @@ pub fn analyze_session(
 pub struct StreamingSessionAnalyzer {
     sample_rate: u32,
     auto_gain_target_dbfs: f32,
+    auto_trim_mode: AutoTrimMode,
     tame_crest_threshold_db: f32,
     block_frames: usize,
     hop_frames: usize,
@@ -291,7 +361,9 @@ impl StreamingStemAcc {
         } else {
             (auto_gain_target_dbfs - gated_rms_dbfs).clamp(-24.0, 24.0)
         };
-        let auto_tame_recommended = !is_silent && crest_factor_db > tame_crest_threshold_db;
+        let auto_tame_recommended = !is_silent
+            && crest_factor_db > tame_crest_threshold_db
+            && (peak_dbfs + auto_trim_db) > TAME_KNEE_ENTRY_DBFS;
 
         StemAnalysis {
             track_index: self.track_index,
@@ -314,6 +386,21 @@ impl StreamingSessionAnalyzer {
         auto_gain_target_dbfs: f32,
         tame_crest_threshold_db: f32,
     ) -> Self {
+        Self::with_mode(
+            probe,
+            auto_gain_target_dbfs,
+            tame_crest_threshold_db,
+            AutoTrimMode::Linked,
+        )
+    }
+
+    #[must_use]
+    pub fn with_mode(
+        probe: &SessionProbe,
+        auto_gain_target_dbfs: f32,
+        tame_crest_threshold_db: f32,
+        auto_trim_mode: AutoTrimMode,
+    ) -> Self {
         let sr = probe.metadata.sample_rate.max(1);
         let sr_f = f64::from(sr);
         let stems = probe
@@ -324,6 +411,7 @@ impl StreamingSessionAnalyzer {
         Self {
             sample_rate: sr,
             auto_gain_target_dbfs,
+            auto_trim_mode,
             tame_crest_threshold_db,
             block_frames: ((0.050 * sr_f).floor() as usize).max(1),
             hop_frames: (sr as usize / 10).max(1),
@@ -457,7 +545,7 @@ impl StreamingSessionAnalyzer {
             }
         }
 
-        let stems: Vec<StemAnalysis> = self
+        let mut stems: Vec<StemAnalysis> = self
             .stems
             .into_iter()
             .map(|acc| {
@@ -468,6 +556,12 @@ impl StreamingSessionAnalyzer {
                 )
             })
             .collect();
+        apply_auto_trim_policy(
+            &mut stems,
+            self.auto_gain_target_dbfs,
+            self.tame_crest_threshold_db,
+            self.auto_trim_mode,
+        );
 
         let raw_sum_peak_dbfs = if self.raw_peak_lin <= 0.0 {
             f32::NEG_INFINITY

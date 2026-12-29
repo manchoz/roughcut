@@ -135,16 +135,25 @@ fn pass1_auto_gain_silent_guard_and_peak_tamer() {
     ];
 
     let session = make_session(sr, tracks);
-    let analysis = analyze_session(&session, -18.0, 16.0);
+    // Independent mode normalizes each non-silent stem independently to -18 dBFS.
+    let analysis_indep =
+        analyze_session_with_mode(&session, -18.0, 16.0, crate::config::AutoTrimMode::Independent);
+    assert!((analysis_indep.stems[0].auto_trim_db - 12.0).abs() < 0.05);
+    assert!((analysis_indep.stems[1].auto_trim_db - (-12.0)).abs() < 0.05);
+    assert_eq!(analysis_indep.stems[2].auto_trim_db, 0.0);
+    assert!(!analysis_indep.stems[2].auto_tame_recommended);
 
-    assert!((analysis.stems[0].auto_trim_db - 12.0).abs() < 0.05);
+    // Default Linked mode anchors all non-silent stems to the loudest stem (-6 dBFS -> -12 dB),
+    // preserving the 24 dB balance between the quiet and hot stems.
+    let analysis = analyze_session(&session, -18.0, 16.0);
+    assert!((analysis.stems[0].auto_trim_db - (-12.0)).abs() < 0.05);
     assert!((analysis.stems[1].auto_trim_db - (-12.0)).abs() < 0.05);
     assert_eq!(analysis.stems[2].auto_trim_db, 0.0);
     assert!(!analysis.stems[2].auto_tame_recommended);
 
     let pre = precondition_stems_parallel(
         &session.tracks,
-        &analysis.stems,
+        &analysis_indep.stems,
         &std::collections::BTreeMap::new(),
         sr,
         35.0,
@@ -200,9 +209,10 @@ fn crest_aware_auto_calibrate_all_flavors() {
     assert!((calc_auto_calibrate_gain_db(-16.5, 8.0, FlavorEngine::Us2520) - 1.4).abs() < 1e-5);
     assert!((calc_auto_calibrate_gain_db(-16.5, 18.0, FlavorEngine::Us2520) - (-2.1)).abs() < 1e-5);
 
-    // Clamping bounds [-15.0, +15.0] dB.
+    // Clamping bounds [-24.0, +15.0] dB.
     assert_eq!(calc_auto_calibrate_gain_db(-45.0, 8.0, FlavorEngine::Brit70), 15.0);
-    assert_eq!(calc_auto_calibrate_gain_db(5.0, 18.0, FlavorEngine::Us2520), -15.0);
+    assert_eq!(calc_auto_calibrate_gain_db(15.0, 18.0, FlavorEngine::Us2520), -24.0);
+    assert!((calc_auto_calibrate_gain_db(5.0, 18.0, FlavorEngine::Us2520) - (-23.6)).abs() < 1e-4);
 }
 
 #[test]
@@ -1408,5 +1418,126 @@ fn offline_pipeline_raw_bypass_skips_lufs_norm_and_limits_true_peak() {
         out_hot.finalizer.final_true_peak_dbtp <= -0.95,
         "Raw bypass must still limit true peak to <= -1.0 dBTP, got {} dBTP",
         out_hot.finalizer.final_true_peak_dbtp
+    );
+}
+
+#[test]
+fn auto_trim_mode_off_and_tame_knee_entry_gate() {
+    let sr = 48_000u32;
+    let frames = sr as usize;
+
+    // Loud steady stem (-6 dBFS RMS).
+    let loud_amp = db_to_lin_f32(-6.0) * std::f32::consts::SQRT_2;
+    let loud = sine_buffer(220.0, loud_amp, sr, frames);
+
+    // Quiet spiky stem (~-36 dBFS RMS with isolated -16 dBFS peak -> high crest > 16 dB,
+    // but under linked mode (-12 dB trim) peak lands at -28 dBFS, well below -9 dBFS knee!).
+    let mut quiet_spiky = sine_buffer(440.0, db_to_lin_f32(-36.0) * std::f32::consts::SQRT_2, sr, frames);
+    quiet_spiky[sr as usize / 2] = db_to_lin_f32(-16.0);
+
+    let session = make_session(
+        sr,
+        vec![
+            StemTrack {
+                track_index: 1,
+                source_channels: (1, 1),
+                name: "Loud".to_owned(),
+                audio: StemChannels::Mono(loud),
+                is_silent: false,
+            },
+            StemTrack {
+                track_index: 2,
+                source_channels: (2, 2),
+                name: "QuietSpiky".to_owned(),
+                audio: StemChannels::Mono(quiet_spiky),
+                is_silent: false,
+            },
+        ],
+    );
+
+    let linked = analyze_session(&session, -18.0, 16.0);
+    assert!((linked.stems[0].auto_trim_db - (-12.0)).abs() < 0.05);
+    assert!((linked.stems[1].auto_trim_db - (-12.0)).abs() < 0.05);
+    assert!(
+        !linked.stems[1].auto_tame_recommended,
+        "quiet spiky stem peaking below -9 dBFS post-auto-trim must not auto-recommend TAME"
+    );
+
+    let indep = analyze_session_with_mode(
+        &session,
+        -18.0,
+        16.0,
+        crate::config::AutoTrimMode::Independent,
+    );
+    assert!(
+        indep.stems[1].auto_tame_recommended,
+        "independent mode lifts quiet spiky stem so its peak clears -9 dBFS knee"
+    );
+
+    let off =
+        analyze_session_with_mode(&session, -18.0, 16.0, crate::config::AutoTrimMode::Off);
+    assert_eq!(off.stems[0].auto_trim_db, 0.0);
+    assert_eq!(off.stems[1].auto_trim_db, 0.0);
+    assert!(!off.stems[1].auto_tame_recommended);
+}
+
+#[test]
+fn live_channel_strip_reconciles_provisional_is_silent_lock() {
+    let sr = 48_000_u32;
+    let params = LiveTrackParams::default();
+    // Provisionally marked silent during fast probe load.
+    let mut strip = LiveChannelStrip::new(1, false, 0.0, true, sr, 35.0, params, false);
+    assert!(strip.is_silent());
+
+    // Authoritative Pass 1 discovers real audio with +6 dB auto-trim.
+    strip.set_auto_trim_state(6.0, false, 0.0);
+    assert!(!strip.is_silent());
+    let (y, _, _) = strip.process_mono_pre_pan(0.25, &params, false);
+    let expected_lin = 0.25 * db_to_lin_f32(6.0);
+    assert!(
+        y.abs() > expected_lin * 0.5,
+        "expected non-zero gained signal after clearing is_silent, got {y}"
+    );
+}
+
+#[test]
+fn offline_pipeline_measures_auto_calibrate_before_per_channel_flavor() {
+    use crate::flavors::create_flavor;
+    let sr = 48_000u32;
+    let frames = sr as usize;
+    let amp = db_to_lin_f32(-18.0) * std::f32::consts::SQRT_2;
+    let sig = sine_buffer(1800.0, amp, sr, frames);
+    let session = make_session(
+        sr,
+        vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 2),
+            name: "MidTone".to_owned(),
+            audio: StemChannels::Stereo([sig.clone(), sig]),
+            is_silent: false,
+        }],
+    );
+
+    let opts = PipelineOptions::default();
+    let analysis = analyze_session(&session, opts.auto_gain_target_dbfs, opts.tame_crest_threshold_db);
+    let live_table = compute_live_calibration(
+        &session,
+        &analysis,
+        &opts.tracks,
+        opts.subsonic_hpf_hz,
+        opts.target_lufs,
+        true,
+    );
+
+    // `us-2520` has a per-channel +1.2 dB @ 1.8 kHz bell; offline and live must still agree on
+    // Auto-Calibrate gain because both measure BEFORE per-channel flavor processing.
+    let mut flavor = create_flavor(FlavorEngine::Us2520);
+    let out = process_session(&session, flavor.as_mut(), &opts).expect("us-2520 process");
+    let live_cal_db = live_table.auto_cal_db[flavor_engine_index(FlavorEngine::Us2520)];
+    assert!(
+        (out.auto_calibrate_gain_db - live_cal_db).abs() < 0.05,
+        "offline auto_cal ({:.3} dB) must match live pre-channel auto_cal ({:.3} dB)",
+        out.auto_calibrate_gain_db,
+        live_cal_db
     );
 }

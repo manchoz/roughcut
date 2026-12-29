@@ -1,0 +1,33 @@
+# RoughCut
+
+Offline and real-time audio mastering workspace for turning raw live-jam and rehearsal recordings into shareable masters.
+
+## Language
+
+**Session**:
+A recorded multitrack or stereo audio source loaded into RoughCut for auditioning and mastering.
+_Avoid_: Project, recording, input file
+
+**Stem**:
+An individual mono or stereo audio track belonging to a **Session**.
+_Avoid_: Channel, track, input
+
+**Flavor**:
+An analog-modeled mastering chain applied across **Stems** and the summed stereo bus to impart a distinct tonal and dynamic character.
+_Avoid_: Preset, profile, effect
+
+**Flavor Sweet Spot**:
+The target operating region of a **Flavor**'s bus stage where its saturation and compression engage naturally without under-driving or overloading.
+_Avoid_: Sweet point, operating point, target level
+
+**Auto-Trim**:
+Automatic Pass 1 level alignment applied to non-silent **Stems** before pre-bus processing, defaulting to a single shared offset across the **Session** to preserve relative balance (with an opt-in independent per-**Stem** mode).
+_Avoid_: Stem normalization, auto-gain, input leveling
+
+**User Trim**:
+A manual per-**Stem** level adjustment used to balance **Stems** against each other and control how hard pre-bus dynamics and per-**Stem** **Flavor** stages are driven.
+_Avoid_: Input gain, channel gain, fader
+
+**Auto-Calibrate**:
+Automatic bus-level gain compensation measured on the pre-conditioned stereo sum before per-**Stem** **Flavor** stages so the summed **Session** always enters the **Flavor Sweet Spot**.
+_Avoid_: Bus normalization, auto-gain, bus trim
