@@ -23,7 +23,11 @@ png.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSObject", "NSString", "NSURL"] }
+objc2-foundation = { version = "0.3", features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSDate", "NSGeometry", "NSObject", "NSString", "NSURL"] }
+
+[[test]]
+name = "macos_modal_reentrancy"
+harness = false
 
 [target.'cfg(windows)'.build-dependencies]
 winres.workspace = true

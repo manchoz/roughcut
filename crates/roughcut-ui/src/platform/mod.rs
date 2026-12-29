@@ -4,7 +4,22 @@ pub mod macos_open;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+
+#[cfg(not(target_os = "macos"))]
+static DIALOG_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(target_os = "macos"))]
+struct DialogInFlightGuard;
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for DialogInFlightGuard {
+    fn drop(&mut self) {
+        DIALOG_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 /// Unified receiver hub combining CLI arguments, `egui` drag-and-drop, and macOS `'odoc'` events.
 pub struct FileOpenHub {
@@ -42,6 +57,62 @@ impl FileOpenHub {
     #[must_use]
     pub fn drain(&self) -> Vec<PathBuf> {
         self.rx.try_iter().collect()
+    }
+
+    /// Opens the native session picker asynchronously outside `winit`'s active event callback
+    /// and delivers any chosen path into this hub's unified queue.
+    pub fn request_session_dialog(&self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        {
+            macos_open::request_session_path_async(self.tx.clone(), ctx.clone());
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.spawn_blocking_dialog(ctx.clone(), pick_session_path);
+        }
+    }
+
+    /// Opens the native folder picker asynchronously outside `winit`'s active event callback
+    /// and delivers any chosen path into this hub's unified queue.
+    pub fn request_folder_dialog(&self, ctx: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        {
+            macos_open::request_session_path_async(self.tx.clone(), ctx.clone());
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.spawn_blocking_dialog(ctx.clone(), pick_folder_path);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn spawn_blocking_dialog(
+        &self,
+        ctx: egui::Context,
+        picker: fn() -> Option<PathBuf>,
+    ) {
+        if DIALOG_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let tx = self.tx.clone();
+        if std::thread::Builder::new()
+            .name("rc-file-dialog".to_owned())
+            .spawn(move || {
+                let _guard = DialogInFlightGuard;
+                if let Some(path) = picker() {
+                    let _ = tx.send(path);
+                }
+                ctx.request_repaint();
+            })
+            .is_err()
+        {
+            DIALOG_IN_FLIGHT.store(false, Ordering::Release);
+        }
     }
 }
 

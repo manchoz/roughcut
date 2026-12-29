@@ -34,22 +34,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev pkg-config ripgrep
 
-      - name: Check workspace
-        run: cargo check --workspace
-
-      - name: Clippy workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Test workspace
-        run: cargo test --workspace
-
-      - name: Check roughcut-core feature matrix
-        env:
-          RUSTFLAGS: "-D warnings"
-        run: |
-          cargo check -p roughcut-core --no-default-features
-          cargo check -p roughcut-core --features native-lzma
-
-      - name: Trademark hygiene scan
+      - name: Run verification suite
         shell: bash
-        run: '! rg -i "\b(nagra|neve|ssl|api)\b" crates/'
+        run: ./scripts/verify.sh

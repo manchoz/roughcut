@@ -4,18 +4,18 @@
 
 - **Search before reading:** Locate symbols via `rg -n` or `ast-grep -l rust -p '<pattern>'` (never `sg`) before opening files. Read targeted line ranges for files > 250 lines.
 - **Plan multi-file edits:** Output a 3-bullet action plan before multi-file changes. Never reformat untouched functions outside the target diff.
-- **Fast inner loop:** Use `cargo check --workspace --message-format=short --quiet` and `cargo test -p <crate> <test_name> -- --quiet` (pipe verbose output through `| tail -n 30`). Run the full §4 verification loop before finishing a milestone.
+- **Fast inner loop:** Use `cargo clippy -p <crate> --all-targets --message-format=short --quiet -- -D warnings` and `cargo test -p <crate> <test_name> -- --quiet` (pipe verbose output through `| tail -n 30`). Run `./scripts/verify.sh` before finishing a milestone.
 - **Retry circuit breaker:** Attempt at most **2** auto-fix retries on build/clippy/test failures; if still failing, STOP and report the exact error (max 15 lines).
 - **Communication:** Be terse. Report completion with modified files, verification commands run, and pass/fail status.
-- **Doc hygiene:** Keep `AGENTS.md` lean (< 120 lines) with navigation pointers only. Route coding/review rules to `CODING_STANDARDS.md`, domain/protocol specs to `docs/*.md`, CLI/user docs to `README.md`, and internal topology to `ARCHITECTURE.md`.
+- **Doc hygiene:** Keep `AGENTS.md` lean (< 120 lines) with navigation pointers only. Route coding/review rules to `CODING_STANDARDS.md`, domain/protocol specs to `docs/*.md`, CLI/user docs to `README.md`, and workspace topology to `docs/SPECS.md`.
 
 ---
 
 ## 2. Context Pointers (Read On Demand)
 
-Do NOT preload `docs/*` or skills at session start. Load a file ONLY when the task hits its trigger:
+Load on trigger:
 
-| File / Skill Path | Read ONLY when... |
+| File / Skill Path | Trigger |
 |---|---|
 | `CODING_STANDARDS.md` | Reviewing diffs (`/code-review`), or editing ingest, DSP, real-time audio, export codecs, `egui` UI, or OS packaging/CI. |
 | `docs/SPECS.md` | Adding crates/modules, changing workspace boundaries, I/O profiles, UI layout, or OS packaging. |
@@ -34,17 +34,12 @@ When a doc exceeds 150 lines, run `rg -n "^## "` first and read only the matchin
 - **License (`MPL-2.0`):** Inherit `license.workspace = true` across all crates. Keep `mp3lame-encoder` and `id3` behind the default-on `mp3` Cargo feature in `roughcut-core` for LGPL-2.0+ compliance.
 - **Crate isolation:** `roughcut-core` MUST NEVER depend on `egui`, `eframe`, `wgpu`, `cpal`, `rfd`, or any windowing/OS audio crate.
 - **Trademark hygiene:** Zero third-party commercial brand names (`nagra`, `neve`, `ssl`, `api`, etc.) in code identifiers, UI labels, CLI flags, preset IDs, or metadata tags. Use `swiss-71`, `tube-60`, `brit-70`, `us-2520`, `vca-bus`.
-- **Precision & zero temp files:** Sample buffers are `f32`; filter states (`s1`, `s2`), DC blockers, and envelopes use `f64` with subnormal flushing (`|s| < 1e-30 -> 0.0`). Ingest and export stream/demux in memory with zero temp `.wav` files.
 
 ---
 
 ## 4. Verification Loop (Mandatory Per Milestone)
 
-1. `cargo check --workspace --message-format=short --quiet`
-2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test --workspace -- --quiet`
-4. `cargo check -p roughcut-core --no-default-features --quiet && cargo check -p roughcut-core --features native-lzma --quiet`
-5. `! rg -i '\b(nagra|neve|ssl|api)\b' crates/`
+Run `./scripts/verify.sh` (also invoked by CI and `.githooks/pre-commit --fast`).
 
 ---
 

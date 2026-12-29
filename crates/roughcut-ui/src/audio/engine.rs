@@ -92,8 +92,7 @@ impl AudioEngine {
         engine
     }
 
-    /// Creates a headless audio engine without touching OS audio drivers (used by UI unit tests).
-    #[cfg(test)]
+    /// Creates a headless audio engine without touching OS audio drivers (used by UI tests).
     #[must_use]
     pub fn new_headless() -> Self {
         let shared = Arc::new(AudioSharedParams::new());
@@ -114,7 +113,9 @@ impl AudioEngine {
             retired_rx,
             last_error: Some("headless test audio engine".to_owned()),
             last_loop: None,
+            #[cfg(test)]
             test_devices: Vec::new(),
+            #[cfg(test)]
             test_list_calls: std::cell::Cell::new(0),
         }
     }

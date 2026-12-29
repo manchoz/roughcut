@@ -1,9 +1,18 @@
 //! Native GPU-accelerated GUI controller (`eframe::App`) for Rough/Cut.
+//!
+//! Section map (approx. line ranges):
+//! - Session/dialog orchestration: `open_session_*`
+//! - Worker events & schedulers: `process_worker_events`, `tick_background_schedulers`
+//! - Keyboard shortcuts: `handle_shortcuts`
+//! - Top bar & menus: `draw_top_bar`, `draw_profile_save_modals`
+//! - Stems drawer: `draw_auto_trim_bar`, `draw_stems_drawer`
+//! - Central panel, player & empty state: `draw_central_panel`, `draw_player_stacked_body`, `draw_empty_state`, `draw_loaded_session_center`
+//! - Overlays & bottom transport/export: `draw_*_overlay`, `draw_bottom_bar`, `draw_render_cluster`
 
 use crate::audio::{AudioEngine, AudioOutputDeviceInfo, TelemetrySnapshot};
 use crate::platform::{
-    copy_files_to_clipboard, normalize_session_open_path, pick_folder_path, pick_session_path,
-    reveal_in_file_manager, supports_unified_session_picker, FileOpenHub,
+    copy_files_to_clipboard, normalize_session_open_path, reveal_in_file_manager,
+    supports_unified_session_picker, FileOpenHub,
 };
 use crate::readout::{
     draw_pill_badge, draw_session_readout_card, format_khz, format_recent_dropdown_meta,
@@ -161,10 +170,16 @@ impl RoughCutApp {
         Self::new_with_audio_engine(store, file_open_hub, AudioEngine::new())
     }
 
+    /// Creates a new [`RoughCutApp`] with a headless audio engine for integration tests.
+    #[must_use]
+    pub fn new_headless(store: ConfigStore, file_open_hub: FileOpenHub) -> Self {
+        Self::new_with_audio_engine(store, file_open_hub, AudioEngine::new_headless())
+    }
+
     #[cfg(test)]
     #[must_use]
     fn new_for_test(store: ConfigStore, file_open_hub: FileOpenHub) -> Self {
-        Self::new_with_audio_engine(store, file_open_hub, AudioEngine::new_headless())
+        Self::new_headless(store, file_open_hub)
     }
 
     fn new_with_audio_engine(
@@ -238,15 +253,11 @@ impl RoughCutApp {
     }
 
     fn open_session_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(path) = pick_session_path() {
-            self.open_session_path(path, ctx);
-        }
+        self.file_open_hub.request_session_dialog(ctx);
     }
 
     fn open_folder_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(path) = pick_folder_path() {
-            self.open_session_path(path, ctx);
-        }
+        self.file_open_hub.request_folder_dialog(ctx);
     }
 
     fn set_ui_mode(&mut self, ctx: &egui::Context, mode: roughcut_core::config::UiMode) {

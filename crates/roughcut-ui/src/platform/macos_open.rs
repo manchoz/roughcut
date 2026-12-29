@@ -9,9 +9,11 @@ mod imp {
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, define_class, msg_send, sel, AnyThread, MainThreadMarker};
     use objc2_foundation::{
-        NSAppleEventDescriptor, NSAppleEventManager, NSObject, NSObjectProtocol, NSString, NSURL,
+        NSAppleEventDescriptor, NSAppleEventManager, NSArray, NSObject, NSObjectProtocol, NSString,
+        NSURL,
     };
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Mutex, OnceLock};
 
     #[link(name = "AppKit", kind = "framework")]
@@ -24,9 +26,62 @@ mod imp {
     const KEY_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
     const TYPE_FILE_URL: u32 = u32::from_be_bytes(*b"furl");
 
+    struct PendingPickerRequest {
+        tx: mpsc::Sender<PathBuf>,
+        ctx: egui::Context,
+    }
+
     static OPEN_TX: OnceLock<Mutex<Option<mpsc::Sender<PathBuf>>>> = OnceLock::new();
     static REPAINT_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
     static HANDLER_PTR: OnceLock<usize> = OnceLock::new();
+    static PICKER_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    static PENDING_PICKER: OnceLock<Mutex<Option<PendingPickerRequest>>> = OnceLock::new();
+    static PICKER_LAUNCHER_PTR: OnceLock<usize> = OnceLock::new();
+
+    struct PickerInFlightGuard;
+
+    impl Drop for PickerInFlightGuard {
+        fn drop(&mut self) {
+            PICKER_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+
+    define_class!(
+        // SAFETY:
+        // - Superclass `NSObject` has no special subclassing invariants.
+        // - `OpenPanelLauncher` has no custom `Drop` implementation.
+        #[unsafe(super(NSObject))]
+        #[name = "RoughCutOpenPanelLauncher"]
+        #[ivars = ()]
+        struct OpenPanelLauncher;
+
+        impl OpenPanelLauncher {
+            #[unsafe(method(runDeferredOpenPanel:))]
+            fn run_deferred_open_panel(&self, _arg: Option<&AnyObject>) {
+                let _in_flight = PickerInFlightGuard;
+                let pending = PENDING_PICKER
+                    .get()
+                    .and_then(|cell| cell.lock().ok().and_then(|mut guard| guard.take()));
+                let picked = pick_session_path().map(crate::platform::normalize_session_open_path);
+                if let Some(req) = pending {
+                    if let Some(path) = picked {
+                        let _ = req.tx.send(path);
+                    }
+                    req.ctx.request_repaint();
+                }
+            }
+        }
+
+        unsafe impl NSObjectProtocol for OpenPanelLauncher {}
+    );
+
+    impl OpenPanelLauncher {
+        fn new() -> Retained<Self> {
+            let this = Self::alloc().set_ivars(());
+            // SAFETY: Standard `-[NSObject init]` on freshly allocated subclass instance.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
 
     define_class!(
         // SAFETY:
@@ -261,6 +316,50 @@ mod imp {
             Some(PathBuf::from(path_str))
         }
     }
+
+    pub fn request_session_path_async(tx: mpsc::Sender<PathBuf>, ctx: egui::Context) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        if PICKER_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let cell = PENDING_PICKER.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = cell.lock() else {
+            PICKER_IN_FLIGHT.store(false, Ordering::Release);
+            return;
+        };
+        *guard = Some(PendingPickerRequest { tx, ctx });
+        drop(guard);
+
+        let launcher_ptr = *PICKER_LAUNCHER_PTR.get_or_init(|| {
+            let launcher = OpenPanelLauncher::new();
+            Retained::into_raw(launcher) as usize
+        });
+        // SAFETY: `PICKER_LAUNCHER_PTR` is initialized once on the main thread via
+        // `Retained::into_raw` and remains valid for the lifetime of the process.
+        // Scheduling in `kCFRunLoopDefaultMode` defers `-[NSOpenPanel runModal]` until the
+        // active `winit` `EventHandler::handle_event` callback unwinds back to the top-level
+        // runloop, preventing re-entrant `EventHandler` borrow panics when AppKit gesture
+        // recognizers spin `NSDefaultRunLoopMode` inside `runModal`.
+        let launcher = unsafe { &*(launcher_ptr as *const OpenPanelLauncher) };
+        let default_mode = NSString::from_str("kCFRunLoopDefaultMode");
+        let modes = NSArray::from_slice(&[&*default_mode]);
+        let nil_arg: Option<&AnyObject> = None;
+        unsafe {
+            let _: () = msg_send![
+                launcher,
+                performSelectorOnMainThread: sel!(runDeferredOpenPanel:),
+                withObject: nil_arg,
+                waitUntilDone: Bool::NO,
+                modes: &*modes
+            ];
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -275,6 +374,8 @@ mod imp {
     pub fn pick_session_path() -> Option<PathBuf> {
         None
     }
+
+    pub fn request_session_path_async(_tx: mpsc::Sender<PathBuf>, _ctx: egui::Context) {}
 }
 
 /// Registers the OS document-open AppleEvent handler (`'aevt'`/`'odoc'` on macOS; no-op elsewhere).
@@ -291,4 +392,10 @@ pub fn set_repaint_context(ctx: egui::Context) {
 /// and stem directories in one modal.
 pub fn pick_session_path() -> Option<PathBuf> {
     imp::pick_session_path()
+}
+
+/// Schedules the unified macOS `NSOpenPanel` on the top-level main `NSRunLoop` after the
+/// current `winit`/`eframe` event callback finishes, forwarding any chosen path to `tx`.
+pub fn request_session_path_async(tx: mpsc::Sender<PathBuf>, ctx: egui::Context) {
+    imp::request_session_path_async(tx, ctx);
 }
