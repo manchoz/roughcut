@@ -76,15 +76,16 @@ pub fn analyze_stem(
         measure_stem_lufs(&track.audio, sample_rate)
     };
 
-    let auto_trim_db = if is_silent {
-        0.0
-    } else {
-        (auto_gain_target_dbfs - gated_rms_dbfs).clamp(-24.0, 24.0)
-    };
+    let auto_trim_db =
+        compute_independent_auto_trim_db(gated_rms_dbfs, auto_gain_target_dbfs, is_silent);
 
-    let auto_tame_recommended = !is_silent
-        && crest_factor_db > tame_crest_threshold_db
-        && (peak_dbfs + auto_trim_db) > TAME_KNEE_ENTRY_DBFS;
+    let auto_tame_recommended = should_auto_tame(
+        is_silent,
+        peak_dbfs,
+        auto_trim_db,
+        crest_factor_db,
+        tame_crest_threshold_db,
+    );
 
     StemAnalysis {
         track_index: track.track_index,
@@ -99,6 +100,50 @@ pub fn analyze_stem(
     }
 }
 
+/// Computes the clamped independent Pass 1 `auto_trim_db` (`[-24.0, +24.0]` dB, `0.0` if silent).
+#[must_use]
+#[inline]
+pub fn compute_independent_auto_trim_db(
+    gated_rms_dbfs: f32,
+    auto_gain_target_dbfs: f32,
+    is_silent: bool,
+) -> f32 {
+    if is_silent || !gated_rms_dbfs.is_finite() {
+        0.0
+    } else {
+        (auto_gain_target_dbfs - gated_rms_dbfs).clamp(-24.0, 24.0)
+    }
+}
+
+/// Computes the shared session-linked Pass 1 `auto_trim_db` anchored to the loudest active stem.
+#[must_use]
+pub fn linked_auto_trim_db_from_rms<I>(active_rms_values: I, auto_gain_target_dbfs: f32) -> f32
+where
+    I: IntoIterator<Item = f32>,
+{
+    let max_rms_dbfs = active_rms_values
+        .into_iter()
+        .filter(|rms| rms.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    compute_independent_auto_trim_db(max_rms_dbfs, auto_gain_target_dbfs, !max_rms_dbfs.is_finite())
+}
+
+/// Returns `true` when `TAME` should auto-enable: non-silent, crest exceeds threshold, and the
+/// post-auto-trim peak clears the `-9.0 dBFS` soft-knee entry.
+#[must_use]
+#[inline]
+pub fn should_auto_tame(
+    is_silent: bool,
+    peak_dbfs: f32,
+    auto_trim_db: f32,
+    crest_factor_db: f32,
+    tame_crest_threshold_db: f32,
+) -> bool {
+    !is_silent
+        && crest_factor_db > tame_crest_threshold_db
+        && (peak_dbfs + auto_trim_db) > TAME_KNEE_ENTRY_DBFS
+}
+
 /// Applies the configured [`AutoTrimMode`] and `TAME` knee-entry gate across session stems.
 pub fn apply_auto_trim_policy(
     stems: &mut [StemAnalysis],
@@ -107,18 +152,13 @@ pub fn apply_auto_trim_policy(
     mode: AutoTrimMode,
 ) {
     let linked_trim_db = match mode {
-        AutoTrimMode::Linked => {
-            let max_rms_dbfs = stems
+        AutoTrimMode::Linked => linked_auto_trim_db_from_rms(
+            stems
                 .iter()
-                .filter(|s| !s.is_silent && s.gated_rms_dbfs.is_finite())
-                .map(|s| s.gated_rms_dbfs)
-                .fold(f32::NEG_INFINITY, f32::max);
-            if max_rms_dbfs.is_finite() {
-                (auto_gain_target_dbfs - max_rms_dbfs).clamp(-24.0, 24.0)
-            } else {
-                0.0
-            }
-        }
+                .filter(|s| !s.is_silent)
+                .map(|s| s.gated_rms_dbfs),
+            auto_gain_target_dbfs,
+        ),
         AutoTrimMode::Independent | AutoTrimMode::Off => 0.0,
     };
 
@@ -128,15 +168,21 @@ pub fn apply_auto_trim_policy(
         } else {
             match mode {
                 AutoTrimMode::Linked => linked_trim_db,
-                AutoTrimMode::Independent => {
-                    (auto_gain_target_dbfs - stem.gated_rms_dbfs).clamp(-24.0, 24.0)
-                }
+                AutoTrimMode::Independent => compute_independent_auto_trim_db(
+                    stem.gated_rms_dbfs,
+                    auto_gain_target_dbfs,
+                    false,
+                ),
                 AutoTrimMode::Off => 0.0,
             }
         };
-        stem.auto_tame_recommended = !stem.is_silent
-            && stem.crest_factor_db > tame_crest_threshold_db
-            && (stem.peak_dbfs + stem.auto_trim_db) > TAME_KNEE_ENTRY_DBFS;
+        stem.auto_tame_recommended = should_auto_tame(
+            stem.is_silent,
+            stem.peak_dbfs,
+            stem.auto_trim_db,
+            stem.crest_factor_db,
+            tame_crest_threshold_db,
+        );
     }
 }
 
@@ -356,14 +402,15 @@ impl StreamingStemAcc {
                 .and_then(|m| m.loudness_global().ok())
                 .map_or(f32::NEG_INFINITY, |v| v as f32)
         };
-        let auto_trim_db = if is_silent {
-            0.0
-        } else {
-            (auto_gain_target_dbfs - gated_rms_dbfs).clamp(-24.0, 24.0)
-        };
-        let auto_tame_recommended = !is_silent
-            && crest_factor_db > tame_crest_threshold_db
-            && (peak_dbfs + auto_trim_db) > TAME_KNEE_ENTRY_DBFS;
+        let auto_trim_db =
+            compute_independent_auto_trim_db(gated_rms_dbfs, auto_gain_target_dbfs, is_silent);
+        let auto_tame_recommended = should_auto_tame(
+            is_silent,
+            peak_dbfs,
+            auto_trim_db,
+            crest_factor_db,
+            tame_crest_threshold_db,
+        );
 
         StemAnalysis {
             track_index: self.track_index,

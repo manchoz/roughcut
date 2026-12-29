@@ -325,19 +325,14 @@ impl AudioEngine {
     /// Updates Pass 1 `auto_trim_db` and authoritative `is_silent` flags on live strips.
     pub fn update_auto_trim_states(
         &mut self,
-        auto_trims: &[f32],
-        is_silent_flags: &[bool],
+        auto_trim_states: &[roughcut_core::dsp::AutoTrimState],
         ramp_ms: f32,
     ) {
-        let mut trims = [0.0_f32; MAX_LIVE_TRACKS];
-        let mut is_silent = [false; MAX_LIVE_TRACKS];
-        let len = auto_trims.len().min(MAX_LIVE_TRACKS);
-        trims[..len].copy_from_slice(&auto_trims[..len]);
-        let s_len = is_silent_flags.len().min(len);
-        is_silent[..s_len].copy_from_slice(&is_silent_flags[..s_len]);
+        let mut states = [roughcut_core::dsp::AutoTrimState::default(); MAX_LIVE_TRACKS];
+        let len = auto_trim_states.len().min(MAX_LIVE_TRACKS);
+        states[..len].copy_from_slice(&auto_trim_states[..len]);
         let _ = self.push_command(AudioCommand::UpdateAutoTrims {
-            trims,
-            is_silent,
+            states,
             len,
             ramp_ms,
         });

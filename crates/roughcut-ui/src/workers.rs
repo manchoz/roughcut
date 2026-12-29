@@ -458,18 +458,15 @@ impl WorkerManager {
             let auto_trim_mode = resolved_config.auto_trim_mode;
             let linked_prov_trim = match auto_trim_mode {
                 roughcut_core::config::AutoTrimMode::Linked => {
-                    let max_rms = probe
-                        .tracks
-                        .iter()
-                        .filter(|tp| !tp.is_silent.unwrap_or(false))
-                        .filter_map(|tp| tp.rms_dbfs)
-                        .filter(|rms| rms.is_finite() && *rms > SILENCE_THRESHOLD_DBFS)
-                        .fold(f32::NEG_INFINITY, f32::max);
-                    if max_rms.is_finite() {
-                        (resolved_config.auto_gain_target_dbfs - max_rms).clamp(-24.0, 24.0)
-                    } else {
-                        0.0
-                    }
+                    roughcut_core::dsp::linked_auto_trim_db_from_rms(
+                        probe
+                            .tracks
+                            .iter()
+                            .filter(|tp| !tp.is_silent.unwrap_or(false))
+                            .filter_map(|tp| tp.rms_dbfs)
+                            .filter(|rms| *rms > SILENCE_THRESHOLD_DBFS),
+                        resolved_config.auto_gain_target_dbfs,
+                    )
                 }
                 _ => 0.0,
             };
@@ -483,17 +480,23 @@ impl WorkerManager {
                             let trim = match auto_trim_mode {
                                 roughcut_core::config::AutoTrimMode::Linked => linked_prov_trim,
                                 roughcut_core::config::AutoTrimMode::Independent => {
-                                    (resolved_config.auto_gain_target_dbfs - rms).clamp(-24.0, 24.0)
+                                    roughcut_core::dsp::compute_independent_auto_trim_db(
+                                        rms,
+                                        resolved_config.auto_gain_target_dbfs,
+                                        false,
+                                    )
                                 }
                                 roughcut_core::config::AutoTrimMode::Off => 0.0,
                             };
-                            let tame = tp
-                                .peak_dbfs
-                                .filter(|p| p.is_finite())
-                                .is_some_and(|p| {
-                                    (p - rms) > resolved_config.tame_crest_threshold_db
-                                        && (p + trim) > roughcut_core::dsp::TAME_KNEE_ENTRY_DBFS
-                                });
+                            let tame = tp.peak_dbfs.filter(|p| p.is_finite()).is_some_and(|p| {
+                                roughcut_core::dsp::should_auto_tame(
+                                    false,
+                                    p,
+                                    trim,
+                                    p - rms,
+                                    resolved_config.tame_crest_threshold_db,
+                                )
+                            });
                             (trim, tame)
                         }
                         _ => (0.0, false),

@@ -826,8 +826,7 @@ impl RoughCutApp {
                     );
                     let is_playing = self.audio_engine.telemetry().snapshot().is_playing;
                     let ramp_ms = if is_playing { 300.0 } else { 0.0 };
-                    let mut auto_trims = Vec::new();
-                    let mut is_silent_flags = Vec::new();
+                    let mut auto_trim_states = Vec::new();
                     let mut calib_opt = None;
                     let mut has_ram = false;
                     let track_map = self.state.resolved_track_map(false);
@@ -870,8 +869,10 @@ impl RoughCutApp {
                                     track.tame = !sa.is_silent && sa.auto_tame_recommended;
                                 }
                             }
-                            auto_trims.push(track.auto_trim_db);
-                            is_silent_flags.push(track.is_silent);
+                            auto_trim_states.push(roughcut_core::dsp::AutoTrimState {
+                                auto_trim_db: track.auto_trim_db,
+                                is_silent: track.is_silent,
+                            });
                         }
 
                         if let Some(ram) = &sess.session {
@@ -918,12 +919,9 @@ impl RoughCutApp {
                     } else {
                         let tracks = self.state.live_track_params();
                         self.audio_engine.shared().set_tracks(&tracks);
-                        if !auto_trims.is_empty() {
-                            self.audio_engine.update_auto_trim_states(
-                                &auto_trims,
-                                &is_silent_flags,
-                                ramp_ms,
-                            );
+                        if !auto_trim_states.is_empty() {
+                            self.audio_engine
+                                .update_auto_trim_states(&auto_trim_states, ramp_ms);
                         }
                         if let Some(cal) = calib_opt {
                             let cal_ramp =
@@ -1912,10 +1910,9 @@ impl RoughCutApp {
                 );
             });
         if let Some(mode) = pending_auto_trim_mode {
-            if let Some((trims, silents)) = self.state.set_auto_trim_mode(mode) {
+            if let Some(states) = self.state.set_auto_trim_mode(mode) {
                 let ramp_ms = if is_playing { 60.0 } else { 0.0 };
-                self.audio_engine
-                    .update_auto_trim_states(&trims, &silents, ramp_ms);
+                self.audio_engine.update_auto_trim_states(&states, ramp_ms);
                 return true;
             }
         }

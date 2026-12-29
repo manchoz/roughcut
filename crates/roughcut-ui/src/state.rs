@@ -517,11 +517,11 @@ impl AppState {
     }
 
     /// Switches `auto_trim_mode` and re-applies the Pass 1 trim policy in place when analysis exists.
-    /// Returns `(auto_trims, is_silent_flags)` if live audio strips should be updated.
+    /// Returns updated `AutoTrimState` entries if live audio strips should be reconciled.
     pub fn set_auto_trim_mode(
         &mut self,
         mode: roughcut_core::config::AutoTrimMode,
-    ) -> Option<(Vec<f32>, Vec<bool>)> {
+    ) -> Option<Vec<roughcut_core::dsp::AutoTrimState>> {
         if self.auto_trim_mode == mode {
             return None;
         }
@@ -534,8 +534,7 @@ impl AppState {
             self.tame_crest_threshold_db,
             mode,
         );
-        let mut trims = Vec::with_capacity(sess.tracks.len());
-        let mut silents = Vec::with_capacity(sess.tracks.len());
+        let mut states = Vec::with_capacity(sess.tracks.len());
         for (idx, track) in sess.tracks.iter_mut().enumerate() {
             if let Some(sa) =
                 roughcut_core::dsp::find_stem_analysis(an, idx, track.track_index)
@@ -547,10 +546,12 @@ impl AppState {
                     track.tame = !sa.is_silent && sa.auto_tame_recommended;
                 }
             }
-            trims.push(track.auto_trim_db);
-            silents.push(track.is_silent);
+            states.push(roughcut_core::dsp::AutoTrimState {
+                auto_trim_db: track.auto_trim_db,
+                is_silent: track.is_silent,
+            });
         }
-        Some((trims, silents))
+        Some(states)
     }
 
     /// Toggles `fmt` in `export_config.formats`, keeping at least one active format selected.

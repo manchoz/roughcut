@@ -530,8 +530,7 @@ pub enum AudioCommand {
         ramp_ms: f32,
     },
     UpdateAutoTrims {
-        trims: [f32; MAX_LIVE_TRACKS],
-        is_silent: [bool; MAX_LIVE_TRACKS],
+        states: [roughcut_core::dsp::AutoTrimState; MAX_LIVE_TRACKS],
         len: usize,
         ramp_ms: f32,
     },
@@ -693,15 +692,13 @@ impl AudioCallbackProcessor {
                     }
                 }
                 AudioCommand::UpdateAutoTrims {
-                    trims,
-                    is_silent,
+                    states,
                     len,
                     ramp_ms,
                 } => {
                     if let Some(slot) = self.active.as_deref_mut() {
                         let n = len.min(MAX_LIVE_TRACKS);
-                        slot.graph
-                            .update_auto_trim_states(&trims[..n], &is_silent[..n], ramp_ms);
+                        slot.graph.update_auto_trim_states(&states[..n], ramp_ms);
                     }
                 }
                 AudioCommand::UpdateTotalFrames(total_frames) => {

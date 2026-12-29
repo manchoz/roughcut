@@ -64,6 +64,13 @@ pub const fn flavor_engine_from_index(idx: usize) -> FlavorEngine {
 }
 
 /// Per-stem real-time control snapshot consumed by [`LiveChannelStrip`] and [`PreviewDspGraph`].
+/// Authoritative Pass 1 auto-trim reconciliation state for one live channel strip.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AutoTrimState {
+    pub auto_trim_db: f32,
+    pub is_silent: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveTrackParams {
     pub trim_db: f32,
@@ -1292,19 +1299,9 @@ impl PreviewDspGraph {
     }
 
     /// Reconciles both Pass 1 `auto_trim_db` and authoritative `is_silent` flags across live strips.
-    pub fn update_auto_trim_states(
-        &mut self,
-        auto_trims: &[f32],
-        is_silent_flags: &[bool],
-        ramp_ms: f32,
-    ) {
-        for ((strip, &trim_db), &is_silent) in self
-            .strips
-            .iter_mut()
-            .zip(auto_trims.iter())
-            .zip(is_silent_flags.iter())
-        {
-            strip.set_auto_trim_state(trim_db, is_silent, ramp_ms);
+    pub fn update_auto_trim_states(&mut self, states: &[AutoTrimState], ramp_ms: f32) {
+        for (strip, state) in self.strips.iter_mut().zip(states.iter()) {
+            strip.set_auto_trim_state(state.auto_trim_db, state.is_silent, ramp_ms);
         }
     }
 

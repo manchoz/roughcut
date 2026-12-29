@@ -17,6 +17,7 @@ mod tests;
 pub use ab_bypass::{match_dry_buffer_to_wet_lufs, BypassMode, LoudnessMatchedBypass};
 pub use analysis::{
     analyze_session, analyze_session_with_mode, analyze_stem, apply_auto_trim_policy,
+    compute_independent_auto_trim_db, linked_auto_trim_db_from_rms, should_auto_tame,
     SessionAnalysis, StemAnalysis, StreamingSessionAnalyzer, TAME_KNEE_ENTRY_DBFS,
 };
 pub use calibrate::{
@@ -50,7 +51,7 @@ pub use preview::{
     compute_processed_waveform_overview_from_reader_streaming,
     compute_processed_waveform_overview_streaming, compute_raw_waveform_overview,
     find_stem_analysis, flavor_engine_from_index, flavor_engine_index,
-    live_track_params_from_resolved, LiveCalibrationTable, LiveChannelStrip,
+    live_track_params_from_resolved, AutoTrimState, LiveCalibrationTable, LiveChannelStrip,
     LivePreviewFrameParams, LiveTrackParams, ModeCrossfader, PreviewDspGraph,
     PreviewTelemetrySnapshot, ProgressiveWaveformBuilder, StereoCubicResampler, WaveformBin,
     WaveformOverview,
