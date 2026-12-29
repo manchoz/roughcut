@@ -183,5 +183,41 @@ Provide these checks in the new tool. Fixtures can be generated with StlipSeven 
 
 ## 13. Open items for the spec owner
 > [!NOTE]
-> - This spec documents the format as written by StlipSeven today. It does not yet define a version bump for a future change; add one if the manifest schema changes.
+> - Sections 1–12 document the legacy `manifest.json` `.mka` backup format.
 > - Large files over 4 GiB (RF64 WAV) are handled by the reference restore path for the synthesized header only. They have not been tested with `.mka`.
+
+---
+
+## 14. Session Archives (`session.json`, Schema v1..v3)
+
+StlipSeven also creates **session archives**: single-file `.mka` containers packaging independent field-recorder WAVs (e.g., mono per track, stereo per stereo-linked pair) into one multitrack session. Reference implementation: `stlipseven/session_archive.py` in `manchoz/stlipseven`.
+
+### Attachment dispatch (normative)
+- Dispatch strictly on the Matroska `Attachments` filename — **never** on the file suffix:
+  - `manifest.json` (and no `session.json`) → legacy stereo-pair backup path (§1–§12).
+  - `session.json` (media type `application/json`, and no `manifest.json`) → session archive path.
+  - Both present, duplicate `manifest.json`/`session.json`, or neither present → fail closed.
+- Cap `session.json` at `8 MiB` (within the `16 MiB` `Attachments` ceiling).
+
+### Schema & versioning (`v1..v3`)
+- `"schema"`: must equal `"stlipseven.session-archive"`.
+- `"schema_version"`: strict integer in `1..=3` (reject booleans, floats such as `1.0`, strings, or unsupported integers).
+- Project-level fields: non-empty `project_id`, positive `sample_rate`, `bit_depth` in `{16, 24}`, `sample_format == "pcm"`, non-negative `frame_count`, optional positive `metadata_limit_bytes`.
+- `alignment` object:
+  - **v1:** `bwf_time_reference_samples` must be a strict integer; `strategy` (if present) must be `"common-timeline-zero"`.
+  - **v2 / v3:** `strategy` must be `"common-timeline-zero"` (integer `bwf_time_reference_samples` and non-null per-track `bwf_time_reference`) or `"common-start-override"` (both may be `null`; container tracks still start at timeline zero with equal frame counts).
+- **v3 `analysis` object** (session-level cached analysis):
+  - `threshold_db` (finite number), `tempo_track` (null or matching `track_id`), `tempo_track_selection` (`null` when `tempo_track` is null, else `"auto"` / `"explicit"`), `bpm` (`null` or positive finite), `bpm_confidence` / `key_confidence` (`null` or finite in `[0.0, 1.0]`), `key_root` & `key_scale` (both `null` or both non-empty strings).
+
+### Tracks & TrackUID mapping (normative)
+- Audio tracks use `A_PCM/INT/LIT` (16/24-bit integer PCM) with real channel counts: `1` (`layout: "mono"`) or `2` (`layout: "stereo"`). Mono tracks MUST stay `StemChannels::Mono` (never duplicated to stereo).
+- Every container audio track MUST carry a unique, non-zero Matroska `TrackUID` (`0x73C5`). Join manifest tracks to container tracks strictly by `container_track_uid == TrackUID` — never by track position or `Name`.
+- Cross-check container `Channels`, `SamplingFrequency`, `BitDepth`, and `CodecID` against the manifest.
+- Per-track fields: unique non-empty `track_id`, `logical_name`, `track_numbers` (array of non-negative ints), `layout`, `channels`, `sample_rate`, `bit_depth`, `frame_count`, optional `sample_format` (`"pcm"` if present), 64-char lowercase hex `payload_sha256`, non-empty `source_filename`, positive `container_track_uid` & `container_track_number`, `bwf_time_reference` (int or `null`), `bwf_originator` (string or `null`), `metadata` object, and (on v3) `role` (`"track"` | `"mix"`) + `analysis` (`is_digital_zero: bool`, `peak_db: f32 | null` with `peak_db == null` iff `is_digital_zero`, `rms_db: f32 | null`).
+- **Integrity verification:** verify decoded frame count `== track.frame_count` (no silent zero-padding) and stream-hash the raw interleaved PCM block bytes with SHA-256 against `payload_sha256`, failing closed on mismatch.
+
+### Metadata preservation
+- `metadata.raw`: object mapping chunk keys (`"bext"`, `"cue"`, `"list"`, `"acid"`) to arrays of base64-encoded full RIFF chunks (including 8-byte chunk headers), capped at `256 KiB` total decoded bytes per track.
+- Parsed fallbacks: `metadata.bext` (including `version`, `umid_hex`, `coding_history`), `metadata.acid.bpm`, and `metadata.cue_markers` (merged across tracks when raw chunks are absent).
+- v3 `analysis.bpm` maps to `SessionMetadata::bpm_detected`; v3 per-track `analysis` populates `TrackProbe::{peak_dbfs, rms_dbfs, is_silent}`.
+

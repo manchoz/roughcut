@@ -15,6 +15,8 @@ use serde::Deserialize;
 use std::fs::File;
 use std::io::{BufReader, Cursor};
 #[cfg(feature = "native-lzma")]
+use lzma_rs as _;
+#[cfg(feature = "native-lzma")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 

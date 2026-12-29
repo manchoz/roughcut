@@ -44,6 +44,8 @@ jobs:
         run: cargo test --workspace
 
       - name: Check roughcut-core feature matrix
+        env:
+          RUSTFLAGS: "-D warnings"
         run: |
           cargo check -p roughcut-core --no-default-features
           cargo check -p roughcut-core --features native-lzma
