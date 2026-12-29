@@ -4,7 +4,7 @@
 //! - Stem directories (`*.wav`, `*.flac`)
 //! - Single interleaved multitrack WAV / RF64 files
 //! - `.tp7/` lossless bundles (`manifest.json` v1 with `.flac` and `.wav.xz` payloads)
-//! - StlipSeven `.mka` Matroska Audio archives (`manifest.json` attachment + `A_FLAC` / PCM tracks)
+//! - StlipSeven `.mka` Matroska Audio archives (`manifest.json` legacy backups + `session.json` v1..v3 session archives)
 //! - Multitrack `.wv` WavPack archives (via vendored `libwavpack` FFI or `wvunpack -r` pipe)
 
 pub(crate) const MAX_PREALLOC_FRAMES: usize = 16 * 1024 * 1024;
@@ -12,6 +12,7 @@ pub(crate) const MAX_ZERO_FILL_FRAMES: usize = 250_000_000;
 
 pub mod flac;
 pub mod mka;
+pub(crate) mod mka_session;
 pub mod riff;
 pub mod stem_dir;
 pub mod stream;
