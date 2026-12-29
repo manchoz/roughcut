@@ -4,8 +4,6 @@
   - OS-level background hot-plug device listeners and automatic mid-playback device switching/reconnect
 
 - Saving stems analysis
-- Manage separate stems. Adding tracks stem by stem.
-
 - Palette
 - Light theme
 
@@ -13,6 +11,7 @@
 
 # DONE
 
+- [x] Input Level / Gain
 - [x] Add 3-way A/B switch
 - [x] Progress bar or throbber (`roughcut-core::progress` + TTY braille spinner/bar in `roughcut-cli`)
 - [x] Exclude tracks or stereo from the processing (`--exclude`/`--mute` and `--only`/`--solo` in `roughcut-cli`)
@@ -23,3 +22,4 @@
   - Fusion is available as AU plugin on this machine.
   - Eventually replace VCA Bus with the new pipeline.
 - Flavor quantity knob (FEASIBILITY)
+- Manage separate stems. Adding tracks stem by stem.
