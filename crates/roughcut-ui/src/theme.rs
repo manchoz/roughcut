@@ -26,11 +26,11 @@ pub const BORDER_DARK: egui::Color32 = egui::Color32::from_rgb(0x08, 0x09, 0x0B)
 /// Primary faceplate text (`#B2B6BC` matte light-medium silkscreen gray).
 pub const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(0xB2, 0xB6, 0xBC);
 
-/// Secondary / muted label text (`#6E737B`).
-pub const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x73, 0x7B);
+/// Secondary / muted label text (`#828791`, >=4.5:1 AA on dark anodized panels).
+pub const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(0x82, 0x87, 0x91);
 
-/// Engraved faceplate caption text (`#8B9099`).
-pub const TEXT_ENGRAVED: egui::Color32 = egui::Color32::from_rgb(0x8B, 0x90, 0x99);
+/// Engraved faceplate caption text (`#989DA6`).
+pub const TEXT_ENGRAVED: egui::Color32 = egui::Color32::from_rgb(0x98, 0x9D, 0xA6);
 
 /// Unified warm amber hardware accent (`#E09F3E`).
 pub const AMBER_LED: egui::Color32 = egui::Color32::from_rgb(0xE0, 0x9F, 0x3E);
@@ -74,8 +74,8 @@ pub const VU_CREAM_EDGE: egui::Color32 = egui::Color32::from_rgb(0xC9, 0x8A, 0x3
 /// Crisp dark analog VU meter needle and low-GR scale ink (`#1D1B18`).
 pub const VU_NEEDLE: egui::Color32 = egui::Color32::from_rgb(0x1D, 0x1B, 0x18);
 
-/// Terracotta-red upper-GR VU scale ink (`#B23A2A`).
-pub const VU_SCALE_RED: egui::Color32 = egui::Color32::from_rgb(0xB2, 0x3A, 0x2A);
+/// Deep crimson-red upper-GR VU scale ink (`#58110B`, >=4.78:1 even at outer cream edge).
+pub const VU_SCALE_RED: egui::Color32 = egui::Color32::from_rgb(0x58, 0x11, 0x0B);
 
 /// Horizontal stem meter lower-band green (`#5B8C46`).
 pub const METER_GREEN: egui::Color32 = egui::Color32::from_rgb(0x5B, 0x8C, 0x46);
@@ -104,6 +104,16 @@ pub const fn flavor_accent(engine: FlavorEngine) -> egui::Color32 {
     }
 }
 
+/// Returns a WCAG AA (>=4.5:1 on `BG_PANEL`) foreground-safe text accent for small labels.
+#[must_use]
+pub const fn flavor_text_accent(engine: FlavorEngine) -> egui::Color32 {
+    match engine {
+        FlavorEngine::Swiss71 => egui::Color32::from_rgb(0xF0, 0x52, 0x88),
+        FlavorEngine::VcaBus => egui::Color32::from_rgb(0xBC, 0x7A, 0xF9),
+        _ => flavor_accent(engine),
+    }
+}
+
 /// Linearly blends two opaque RGB colors (`t = 0.0` returns `a`, `t = 1.0` returns `b`).
 #[inline]
 #[must_use]
@@ -122,6 +132,15 @@ pub fn blend_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 
 #[must_use]
 pub fn with_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// Paints a consistent amber keyboard-focus ring around a custom hardware control.
+pub fn paint_focus_ring(painter: &egui::Painter, rect: egui::Rect, rounding: f32) {
+    painter.rect_stroke(
+        rect.expand(1.0),
+        egui::Rounding::same(rounding),
+        egui::Stroke::new(1.5_f32, with_alpha(AMBER_LED, 220)),
+    );
 }
 
 /// Paints a dark brushed-anodized metal surface with a smooth vertical gradient

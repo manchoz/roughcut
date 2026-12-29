@@ -12,16 +12,17 @@ use crate::readout::{
 };
 use crate::state::{AppState, ExportUiState, RecentSessionMeta, SetupApplyEffect, TrackUiState};
 use crate::theme::{
-    blend_color, embossed_label, flavor_accent, paint_dark_anodized_panel, paint_embossed_galley,
-    paint_embossed_text, paint_recessed_groove_h, paint_recessed_groove_v,
-    subtle_embossed_layout_job, with_alpha, AMBER_LED, BG_CHASSIS, BG_HEADER, BG_PANEL, BG_RECESS,
-    BORDER_DARK, BORDER_SUBTLE, CLIP_RED, KNOB_GLUE, STEM_EDGE_ACTIVE, TEXT_ENGRAVED, TEXT_MUTED,
-    TEXT_PRIMARY,
+    blend_color, embossed_label, flavor_accent, flavor_text_accent, paint_dark_anodized_panel,
+    paint_embossed_galley, paint_embossed_text, paint_focus_ring, paint_recessed_groove_h,
+    paint_recessed_groove_v, subtle_embossed_layout_job, with_alpha, AMBER_LED, BG_CHASSIS,
+    BG_HEADER, BG_PANEL, BG_RECESS, BORDER_DARK, BORDER_SUBTLE, CLIP_RED, KNOB_GLUE,
+    STEM_EDGE_ACTIVE, TEXT_ENGRAVED, TEXT_MUTED, TEXT_PRIMARY,
 };
 use crate::widgets::{
     draw_ab_bypass_switch, draw_empty_oscilloscope_grid, draw_flavor_toggle_pill,
-    draw_gr_vu_meter, draw_hardware_menu_button, draw_metallic_render_button,
-    draw_stem_horizontal_stereo_meter, draw_waveform_overview, RotaryKnob, VuMeterInput,
+    draw_gr_vu_meter, draw_hardware_fader, draw_hardware_menu_button, draw_horizontal_meter_trough,
+    draw_metallic_render_button, draw_stem_horizontal_stereo_meter, draw_waveform_overview,
+    format_pan_readout, format_trim_readout, HardwareFader, RotaryKnob, VuMeterInput,
     WaveformAction, WaveformViewProps, AB_SWITCH_HEIGHT,
 };
 use crate::workers::{WorkerEvent, WorkerManager, CALIBRATION_DEBOUNCE_MS};
@@ -143,6 +144,7 @@ pub struct RoughCutApp {
     stem_peak_hold_timers: Vec<(f32, f32)>,
     last_frame_instant: Instant,
     info_overlay_open: bool,
+    shortcuts_overlay_open: bool,
     recent_probe_requested: bool,
     show_raw_outline: bool,
     pending_stream_init: Option<(
@@ -198,6 +200,7 @@ impl RoughCutApp {
             stem_peak_hold_timers: Vec::new(),
             last_frame_instant: Instant::now(),
             info_overlay_open: false,
+            shortcuts_overlay_open: false,
             recent_probe_requested: false,
             show_raw_outline: true,
             pending_stream_init: None,
@@ -1108,10 +1111,14 @@ impl RoughCutApp {
         let (
             open_pressed,
             save_pressed,
+            export_pressed,
             space_pressed,
             b_pressed,
             shift_b_pressed,
             loop_pressed,
+            t_pressed,
+            esc_pressed,
+            help_pressed,
             seek_delta_sec,
             digit_key,
         ) = ctx.input(|i| {
@@ -1121,10 +1128,16 @@ impl RoughCutApp {
 
             let open_pressed = cmd && i.key_pressed(egui::Key::O);
             let save_pressed = cmd && i.key_pressed(egui::Key::S);
+            let export_pressed = cmd && i.key_pressed(egui::Key::E);
             let space_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::Space);
             let b_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::B);
             let shift_b_pressed = !any_non_shift && shift && i.key_pressed(egui::Key::B);
             let loop_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::L);
+            let t_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::T);
+            let esc_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::Escape);
+            let help_pressed = !any_non_shift
+                && (i.key_pressed(egui::Key::Questionmark)
+                    || (shift && i.key_pressed(egui::Key::Slash)));
 
             let seek_step = if shift { 15.0_f64 } else { 5.0_f64 };
             let seek_delta_sec = if any_non_shift {
@@ -1158,20 +1171,63 @@ impl RoughCutApp {
             (
                 open_pressed,
                 save_pressed,
+                export_pressed,
                 space_pressed,
                 b_pressed,
                 shift_b_pressed,
                 loop_pressed,
+                t_pressed,
+                esc_pressed,
+                help_pressed,
                 seek_delta_sec,
                 digit_key,
             )
         });
 
+        if help_pressed {
+            self.toggle_shortcuts_overlay();
+        }
+        if esc_pressed {
+            if self.shortcuts_overlay_open {
+                self.shortcuts_overlay_open = false;
+            } else if self.info_overlay_open {
+                self.info_overlay_open = false;
+            } else if self
+                .state
+                .session
+                .as_ref()
+                .is_some_and(|s| s.loop_range.is_some())
+            {
+                self.clear_loop();
+            }
+        }
         if open_pressed {
             self.open_session_dialog(ctx);
         }
         if save_pressed && self.state.session.is_some() {
             self.save_sidecar();
+        }
+        if export_pressed
+            && !is_player
+            && self
+                .state
+                .session
+                .as_ref()
+                .is_some_and(crate::state::LoadedSessionState::is_analysis_ready)
+            && matches!(
+                self.state.export_state,
+                ExportUiState::Idle | ExportUiState::Failed(_)
+            )
+        {
+            self.audio_engine.set_playing(false);
+            if self.state.any_solo_active() {
+                self.state.export_state = ExportUiState::ConfirmSolo;
+            } else {
+                self.start_export(false, ctx);
+            }
+        }
+        if t_pressed && !is_player && self.state.session.is_some() {
+            self.state.stems_drawer_open = !self.state.stems_drawer_open;
         }
         if space_pressed && self.state.session.is_some() {
             self.audio_engine.set_playing(!telemetry.is_playing);
@@ -1469,7 +1525,7 @@ impl RoughCutApp {
                 );
                 let avail_right = right_ui.available_width();
                 let compact_header = avail_right < 880.0;
-                let short_brand = avail_right < 790.0;
+                let short_brand = avail_right < 760.0;
                 let show_flavor_caption = avail_right >= 1010.0;
                 let base_spacing = if avail_right >= 980.0 {
                     7.0
@@ -1536,7 +1592,7 @@ impl RoughCutApp {
                 if let Some(next_mode) = draw_mode_segmented_toggle(
                     &mut right_ui,
                     self.state.ui_mode,
-                    accent,
+                    flavor_text_accent(self.state.flavor_engine),
                     !is_player && compact_header,
                 ) {
                     self.set_ui_mode(ctx, next_mode);
@@ -2058,11 +2114,12 @@ impl RoughCutApp {
                                         egui::Sense::hover(),
                                     );
                                     if ui.is_rect_visible(header_rect) {
-                                        paint_embossed_text(
+                                        let trk_code = format!("TRK {:02}", track.track_index);
+                                        let trk_rect = paint_embossed_text(
                                             ui.painter(),
                                             egui::pos2(header_rect.left(), header_rect.center().y),
                                             egui::Align2::LEFT_CENTER,
-                                            format!("TRK {:02}", track.track_index),
+                                            &trk_code,
                                             egui::FontId::new(16.0, egui::FontFamily::Proportional),
                                             if muted_in_mix || track.is_silent {
                                                 TEXT_MUTED
@@ -2070,6 +2127,59 @@ impl RoughCutApp {
                                                 TEXT_PRIMARY
                                             },
                                         );
+                                        let trimmed_name = track.name.trim();
+                                        let show_name = !trimmed_name.is_empty()
+                                            && !trimmed_name.eq_ignore_ascii_case(&trk_code);
+                                        if show_name {
+                                            let name_left = trk_rect.right() + 6.0;
+                                            let name_right = header_rect.right() - 52.0;
+                                            let name_w = name_right - name_left;
+                                            if name_w >= 24.0 {
+                                                let name_font = egui::FontId::new(
+                                                    10.5,
+                                                    egui::FontFamily::Proportional,
+                                                );
+                                                let name_col = if muted_in_mix || track.is_silent {
+                                                    TEXT_MUTED
+                                                } else {
+                                                    TEXT_ENGRAVED
+                                                };
+                                                let mut job = egui::text::LayoutJob::single_section(
+                                                    trimmed_name.to_owned(),
+                                                    egui::TextFormat::simple(name_font, name_col),
+                                                );
+                                                job.wrap =
+                                                    egui::text::TextWrapping::truncate_at_width(
+                                                        name_w,
+                                                    );
+                                                let galley = ui.painter().layout_job(job);
+                                                let is_elided = galley.elided;
+                                                let name_pos = egui::pos2(
+                                                    name_left,
+                                                    header_rect.center().y
+                                                        - galley.size().y * 0.5,
+                                                );
+                                                let name_rect = egui::Rect::from_min_max(
+                                                    egui::pos2(name_left, header_rect.top()),
+                                                    egui::pos2(name_right, header_rect.bottom()),
+                                                );
+                                                let name_clip =
+                                                    ui.painter().clip_rect().intersect(name_rect);
+                                                if name_clip.is_positive() {
+                                                    ui.painter()
+                                                        .with_clip_rect(name_clip)
+                                                        .galley(name_pos, galley, name_col);
+                                                    if is_elided {
+                                                        ui.interact(
+                                                            name_rect,
+                                                            ui.id().with(("stem_hdr_tip", idx)),
+                                                            egui::Sense::hover(),
+                                                        )
+                                                        .on_hover_text(trimmed_name);
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     let mut tame_ui = ui.new_child(
                                         egui::UiBuilder::new()
@@ -2159,28 +2269,14 @@ impl RoughCutApp {
                                     ui.add_space(strip_layout.shared_top_pad);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                        let m_fill = if track.mute {
-                                            egui::Color32::from_rgb(0x8E, 0x2C, 0x2C)
-                                        } else {
-                                            BG_RECESS
-                                        };
-                                        let m_btn = egui::Button::new(
-                                            egui::RichText::new("M").size(10.0).strong().color(
-                                                if track.mute {
-                                                    TEXT_PRIMARY
-                                                } else {
-                                                    TEXT_MUTED
-                                                },
-                                            ),
+                                        let m_resp = draw_stem_ms_button(
+                                            ui,
+                                            "M",
+                                            track.mute,
+                                            true,
+                                            egui::vec2(24.0, strip_layout.top_row_h),
                                         )
-                                        .min_size(egui::vec2(24.0, strip_layout.top_row_h))
-                                        .fill(m_fill)
-                                        .stroke(egui::Stroke::new(
-                                            1.0_f32,
-                                            if track.mute { CLIP_RED } else { BORDER_SUBTLE },
-                                        ))
-                                        .rounding(egui::Rounding::same(2.5));
-                                        let m_resp = ui.add(m_btn).on_hover_text("Mute stem");
+                                        .on_hover_text("Mute stem");
                                         if m_resp.clicked() {
                                             track.mute = !track.mute;
                                             mix_changed = true;
@@ -2193,24 +2289,14 @@ impl RoughCutApp {
                                             egui::Stroke::new(0.8_f32, egui::Color32::from_white_alpha(20)),
                                         );
 
-                                        let s_fill = if track.solo { KNOB_GLUE } else { BG_RECESS };
-                                        let s_btn = egui::Button::new(
-                                            egui::RichText::new("S").size(10.0).strong().color(
-                                                if track.solo {
-                                                    BORDER_DARK
-                                                } else {
-                                                    TEXT_MUTED
-                                                },
-                                            ),
+                                        let s_resp = draw_stem_ms_button(
+                                            ui,
+                                            "S",
+                                            track.solo,
+                                            false,
+                                            egui::vec2(24.0, strip_layout.top_row_h),
                                         )
-                                        .min_size(egui::vec2(24.0, strip_layout.top_row_h))
-                                        .fill(s_fill)
-                                        .stroke(egui::Stroke::new(
-                                            1.0_f32,
-                                            if track.solo { AMBER_LED } else { BORDER_SUBTLE },
-                                        ))
-                                        .rounding(egui::Rounding::same(2.5));
-                                        let s_resp = ui.add(s_btn).on_hover_text("Solo stem");
+                                        .on_hover_text("Solo stem");
                                         if s_resp.clicked() {
                                             track.solo = !track.solo;
                                             solo_changed = true;
@@ -2358,6 +2444,8 @@ impl RoughCutApp {
 
         if self.state.loading_path.is_some() {
             self.draw_loading_overlay(ctx, accent);
+        } else if self.shortcuts_overlay_open {
+            self.draw_shortcuts_overlay(ctx, accent);
         } else if self.info_overlay_open && self.state.session.is_some() {
             self.draw_info_overlay(ctx, accent);
         }
@@ -2464,28 +2552,38 @@ impl RoughCutApp {
         );
         bar_ui.spacing_mut().item_spacing.x = 8.0;
 
-        let play_label = if telemetry.is_playing { "PAUSE" } else { "PLAY" };
+        let text_accent = flavor_text_accent(self.state.flavor_engine);
+        let play_glyph = if telemetry.is_playing { "⏸" } else { "▶" };
         let play_btn = egui::Button::new(
-            egui::RichText::new(play_label)
-                .size(11.0)
+            egui::RichText::new(play_glyph)
+                .size(12.0)
                 .strong()
                 .color(if telemetry.is_playing {
-                    accent
+                    text_accent
                 } else {
                     TEXT_PRIMARY
                 }),
         )
-        .min_size(egui::vec2(58.0, 26.0))
-        .fill(BG_RECESS)
+        .min_size(egui::vec2(34.0, 26.0))
+        .fill(if telemetry.is_playing {
+            with_alpha(accent, 45)
+        } else {
+            BG_RECESS
+        })
         .stroke(egui::Stroke::new(
             1.0_f32,
             if telemetry.is_playing {
-                with_alpha(accent, 150)
+                with_alpha(accent, 175)
             } else {
                 BORDER_SUBTLE
             },
-        ));
-        if bar_ui.add(play_btn).clicked() {
+        ))
+        .rounding(egui::Rounding::same(3.0));
+        if bar_ui
+            .add(play_btn)
+            .on_hover_text("Play / Pause (Space)")
+            .clicked()
+        {
             toggle_play = true;
         }
 
@@ -2495,22 +2593,31 @@ impl RoughCutApp {
             .as_ref()
             .is_some_and(|s| s.loop_enabled);
         let loop_btn = egui::Button::new(
-            egui::RichText::new("LOOP")
-                .size(10.5)
+            egui::RichText::new("⟳")
+                .size(12.0)
                 .strong()
                 .color(if loop_on { AMBER_LED } else { TEXT_MUTED }),
         )
-        .min_size(egui::vec2(48.0, 26.0))
-        .fill(BG_RECESS)
+        .min_size(egui::vec2(32.0, 26.0))
+        .fill(if loop_on {
+            with_alpha(AMBER_LED, 34)
+        } else {
+            BG_RECESS
+        })
         .stroke(egui::Stroke::new(
             1.0_f32,
             if loop_on {
-                with_alpha(AMBER_LED, 140)
+                with_alpha(AMBER_LED, 165)
             } else {
                 BORDER_SUBTLE
             },
-        ));
-        if bar_ui.add(loop_btn).clicked() {
+        ))
+        .rounding(egui::Rounding::same(3.0));
+        if bar_ui
+            .add(loop_btn)
+            .on_hover_text("Toggle loop (L) • Shift+drag waveform to select range")
+            .clicked()
+        {
             toggle_loop = true;
         }
 
@@ -2537,13 +2644,37 @@ impl RoughCutApp {
             }
         }
 
+        let mut toggle_shortcuts = false;
         bar_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mon_resp = ui.add(
-                egui::Slider::new(&mut self.state.monitor_gain_db, -48.0..=12.0)
-                    .fixed_decimals(1)
-                    .suffix(" dB")
-                    .show_value(true),
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if self.draw_shortcuts_pill(ui, accent, text_accent) {
+                toggle_shortcuts = true;
+            }
+
+            ui.allocate_ui_with_layout(
+                egui::vec2(48.0, 16.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(format_trim_readout(self.state.monitor_gain_db))
+                            .family(egui::FontFamily::Monospace)
+                            .size(10.0)
+                            .color(TEXT_PRIMARY),
+                    );
+                },
             );
+            let mon_resp = draw_hardware_fader(
+                ui,
+                &mut self.state.monitor_gain_db,
+                HardwareFader {
+                    range: -48.0..=12.0,
+                    default_value: 0.0,
+                    bipolar: false,
+                    accent,
+                    width: 84.0,
+                },
+            )
+            .on_hover_text("Monitor level (double-click to reset to 0.0 dB)");
             if mon_resp.changed() {
                 self.audio_engine
                     .shared()
@@ -2556,6 +2687,9 @@ impl RoughCutApp {
                     .color(TEXT_MUTED),
             );
         });
+        if toggle_shortcuts {
+            self.toggle_shortcuts_overlay();
+        }
 
         if toggle_play {
             self.audio_engine.set_playing(!telemetry.is_playing);
@@ -2702,29 +2836,28 @@ impl RoughCutApp {
                         .on_hover_text(&track.name);
                     }
 
-                    // Col 2: Mini level meter
+                    // Col 2: Recessed hardware level trough with green->amber gradient + peak-hold tick
                     let meter_rect = egui::Rect::from_min_max(
-                        egui::pos2(rx(0.32), row_rect.center().y - 5.0),
-                        egui::pos2((rx(0.46)).max(rx(0.32) + 20.0), row_rect.center().y + 5.0),
+                        egui::pos2(rx(0.32), row_rect.center().y - 6.0),
+                        egui::pos2((rx(0.46)).max(rx(0.32) + 20.0), row_rect.center().y + 6.0),
                     );
                     let peak_l = telemetry.stem_peaks_l.get(idx).copied().unwrap_or(0.0);
                     let peak_r = telemetry.stem_peaks_r.get(idx).copied().unwrap_or(0.0);
-                    let peak = peak_l.max(peak_r).clamp(0.0, 1.0);
-                    row_painter.rect_filled(meter_rect, egui::Rounding::same(2.0), BG_RECESS);
-                    if peak > 0.0 {
-                        let fill_w = meter_rect.width() * peak;
-                        let fill_col = if peak > 0.95 { CLIP_RED } else { accent };
-                        row_painter.rect_filled(
-                            egui::Rect::from_min_size(
-                                meter_rect.min,
-                                egui::vec2(fill_w, meter_rect.height()),
-                            ),
-                            egui::Rounding::same(2.0),
-                            fill_col,
-                        );
-                    }
+                    let (hold_l, hold_r) = self
+                        .stem_peak_holds
+                        .get(idx)
+                        .copied()
+                        .unwrap_or((0.0, 0.0));
+                    let muted_in_mix = track.mute || (any_solo && !track.solo) || track.is_silent;
+                    draw_horizontal_meter_trough(
+                        &row_painter,
+                        meter_rect,
+                        peak_l.max(peak_r),
+                        hold_l.max(hold_r),
+                        muted_in_mix,
+                    );
 
-                    // Col 3: M / S / TAME buttons
+                    // Col 3: Tactile hardware M / S / TAME buttons matching MASTER drawer
                     let btn_rect = egui::Rect::from_min_max(
                         egui::pos2(rx(0.48), row_rect.top() + 5.0),
                         egui::pos2(rx(0.67), row_rect.bottom() - 5.0),
@@ -2734,71 +2867,136 @@ impl RoughCutApp {
                             .max_rect(btn_rect)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
-                    btn_ui.spacing_mut().item_spacing.x = 3.0;
-                    if btn_ui
-                        .selectable_label(track.mute, egui::RichText::new("M").size(10.0).strong())
+                    btn_ui.spacing_mut().item_spacing.x = 4.0;
+
+                    if draw_stem_ms_button(&mut btn_ui, "M", track.mute, true, egui::vec2(22.0, 20.0))
+                        .on_hover_text("Mute stem")
                         .clicked()
                     {
                         track.mute = !track.mute;
                         mix_changed = true;
                     }
-                    if btn_ui
-                        .selectable_label(track.solo, egui::RichText::new("S").size(10.0).strong())
-                        .clicked()
+
+                    if draw_stem_ms_button(
+                        &mut btn_ui,
+                        "S",
+                        track.solo,
+                        false,
+                        egui::vec2(22.0, 20.0),
+                    )
+                    .on_hover_text("Solo stem")
+                    .clicked()
                     {
                         track.solo = !track.solo;
                         solo_changed = true;
                     }
+
+                    let t_btn = egui::Button::new(
+                        egui::RichText::new("T").size(10.0).strong().color(
+                            if track.tame && !track.is_silent {
+                                AMBER_LED
+                            } else {
+                                TEXT_MUTED
+                            },
+                        ),
+                    )
+                    .min_size(egui::vec2(22.0, 20.0))
+                    .fill(if track.tame && !track.is_silent {
+                        with_alpha(AMBER_LED, 34)
+                    } else {
+                        BG_RECESS
+                    })
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        if track.tame && !track.is_silent {
+                            with_alpha(AMBER_LED, 165)
+                        } else {
+                            BORDER_SUBTLE
+                        },
+                    ))
+                    .rounding(egui::Rounding::same(2.5));
                     if btn_ui
-                        .selectable_label(
-                            track.tame,
-                            egui::RichText::new("T").size(10.0).strong(),
-                        )
+                        .add_enabled(!track.is_silent, t_btn)
                         .on_hover_text("Auto Peak Tamer")
                         .clicked()
-                        && !track.is_silent
                     {
                         track.tame = !track.tame;
                         track.user_touched = true;
                         mix_changed = true;
                     }
 
-                    // Col 4: PAN slider
+                    // Col 4: Recessed hardware PAN fader
                     let pan_rect = egui::Rect::from_min_max(
                         egui::pos2(rx(0.68), row_rect.top() + 6.0),
                         egui::pos2(rx(0.81), row_rect.bottom() - 6.0),
                     );
-                    let mut pan_ui = ui.new_child(egui::UiBuilder::new().max_rect(pan_rect));
-                    pan_ui.spacing_mut().slider_width = (pan_rect.width() - 6.0).max(24.0);
-                    if pan_ui
-                        .add(
-                            egui::Slider::new(&mut track.pan, -1.0..=1.0)
-                                .show_value(false),
-                        )
-                        .on_hover_text(format!("PAN {:+.2}", track.pan))
-                        .changed()
+                    let mut pan_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(pan_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    let pan_w = (pan_rect.width() - 4.0).max(32.0);
+                    if draw_hardware_fader(
+                        &mut pan_ui,
+                        &mut track.pan,
+                        HardwareFader {
+                            range: -1.0..=1.0,
+                            default_value: 0.0,
+                            bipolar: true,
+                            accent,
+                            width: pan_w,
+                        },
+                    )
+                    .on_hover_text(format!(
+                        "PAN {} (double-click to center)",
+                        format_pan_readout(track.pan)
+                    ))
+                    .changed()
                     {
                         mix_changed = true;
                     }
 
-                    // Col 5: TRIM slider + dB readout
+                    // Col 5: Recessed hardware TRIM fader + monospace dB readout
                     let trim_rect = egui::Rect::from_min_max(
                         egui::pos2(rx(0.82), row_rect.top() + 6.0),
                         egui::pos2(row_rect.right() - 8.0, row_rect.bottom() - 6.0),
                     );
-                    let mut trim_ui = ui.new_child(egui::UiBuilder::new().max_rect(trim_rect));
-                    trim_ui.spacing_mut().slider_width = (trim_rect.width() - 48.0).max(24.0);
-                    if trim_ui
-                        .add(
-                            egui::Slider::new(&mut track.trim_db, -24.0..=24.0)
-                                .fixed_decimals(1)
-                                .suffix(" dB"),
-                        )
-                        .changed()
+                    let mut trim_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(trim_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    trim_ui.spacing_mut().item_spacing.x = 5.0;
+                    let trim_w = (trim_rect.width() - 52.0).max(32.0);
+                    if draw_hardware_fader(
+                        &mut trim_ui,
+                        &mut track.trim_db,
+                        HardwareFader {
+                            range: -24.0..=24.0,
+                            default_value: 0.0,
+                            bipolar: true,
+                            accent: AMBER_LED,
+                            width: trim_w,
+                        },
+                    )
+                    .on_hover_text("Stem trim (double-click to reset to 0.0 dB)")
+                    .changed()
                     {
                         track.user_touched = true;
                         mix_changed = true;
                     }
+                    trim_ui.allocate_ui_with_layout(
+                        egui::vec2(46.0, 16.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(format_trim_readout(track.trim_db))
+                                    .family(egui::FontFamily::Monospace)
+                                    .size(9.5)
+                                    .color(TEXT_PRIMARY),
+                            );
+                        },
+                    );
                 }
             });
 
@@ -2885,7 +3083,11 @@ impl RoughCutApp {
                                 egui::RichText::new("DROP .mka / .tp7 / .wv / .wav / STEM FOLDER")
                                     .size(14.0)
                                     .strong()
-                                    .color(if is_hovering { accent } else { TEXT_PRIMARY }),
+                                    .color(if is_hovering {
+                                        flavor_text_accent(self.state.flavor_engine)
+                                    } else {
+                                        TEXT_PRIMARY
+                                    }),
                             );
                             ui.add_space(6.0);
                             ui.label(
@@ -2978,8 +3180,8 @@ impl RoughCutApp {
 
                                         if meta.is_some_and(|m| m.has_sidecar) {
                                             let sc_rect = egui::Rect::from_center_size(
-                                                egui::pos2(card_rect.right() - 20.0, card_rect.top() + 13.0),
-                                                egui::vec2(22.0, 14.0),
+                                                egui::pos2(card_rect.right() - 32.0, card_rect.top() + 13.0),
+                                                egui::vec2(48.0, 15.0),
                                             );
                                             p.rect(
                                                 sc_rect,
@@ -2990,8 +3192,8 @@ impl RoughCutApp {
                                             p.text(
                                                 sc_rect.center(),
                                                 egui::Align2::CENTER_CENTER,
-                                                "SC",
-                                                egui::FontId::new(8.5, egui::FontFamily::Monospace),
+                                                "SIDECAR",
+                                                egui::FontId::new(9.0, egui::FontFamily::Monospace),
                                                 TEXT_ENGRAVED,
                                             );
                                         }
@@ -3022,6 +3224,13 @@ impl RoughCutApp {
                                     ui.add_space(4.0);
                                 }
                             }
+
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new("Press ? for keyboard shortcuts & control legend")
+                                    .size(9.5)
+                                    .color(TEXT_MUTED),
+                            );
                         });
                     });
             });
@@ -3256,7 +3465,7 @@ impl RoughCutApp {
                     summary_parts.push(format!("{bpm:.0} BPM"));
                 }
                 let cal_db = sess.calibration.auto_cal_db[f_idx];
-                summary_parts.push(format!("CAL {cal_db:+.1} dB"));
+                summary_parts.push(format!("AUTO-CAL {cal_db:+.1} dB"));
                 let summary_text = summary_parts.join(" · ");
 
                 let raw_lufs = sess
@@ -3269,17 +3478,20 @@ impl RoughCutApp {
                     .as_ref()
                     .map_or(0.0, |a| a.raw_sum_crest_factor_db);
                 let summary_tip = format!(
-                    "{} ({}) | {}-bit | RAW {} LUFS | CREST {:.1} dB | MAKEUP {:+.1} dB",
+                    "{} ({}) | {}-bit | RAW {} LUFS | CREST {:.1} dB | AUTO-CAL {:+.1} dB (bus calibration gain) | MAKEUP {:+.1} dB",
                     sess.probe.name,
                     sess.probe.source_kind.to_string().to_ascii_uppercase(),
                     sess.probe.metadata.bit_depth,
                     raw_lufs,
                     raw_crest,
+                    cal_db,
                     sess.calibration.preview_makeup_db[f_idx],
                 );
 
                 let mut toggle_info = false;
+                let mut toggle_shortcuts = false;
                 let mut toggle_raw_outline = false;
+                let text_accent = flavor_text_accent(self.state.flavor_engine);
                 footer_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(
@@ -3289,11 +3501,15 @@ impl RoughCutApp {
                             .color(TEXT_ENGRAVED),
                     );
 
+                    if self.draw_shortcuts_pill(ui, accent, text_accent) {
+                        toggle_shortcuts = true;
+                    }
+
                     let info_resp = draw_pill_badge(
                         ui,
                         "INFO",
                         if self.info_overlay_open {
-                            accent
+                            text_accent
                         } else {
                             TEXT_ENGRAVED
                         },
@@ -3354,6 +3570,12 @@ impl RoughCutApp {
                 });
                 if toggle_info {
                     self.info_overlay_open = !self.info_overlay_open;
+                    if self.info_overlay_open {
+                        self.shortcuts_overlay_open = false;
+                    }
+                }
+                if toggle_shortcuts {
+                    self.toggle_shortcuts_overlay();
                 }
                 if toggle_raw_outline {
                     self.show_raw_outline = !self.show_raw_outline;
@@ -3414,6 +3636,7 @@ impl RoughCutApp {
                     self.state.loading_progress.as_ref(),
                     time_sec,
                     accent,
+                    flavor_text_accent(self.state.flavor_engine),
                     false,
                 );
             });
@@ -3444,12 +3667,168 @@ impl RoughCutApp {
                     None,
                     time_sec,
                     accent,
+                    flavor_text_accent(self.state.flavor_engine),
                     true,
                 );
             });
 
         if close_clicked {
             self.info_overlay_open = false;
+        }
+    }
+
+    fn toggle_shortcuts_overlay(&mut self) {
+        self.shortcuts_overlay_open = !self.shortcuts_overlay_open;
+        if self.shortcuts_overlay_open {
+            self.info_overlay_open = false;
+        }
+    }
+
+    fn draw_shortcuts_pill(
+        &self,
+        ui: &mut egui::Ui,
+        accent: egui::Color32,
+        text_accent: egui::Color32,
+    ) -> bool {
+        draw_pill_badge(
+            ui,
+            "?",
+            if self.shortcuts_overlay_open {
+                text_accent
+            } else {
+                TEXT_ENGRAVED
+            },
+            if self.shortcuts_overlay_open {
+                accent
+            } else {
+                BORDER_SUBTLE
+            },
+        )
+        .interact(egui::Sense::click())
+        .on_hover_text("Keyboard shortcuts (?)")
+        .clicked()
+    }
+
+    fn draw_shortcuts_overlay(&mut self, ctx: &egui::Context, accent: egui::Color32) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.shortcuts_overlay_open = false;
+            return;
+        }
+        let mut close_clicked = false;
+        egui::Area::new(egui::Id::new("shortcuts_overlay"))
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(with_alpha(BG_PANEL, 248))
+                    .stroke(egui::Stroke::new(1.5_f32, accent))
+                    .rounding(egui::Rounding::same(4.0))
+                    .inner_margin(egui::Margin::same(16.0))
+                    .show(ui, |ui| {
+                        ui.set_width(380.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("KEYBOARD SHORTCUTS")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new("×").size(12.0).color(TEXT_ENGRAVED),
+                                    )
+                                    .min_size(egui::vec2(22.0, 20.0))
+                                    .fill(BG_RECESS)
+                                    .stroke(egui::Stroke::new(0.8_f32, BORDER_SUBTLE));
+                                    if ui.add(btn).clicked() {
+                                        close_clicked = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+                        egui::Frame::none()
+                            .fill(BG_RECESS)
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER_DARK))
+                            .rounding(egui::Rounding::same(3.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                const ROWS: &[(&str, &str)] = &[
+                                    ("Space", "Play / Pause"),
+                                    ("← / →  (+Shift)", "Seek ±5 s  (±15 s)"),
+                                    ("L / Shift+Drag", "Toggle loop / select loop range"),
+                                    ("Esc", "Close overlay or clear loop"),
+                                    ("B / Shift+B", "A/B MATCH / RAW bypass (MASTER)"),
+                                    ("1–5", "Select Analog Flavor (MASTER)"),
+                                    ("1–8 / Shift+1–8", "Mute / Solo stem (PLAYER)"),
+                                    ("T", "Toggle STEMS rack (MASTER)"),
+                                    ("⌘O / ⌘S / ⌘E", "Open / Save Sidecar / Render"),
+                                    ("Tab + ↑/↓", "Focus & step hardware controls"),
+                                ];
+                                for &(keys, desc) in ROWS {
+                                    ui.horizontal(|ui| {
+                                        ui.allocate_ui(egui::vec2(128.0, 16.0), |ui| {
+                                            ui.label(
+                                                egui::RichText::new(keys)
+                                                    .family(egui::FontFamily::Monospace)
+                                                    .size(10.5)
+                                                    .color(AMBER_LED),
+                                            );
+                                        });
+                                        ui.label(
+                                            egui::RichText::new(desc)
+                                                .size(11.0)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    });
+                                }
+                            });
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("CONTROLS LEGEND")
+                                .size(10.5)
+                                .strong()
+                                .color(TEXT_ENGRAVED),
+                        );
+                        ui.add_space(4.0);
+                        egui::Frame::none()
+                            .fill(BG_RECESS)
+                            .stroke(egui::Stroke::new(1.0_f32, BORDER_DARK))
+                            .rounding(egui::Rounding::same(3.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                const LEGEND: &[(&str, &str)] = &[
+                                    ("TAME", "Pass 1 Auto-Peak Tamer for high-crest stems"),
+                                    ("CAL", "Auto-calibration gain feeding the analog bus"),
+                                    ("CHAT", "Compact MP3 export (<= 8 MB) for messaging"),
+                                    ("SIDECAR", "Saved per-session mix & flavor overrides"),
+                                ];
+                                for &(term, meaning) in LEGEND {
+                                    ui.horizontal(|ui| {
+                                        ui.allocate_ui(egui::vec2(64.0, 15.0), |ui| {
+                                            ui.label(
+                                                egui::RichText::new(term)
+                                                    .family(egui::FontFamily::Monospace)
+                                                    .size(10.0)
+                                                    .color(TEXT_ENGRAVED),
+                                            );
+                                        });
+                                        ui.label(
+                                            egui::RichText::new(meaning)
+                                                .size(10.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                                }
+                            });
+                    });
+            });
+        if close_clicked {
+            self.shortcuts_overlay_open = false;
         }
     }
 
@@ -3629,7 +4008,7 @@ impl RoughCutApp {
                                     (
                                         ExportFormat::Mp3Chat,
                                         "CHAT",
-                                        "MP3 Chat <= 8 MB (-1.5 dBTP if lossy-only)",
+                                        "Compact MP3 export <= 8 MB for messaging (-1.5 dBTP if lossy-only)",
                                     ),
                                     (
                                         ExportFormat::Aac,
@@ -3707,7 +4086,7 @@ impl RoughCutApp {
             .is_some_and(crate::state::LoadedSessionState::is_analysis_ready);
 
         match &self.state.export_state {
-            ExportUiState::Idle | ExportUiState::Failed(_) => {
+            ExportUiState::Idle => {
                 let can_render = has_session && analysis_ready;
                 let btn_label = if has_session && !analysis_ready {
                     "Analyzing…"
@@ -3718,8 +4097,21 @@ impl RoughCutApp {
                 let resp = if has_session && !analysis_ready {
                     resp.on_hover_text("Waiting for background Pass 1 analysis to finish")
                 } else {
-                    resp
+                    resp.on_hover_text("Render selected formats (⌘E)")
                 };
+                if can_render && resp.clicked() {
+                    action = RenderAction::TriggerRender;
+                }
+            }
+            ExportUiState::Failed(err) => {
+                let can_render = has_session && analysis_ready;
+                let resp = draw_metallic_render_button(
+                    ui,
+                    "RETRY RENDER",
+                    Some(CLIP_RED),
+                    can_render,
+                )
+                .on_hover_text(format!("Last export failed: {err}\nClick to retry (⌘E)"));
                 if can_render && resp.clicked() {
                     action = RenderAction::TriggerRender;
                 }
@@ -4078,8 +4470,11 @@ fn draw_tame_led_toggle(ui: &mut egui::Ui, active: bool, disabled: bool) -> egui
                 ),
             );
         }
+        if !disabled && resp.has_focus() {
+            paint_focus_ring(painter, rect, 3.0);
+        }
     }
-    resp.on_hover_text("Toggle Pass 1 Auto-Peak Tamer")
+    resp.on_hover_text("Auto-Peak Tamer — tames high-crest stems in Pass 1")
 }
 
 fn draw_peak_jump_pill(ui: &mut egui::Ui, index: usize) -> egui::Response {
@@ -4121,8 +4516,37 @@ fn draw_peak_jump_pill(ui: &mut egui::Ui, index: usize) -> egui::Response {
             egui::FontId::new(9.5, egui::FontFamily::Monospace),
             if hovered { TEXT_PRIMARY } else { AMBER_LED },
         );
+        if resp.has_focus() {
+            paint_focus_ring(painter, rect, 3.5);
+        }
     }
     resp
+}
+
+fn draw_stem_ms_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    is_mute: bool,
+    min_size: egui::Vec2,
+) -> egui::Response {
+    let (fill, text_col, stroke_col) = if !active {
+        (BG_RECESS, TEXT_MUTED, BORDER_SUBTLE)
+    } else if is_mute {
+        (
+            egui::Color32::from_rgb(0x8E, 0x2C, 0x2C),
+            egui::Color32::from_rgb(0xF0, 0xF2, 0xF5),
+            CLIP_RED,
+        )
+    } else {
+        (KNOB_GLUE, BORDER_DARK, AMBER_LED)
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).size(10.0).strong().color(text_col))
+        .min_size(min_size)
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, stroke_col))
+        .rounding(egui::Rounding::same(2.5));
+    ui.add(btn)
 }
 
 fn draw_format_micro_pill(
@@ -4192,6 +4616,9 @@ fn draw_format_micro_pill(
                 TEXT_MUTED
             },
         );
+        if resp.has_focus() {
+            paint_focus_ring(painter, rect, 3.5);
+        }
     }
     resp
 }
@@ -4208,6 +4635,10 @@ fn draw_name_save_modal(
     if !*open {
         return None;
     }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = false;
+        return None;
+    }
     let mut keep_open = true;
     let mut cancelled = false;
     let mut submitted = None;
@@ -4215,7 +4646,7 @@ fn draw_name_save_modal(
         .open(&mut keep_open)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .show(ctx, |ui| {
             ui.label(prompt);
             let resp = ui.add(
@@ -4227,9 +4658,15 @@ fn draw_name_save_modal(
                 resp.request_focus();
                 *focus_input = false;
             }
-            let submit_enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let can_save = !name_buf.trim().is_empty();
+            let submit_enter =
+                can_save && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
-                if ui.button("Save").clicked() || submit_enter {
+                if ui
+                    .add_enabled(can_save, egui::Button::new("Save"))
+                    .clicked()
+                    || submit_enter
+                {
                     submitted = Some(name_buf.trim().to_owned());
                 }
                 if ui.button("Cancel").clicked() {

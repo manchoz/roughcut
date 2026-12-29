@@ -1,8 +1,8 @@
 //! Tactile hardware toggle pills, A/B bypass housing switch, and brushed metallic render plate.
 
 use crate::theme::{
-    blend_color, with_alpha, AMBER_LED, BG_PANEL, BG_RECESS, BORDER_DARK, BORDER_SUBTLE,
-    BTN_RENDER_BG, BTN_RENDER_TEXT, TEXT_ENGRAVED, TEXT_MUTED, TEXT_PRIMARY,
+    blend_color, paint_focus_ring, with_alpha, AMBER_LED, BG_PANEL, BG_RECESS, BORDER_DARK,
+    BORDER_SUBTLE, BTN_RENDER_BG, BTN_RENDER_TEXT, TEXT_ENGRAVED, TEXT_MUTED, TEXT_PRIMARY,
 };
 use roughcut_core::dsp::BypassMode;
 
@@ -24,10 +24,10 @@ pub fn draw_flavor_toggle_pill(
 
     let track_w = 22.0;
     let track_h = 12.0;
-    let pad_left = if compact { 6.0 } else { 8.0 };
-    let gap = if compact { 5.0 } else { 7.0 };
-    let pad_right = if compact { 7.0 } else { 9.0 };
-    let min_w = if compact { 74.0 } else { 88.0 };
+    let pad_left = if compact { 5.0 } else { 8.0 };
+    let gap = if compact { 4.0 } else { 7.0 };
+    let pad_right = if compact { 6.0 } else { 9.0 };
+    let min_w = if compact { 68.0 } else { 88.0 };
     let pill_w = (pad_left + track_w + gap + galley.size().x + pad_right).max(min_w);
     let pill_h = 28.0;
 
@@ -184,6 +184,10 @@ pub fn draw_flavor_toggle_pill(
             rect.center().y - galley.size().y * 0.5,
         );
         painter.galley(text_pos, galley, text_color);
+
+        if response.has_focus() {
+            paint_focus_ring(painter, rect, 5.0);
+        }
     }
 
     response
@@ -281,6 +285,10 @@ pub fn draw_hardware_menu_button<R>(
             pts,
             egui::Stroke::new(1.35_f32, chevron_col),
         ));
+
+        if response.has_focus() {
+            paint_focus_ring(painter, rect, 4.5);
+        }
     }
 
     let mut bar_state = egui::menu::BarState::load(ui.ctx(), bar_id);
@@ -349,6 +357,49 @@ pub fn draw_ab_bypass_switch(
                 *mode = target;
                 response.mark_changed();
             }
+        } else if response.clicked() {
+            // Keyboard activation (Enter / Space) cycles MATCH -> FLAVOR -> RAW -> FLAVOR.
+            *mode = match *mode {
+                BypassMode::Matched => BypassMode::Off,
+                BypassMode::Off => BypassMode::Raw,
+                BypassMode::Raw => BypassMode::Matched,
+            };
+            response.mark_changed();
+        }
+    } else if response.has_focus() {
+        ui.ctx().memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+        let (left, right) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+            )
+        });
+        let target = if left {
+            match *mode {
+                BypassMode::Raw => Some(BypassMode::Off),
+                BypassMode::Off => Some(BypassMode::Matched),
+                BypassMode::Matched => None,
+            }
+        } else if right {
+            match *mode {
+                BypassMode::Matched => Some(BypassMode::Off),
+                BypassMode::Off => Some(BypassMode::Raw),
+                BypassMode::Raw => None,
+            }
+        } else {
+            None
+        };
+        if let Some(next) = target {
+            *mode = next;
+            response.mark_changed();
         }
     }
 
@@ -587,6 +638,10 @@ pub fn draw_ab_bypass_switch(
             blend_color(active_led, egui::Color32::WHITE, 0.25),
             egui::Stroke::new(0.6_f32, egui::Color32::from_black_alpha(130)),
         );
+
+        if response.has_focus() {
+            paint_focus_ring(&painter, rect, 5.5);
+        }
     }
 
     response
@@ -731,6 +786,197 @@ pub fn draw_metallic_render_button(
             font,
             text_color,
         );
+
+        if enabled && response.has_focus() {
+            paint_focus_ring(painter, outer_rect, 6.0);
+        }
+    }
+
+    response
+}
+
+/// Configuration for [`draw_hardware_fader`].
+#[derive(Clone, Debug)]
+pub struct HardwareFader {
+    pub range: std::ops::RangeInclusive<f32>,
+    pub default_value: f32,
+    pub bipolar: bool,
+    pub accent: egui::Color32,
+    pub width: f32,
+}
+
+/// Renders a compact recessed anodized horizontal hardware fader with machined thumb cap,
+/// glowing active track fill, optional bipolar center detent, double-click reset, `Shift+drag`
+/// fine control, mouse-wheel adjustment, and keyboard focus/arrow stepping.
+pub fn draw_hardware_fader(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    cfg: HardwareFader,
+) -> egui::Response {
+    let HardwareFader {
+        range,
+        default_value,
+        bipolar,
+        accent,
+        width,
+    } = cfg;
+    let min = (*range.start()).min(*range.end());
+    let max = (*range.start()).max(*range.end());
+    let span = (max - min).max(f32::EPSILON);
+
+    let (rect, mut response) = ui.allocate_exact_size(
+        egui::vec2(width.max(32.0), 20.0),
+        egui::Sense::click_and_drag(),
+    );
+
+    let clean = if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default_value.clamp(min, max)
+    };
+    if (clean - *value).abs() > f32::EPSILON || !value.is_finite() {
+        *value = clean;
+    }
+
+    let thumb_w = 10.0_f32;
+    let track_left = rect.left() + thumb_w * 0.5 + 1.0;
+    let track_right = (rect.right() - thumb_w * 0.5 - 1.0).max(track_left + 1.0);
+    let track_span = (track_right - track_left).max(1.0);
+    let fine = ui.input(|i| i.modifiers.shift);
+
+    if response.double_clicked() {
+        let reset_val = default_value.clamp(min, max);
+        if (*value - reset_val).abs() > 1e-6 {
+            *value = reset_val;
+            response.mark_changed();
+        }
+    } else if response.dragged() {
+        if fine {
+            let dx = response.drag_delta().x;
+            if dx.abs() > 0.0 {
+                let norm = ((*value - min) / span).clamp(0.0, 1.0);
+                let next_norm = (norm + dx * 0.0015).clamp(0.0, 1.0);
+                let next_val = (min + next_norm * span).clamp(min, max);
+                if (next_val - *value).abs() > 1e-6 {
+                    *value = next_val;
+                    response.mark_changed();
+                }
+            }
+        } else if let Some(pos) = response.interact_pointer_pos() {
+            let next_norm = ((pos.x - track_left) / track_span).clamp(0.0, 1.0);
+            let next_val = (min + next_norm * span).clamp(min, max);
+            if (next_val - *value).abs() > 1e-6 {
+                *value = next_val;
+                response.mark_changed();
+            }
+        }
+    } else if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let next_norm = ((pos.x - track_left) / track_span).clamp(0.0, 1.0);
+            let next_val = (min + next_norm * span).clamp(min, max);
+            if (next_val - *value).abs() > 1e-6 {
+                *value = next_val;
+                response.mark_changed();
+            }
+        }
+    }
+
+    if response.hovered() {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.01 {
+            let wheel_scale = if fine { 0.0004 } else { 0.0015 };
+            let norm = ((*value - min) / span).clamp(0.0, 1.0);
+            let next_norm = (norm + scroll_y * wheel_scale).clamp(0.0, 1.0);
+            let next_val = (min + next_norm * span).clamp(min, max);
+            if (next_val - *value).abs() > 1e-6 {
+                *value = next_val;
+                response.mark_changed();
+            }
+        }
+    }
+
+    super::apply_keyboard_step(ui, &mut response, value, min, max, default_value, fine);
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let cy = rect.center().y;
+        let norm = ((*value - min) / span).clamp(0.0, 1.0);
+        let thumb_cx = track_left + norm * track_span;
+
+        // Recessed groove track
+        let groove_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 2.0, cy - 3.0),
+            egui::pos2(rect.right() - 2.0, cy + 3.0),
+        );
+        painter.rect(
+            groove_rect,
+            egui::Rounding::same(3.0),
+            BG_RECESS,
+            egui::Stroke::new(0.9_f32, BORDER_DARK),
+        );
+
+        // Bipolar center detent tick
+        let center_x = track_left + 0.5 * track_span;
+        if bipolar {
+            painter.line_segment(
+                [egui::pos2(center_x, cy - 5.5), egui::pos2(center_x, cy + 5.5)],
+                egui::Stroke::new(1.0_f32, with_alpha(TEXT_MUTED, 160)),
+            );
+        }
+
+        // Illuminated active fill
+        let (fill_x0, fill_x1) = if bipolar {
+            (center_x.min(thumb_cx), center_x.max(thumb_cx))
+        } else {
+            (groove_rect.left() + 1.0, thumb_cx)
+        };
+        if (fill_x1 - fill_x0) > 1.0 {
+            let fill_rect = egui::Rect::from_min_max(
+                egui::pos2(fill_x0, groove_rect.top() + 1.0),
+                egui::pos2(fill_x1, groove_rect.bottom() - 1.0),
+            );
+            painter.rect_filled(fill_rect, egui::Rounding::same(2.0), with_alpha(accent, 195));
+        }
+
+        // Machined metallic fader cap
+        let thumb_rect =
+            egui::Rect::from_center_size(egui::pos2(thumb_cx, cy), egui::vec2(thumb_w, 14.0));
+        let cap_fill = if response.dragged() {
+            egui::Color32::from_rgb(0x46, 0x4C, 0x56)
+        } else if response.hovered() {
+            egui::Color32::from_rgb(0x3B, 0x40, 0x4A)
+        } else {
+            egui::Color32::from_rgb(0x2F, 0x34, 0x3C)
+        };
+        painter.rect_filled(
+            thumb_rect.translate(egui::vec2(0.0, 1.0)),
+            egui::Rounding::same(2.5),
+            egui::Color32::from_black_alpha(110),
+        );
+        painter.rect(
+            thumb_rect,
+            egui::Rounding::same(2.5),
+            cap_fill,
+            egui::Stroke::new(
+                1.0_f32,
+                if response.dragged() {
+                    accent
+                } else {
+                    BORDER_DARK
+                },
+            ),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(thumb_cx, thumb_rect.top() + 2.5),
+                egui::pos2(thumb_cx, thumb_rect.bottom() - 2.5),
+            ],
+            egui::Stroke::new(1.2_f32, with_alpha(TEXT_PRIMARY, 210)),
+        );
+
+        if response.has_focus() {
+            paint_focus_ring(painter, rect, 4.0);
+        }
     }
 
     response

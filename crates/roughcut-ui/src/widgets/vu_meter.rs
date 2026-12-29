@@ -190,31 +190,31 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
 
         // Technical silkscreened dial-plate markings: ballistics (top-left), active True-Peak
         // ceiling (bottom-left), and live stereo output peak / bypass status (bottom-right).
-        let micro_mono = egui::FontId::new(7.5, egui::FontFamily::Monospace);
+        let micro_mono = egui::FontId::new(9.0, egui::FontFamily::Monospace);
         painter.text(
-            egui::pos2(glass_rect.left() + 7.0, glass_rect.top() + 8.5),
+            egui::pos2(glass_rect.left() + 7.0, glass_rect.top() + 9.0),
             egui::Align2::LEFT_CENTER,
             "300 ms",
             micro_mono.clone(),
-            with_alpha(ink_dark, 155),
+            with_alpha(ink_dark, 185),
         );
         painter.text(
-            egui::pos2(glass_rect.left() + 7.0, glass_rect.bottom() - 6.0),
+            egui::pos2(glass_rect.left() + 7.0, glass_rect.bottom() - 5.5),
             egui::Align2::LEFT_BOTTOM,
             format!("CEIL {:.1} dBTP", input.ceiling_dbtp),
             micro_mono.clone(),
-            with_alpha(ink_dark, 180),
+            with_alpha(ink_dark, 200),
         );
         let (out_peak_label, out_peak_hot) = format_vu_out_peak_label(&input);
         painter.text(
-            egui::pos2(glass_rect.right() - 7.0, glass_rect.bottom() - 6.0),
+            egui::pos2(glass_rect.right() - 7.0, glass_rect.bottom() - 5.5),
             egui::Align2::RIGHT_BOTTOM,
             out_peak_label,
             micro_mono,
             if out_peak_hot {
                 ink_red
             } else {
-                with_alpha(ink_dark, 180)
+                with_alpha(ink_dark, 200)
             },
         );
 
@@ -275,16 +275,16 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
 
         // Discrete corner limiter LED dot + `LIM` silkscreen legend tucked in the top-right corner.
         let led = limiter_led_color(limiter_db);
-        let led_center = egui::pos2(glass_rect.right() - 8.5, glass_rect.top() + 8.5);
+        let led_center = egui::pos2(glass_rect.right() - 8.5, glass_rect.top() + 9.0);
         painter.text(
             egui::pos2(led_center.x - 6.5, led_center.y),
             egui::Align2::RIGHT_CENTER,
             "LIM",
-            egui::FontId::new(7.5, egui::FontFamily::Proportional),
+            egui::FontId::new(9.0, egui::FontFamily::Proportional),
             if led.is_some() {
                 ink_red
             } else {
-                with_alpha(ink_dark, 165)
+                with_alpha(ink_dark, 195)
             },
         );
         if let Some(led_color) = led {
@@ -366,7 +366,7 @@ pub fn draw_stem_horizontal_stereo_meter(
     }
 }
 
-fn draw_horizontal_meter_trough(
+pub fn draw_horizontal_meter_trough(
     painter: &egui::Painter,
     rect: egui::Rect,
     peak_linear: f32,

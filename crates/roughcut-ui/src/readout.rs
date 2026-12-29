@@ -88,6 +88,7 @@ pub(crate) fn draw_session_readout_card(
     loading_progress: Option<&ProgressEvent>,
     time_sec: f64,
     accent: egui::Color32,
+    text_accent: egui::Color32,
     show_close: bool,
 ) -> bool {
     let mut closed = false;
@@ -148,7 +149,7 @@ pub(crate) fn draw_session_readout_card(
                 }
 
                 ui.horizontal(|ui| {
-                    draw_pill_badge(ui, badge, accent, with_alpha(accent, 155));
+                    draw_pill_badge(ui, badge, text_accent, with_alpha(accent, 155));
                     ui.label(
                         egui::RichText::new(specs.join(" · "))
                             .family(egui::FontFamily::Monospace)
@@ -551,7 +552,7 @@ pub(crate) fn format_recent_dropdown_meta(meta: &RecentSessionMeta) -> String {
         parts.push(format_file_size(meta.size_bytes));
     }
     if meta.has_sidecar {
-        parts.push("SC".to_owned());
+        parts.push("SIDECAR".to_owned());
     }
     parts.join(" · ")
 }
@@ -570,7 +571,7 @@ pub(crate) fn draw_pill_badge(
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(text)
-                    .size(9.0)
+                    .size(9.5)
                     .strong()
                     .color(text_color),
             );
@@ -640,7 +641,7 @@ mod tests {
             format_recent_meta_summary(&meta),
             "TP7 · 442 MB · 15:30 · 4 TRK · 48k"
         );
-        assert_eq!(format_recent_dropdown_meta(&meta), "TP7 · 442 MB · SC");
+        assert_eq!(format_recent_dropdown_meta(&meta), "TP7 · 442 MB · SIDECAR");
 
         let missing = RecentSessionMeta {
             exists: false,
@@ -780,6 +781,7 @@ mod tests {
                             Some(12_345_678),
                             None,
                             0.25,
+                            AMBER_LED,
                             AMBER_LED,
                             false,
                         );

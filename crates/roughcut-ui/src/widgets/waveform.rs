@@ -577,7 +577,7 @@ fn draw_stereo_scope_grid(painter: &egui::Painter, plot_rect: egui::Rect, axis_r
     );
 
     // Subtle L / R lane tags at top-left of each lane inside `plot_rect`.
-    let axis_font = egui::FontId::new(8.5, egui::FontFamily::Monospace);
+    let axis_font = egui::FontId::new(9.0, egui::FontFamily::Monospace);
     let lane_tag_col = with_alpha(TEXT_MUTED, 150);
     painter.text(
         egui::pos2(plot_rect.left() + 6.0, l_rect.top() + 8.0),

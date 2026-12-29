@@ -2,9 +2,9 @@
 //! `PAN`, and `TRIM`).
 
 use crate::theme::{
-    blend_color, paint_embossed_text, with_alpha, AMBER_LED, BG_RECESS, BORDER_DARK, BORDER_SUBTLE,
-    KNOB_CAP_FILL, KNOB_CAP_RING, KNOB_DRIVE, KNOB_GLUE, KNOB_TONE, KNOB_WIDTH, TEXT_ENGRAVED,
-    TEXT_MUTED, TEXT_PRIMARY,
+    blend_color, paint_embossed_text, paint_focus_ring, with_alpha, AMBER_LED, BG_RECESS,
+    BORDER_DARK, BORDER_SUBTLE, KNOB_CAP_FILL, KNOB_CAP_RING, KNOB_DRIVE, KNOB_GLUE, KNOB_TONE,
+    KNOB_WIDTH, TEXT_ENGRAVED, TEXT_MUTED, TEXT_PRIMARY,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::ops::RangeInclusive;
@@ -306,13 +306,19 @@ impl<'a> RotaryKnob<'a> {
                     }
                 }
             }
+
+            super::apply_keyboard_step(ui, &mut response, value, min, max, default_value, fine);
         }
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
             let norm = ((*value - min) / span).clamp(0.0, 1.0);
             let angle = START_ANGLE + norm * SWEEP_ANGLE;
-            let active_interaction = response.hovered() || response.dragged();
+            let active_interaction = response.hovered() || response.dragged() || response.has_focus();
+
+            if response.has_focus() {
+                paint_focus_ring(painter, rect, 4.0);
+            }
 
             let formatted_text = formatter.map_or_else(|| format!("{:.2}", *value), |fmt| fmt(*value));
 
