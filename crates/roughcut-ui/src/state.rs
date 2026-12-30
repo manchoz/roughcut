@@ -33,6 +33,8 @@ pub struct TrackUiState {
     pub tame: bool,
     pub mute: bool,
     pub solo: bool,
+    pub polarity_invert: bool,
+    pub rumble_cut: bool,
     /// `true` once explicitly set by a Setup Profile, session sidecar, or manual user edit;
     /// prevents `.tp7/` provisional values or async Pass 1 reconciliation from overwriting it.
     pub user_touched: bool,
@@ -143,6 +145,8 @@ pub struct AppState {
     pub macros: MacroSettings,
     pub bypass: BypassMode,
     pub monitor_gain_db: f32,
+    /// Ephemeral post-limiter monitor-only Mono Check state (never persisted).
+    pub monitor_mono: bool,
     pub auto_gain_target_dbfs: f32,
     pub auto_trim_mode: roughcut_core::config::AutoTrimMode,
     pub subsonic_hpf_hz: f32,
@@ -187,6 +191,7 @@ impl AppState {
             macros,
             bypass: BypassMode::Off,
             monitor_gain_db: 0.0,
+            monitor_mono: false,
             auto_gain_target_dbfs: global_config.defaults.auto_gain_target_dbfs,
             auto_trim_mode: global_config.defaults.auto_trim_mode,
             subsonic_hpf_hz: global_config.defaults.subsonic_hpf_hz,
@@ -289,6 +294,8 @@ impl AppState {
                     },
                     mute: cfg.is_some_and(|c| c.mute),
                     solo: cfg.is_some_and(|c| c.solo),
+                    polarity_invert: cfg.is_some_and(|c| c.polarity_invert),
+                    rumble_cut: cfg.is_some_and(|c| c.rumble_cut),
                     user_touched: touched,
                 }
             })
@@ -579,6 +586,8 @@ impl AppState {
                 tame: t.tame,
                 mute: t.mute,
                 solo: t.solo,
+                polarity_invert: t.polarity_invert,
+                rumble_cut: t.rumble_cut,
             })
             .collect()
     }
@@ -601,6 +610,8 @@ impl AppState {
                     tame: Some(t.tame),
                     mute: t.mute,
                     solo: if clear_solo { false } else { t.solo },
+                    polarity_invert: t.polarity_invert,
+                    rumble_cut: t.rumble_cut,
                 },
             );
         }
@@ -662,19 +673,7 @@ impl AppState {
             .as_mut()
             .ok_or_else(|| "no session loaded".to_owned())?;
 
-        let tracks = sess
-            .tracks
-            .iter()
-            .map(|t| TrackOverride {
-                track_index: t.track_index,
-                label: Some(t.name.clone()),
-                trim_db: Some(t.trim_db),
-                pan: Some(t.pan),
-                tame: Some(t.tame),
-                mute: Some(t.mute),
-                solo: Some(t.solo),
-            })
-            .collect();
+        let tracks = sess.tracks.iter().map(track_ui_to_override).collect();
 
         let macros = self.macros.clamped();
         let sidecar = SessionSidecar {
@@ -723,20 +722,7 @@ impl AppState {
         let tracks = self
             .session
             .as_ref()
-            .map(|sess| {
-                sess.tracks
-                    .iter()
-                    .map(|t| TrackOverride {
-                        track_index: t.track_index,
-                        label: Some(t.name.clone()),
-                        trim_db: Some(t.trim_db),
-                        pan: Some(t.pan),
-                        tame: Some(t.tame),
-                        mute: Some(t.mute),
-                        solo: Some(t.solo),
-                    })
-                    .collect()
-            })
+            .map(|sess| sess.tracks.iter().map(track_ui_to_override).collect())
             .unwrap_or_default();
 
         let profile = SetupProfile {
@@ -794,6 +780,20 @@ impl AppState {
     }
 }
 
+fn track_ui_to_override(t: &TrackUiState) -> TrackOverride {
+    TrackOverride {
+        track_index: t.track_index,
+        label: Some(t.name.clone()),
+        trim_db: Some(t.trim_db),
+        pan: Some(t.pan),
+        tame: Some(t.tame),
+        mute: Some(t.mute),
+        solo: Some(t.solo),
+        polarity_invert: Some(t.polarity_invert),
+        rumble_cut: Some(t.rumble_cut),
+    }
+}
+
 fn apply_setup_track_overrides(
     track: &mut TrackUiState,
     raw_name: Option<&str>,
@@ -811,6 +811,8 @@ fn apply_setup_track_overrides(
     };
     track.mute = false;
     track.solo = false;
+    track.polarity_invert = false;
+    track.rumble_cut = false;
 
     if let Some(s) = setup {
         for ov in s.tracks.iter().filter(|ov| ov.track_index == track.track_index) {
@@ -833,6 +835,12 @@ fn apply_setup_track_overrides(
             }
             if let Some(solo) = ov.solo {
                 track.solo = solo;
+            }
+            if let Some(polarity_invert) = ov.polarity_invert {
+                track.polarity_invert = polarity_invert;
+            }
+            if let Some(rumble_cut) = ov.rumble_cut {
+                track.rumble_cut = rumble_cut;
             }
         }
     }
@@ -1169,6 +1177,8 @@ mod tests {
                 tame: Some(true),
                 mute: Some(false),
                 solo: Some(false),
+                polarity_invert: Some(true),
+                rumble_cut: Some(false),
             }],
         };
         store.save_setup(&setup_reanalyze).expect("save setup_reanalyze");

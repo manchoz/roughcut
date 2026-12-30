@@ -169,19 +169,16 @@ impl<'a> RotaryKnob<'a> {
             })
     }
 
-    /// Compact gunmetal `MON` output monitor level knob (`-24.0..=+6.0 dB`, default `0.0 dB`).
+    /// Compact `MONITOR` output monitor level knob (`-24.0..=+6.0 dB`, default `0.0 dB`) with
+    /// top embossed label and live tabular dB readout underneath (`KnobStyle::CompactArc`).
     #[must_use]
     pub fn mon(value: &'a mut f32, accent: egui::Color32) -> Self {
-        Self::new(value, -24.0..=6.0, "MON")
+        Self::new(value, -24.0..=6.0, "MONITOR")
             .size(46.0)
             .accent(accent)
             .default_value(0.0)
             .formatter(format_trim_readout)
-            .with_style(KnobStyle::MasterColored {
-                cap_color: KNOB_DRIVE,
-                major_ticks: 11,
-                minor_dots: false,
-            })
+            .with_style(KnobStyle::CompactArc)
     }
 
     /// Compact stem `PAN` knob (`-1.0..=+1.0`, formatted `L35` / `C` / `R35` on hover/drag).

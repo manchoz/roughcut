@@ -4,7 +4,8 @@
 
 - **Search before reading:** Locate symbols via `rg -n` or `ast-grep -l rust -p '<pattern>'` (never `sg`) before opening files. Read targeted line ranges for files > 250 lines.
 - **Plan multi-file edits:** Output a 3-bullet action plan before multi-file changes. Never reformat untouched functions outside the target diff.
-- **Fast inner loop:** Use `cargo clippy -p <crate> --all-targets --message-format=short --quiet -- -D warnings` and `cargo test -p <crate> <test_name> -- --quiet` (pipe verbose output through `| tail -n 30`). Run `./scripts/verify.sh` before finishing a milestone.
+- **Fast inner loop:** Use `cargo clippy -p <crate> --all-targets --message-format=short --quiet -- -D warnings` and `cargo test -p <crate> <test_name> -- --quiet` (pipe verbose output through `| tail -n 30`). Run `./scripts/verify.sh --unit` in sandboxed environments and `./scripts/verify.sh` before finishing a milestone.
+- **Branch hygiene:** Start feature work on a dedicated branch if `git status` shows unrelated edits on `main`.
 - **Retry circuit breaker:** Attempt at most **2** auto-fix retries on build/clippy/test failures; if still failing, STOP and report the exact error (max 15 lines).
 - **Communication:** Be terse. Report completion with modified files, verification commands run, and pass/fail status.
 - **Doc hygiene:** Keep `AGENTS.md` lean (< 120 lines) with navigation pointers only. Route coding/review rules to `CODING_STANDARDS.md`, domain/protocol specs to `docs/*.md`, CLI/user docs to `README.md`, and workspace topology to `docs/SPECS.md`.

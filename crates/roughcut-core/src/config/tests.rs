@@ -192,6 +192,8 @@ fn setup_flavor_and_sidecar_toml_roundtrip() {
         tame: Some(true),
         mute: Some(false),
         solo: Some(false),
+        polarity_invert: Some(true),
+        rumble_cut: Some(true),
     });
     setup.tracks.push(TrackOverride {
         track_index: 2,
@@ -201,6 +203,8 @@ fn setup_flavor_and_sidecar_toml_roundtrip() {
         tame: Some(false),
         mute: None,
         solo: None,
+        polarity_invert: None,
+        rumble_cut: None,
     });
     setup.validate().expect("valid setup");
 
@@ -267,6 +271,8 @@ fn setup_flavor_and_sidecar_toml_roundtrip() {
             tame: None,
             mute: Some(true),
             solo: Some(false),
+            polarity_invert: None,
+            rumble_cut: None,
         }],
     };
     sidecar.validate().expect("valid sidecar");
@@ -562,6 +568,8 @@ fn five_tier_precedence_and_track_merging() {
                 tame: Some(true),
                 mute: Some(false),
                 solo: Some(false),
+                polarity_invert: Some(false),
+                rumble_cut: Some(true),
             },
             TrackOverride {
                 track_index: 2,
@@ -571,6 +579,8 @@ fn five_tier_precedence_and_track_merging() {
                 tame: None,
                 mute: None,
                 solo: None,
+                polarity_invert: None,
+                rumble_cut: None,
             },
         ],
     };
@@ -625,6 +635,8 @@ fn five_tier_precedence_and_track_merging() {
             tame: None,          // preserves Some(true) from setup
             mute: Some(true),    // overridden here, then overridden again by runtime
             solo: None,
+            polarity_invert: Some(true),
+            rumble_cut: None,
         }],
     };
 
@@ -651,6 +663,8 @@ fn five_tier_precedence_and_track_merging() {
             tame: None,
             mute: Some(false), // overrides sidecar mute=true
             solo: Some(true),
+            polarity_invert: None,
+            rumble_cut: None,
         }],
         ..RuntimeOverrides::default()
     };

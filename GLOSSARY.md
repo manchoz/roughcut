@@ -31,3 +31,15 @@ _Avoid_: Input gain, channel gain, fader
 **Auto-Calibrate**:
 Automatic bus-level gain compensation measured on the pre-conditioned stereo sum before per-**Stem** **Flavor** stages so the summed **Session** always enters the **Flavor Sweet Spot**.
 _Avoid_: Bus normalization, auto-gain, bus trim
+
+**Polarity Invert**:
+A per-**Stem** polarity reversal (`Ø`) applied equally to all channels of a **Stem** before summing and **Auto-Calibrate**.
+_Avoid_: Phase invert, phase flip
+
+**Rumble Cut**:
+A per-**Stem** `100 Hz` high-pass filter (`HPF`) that replaces the default subsonic filter before peak taming and **Auto-Calibrate** to remove low-frequency rumble and bleed.
+_Avoid_: Low cut, bass cut
+
+**Mono Check**:
+An ephemeral, monitor-only post-limiter stereo-to-mono sum (`MONO`) for auditioning mono compatibility without affecting exported audio.
+_Avoid_: Master mono, mono bus, mono export

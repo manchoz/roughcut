@@ -126,6 +126,13 @@ pub enum WorkerEvent {
     },
 }
 
+/// Shared DSP parameters passed to background processed-waveform renderers.
+pub struct WaveformRenderParams {
+    pub calibration: LiveCalibrationTable,
+    pub config: ResolvedConfig,
+    pub ceiling_dbtp: f32,
+}
+
 /// Debounced background calibration scheduler that freezes recalculation while `Solo` is active.
 #[derive(Debug)]
 pub struct CalibrationScheduler {
@@ -165,6 +172,12 @@ impl CalibrationScheduler {
     #[must_use]
     pub const fn is_pending(&self) -> bool {
         self.dirty || self.in_flight
+    }
+
+    /// Returns `true` when calibration is actively running, or queued while Solo Lock is inactive.
+    #[must_use]
+    pub const fn is_active(&self, solo_active: bool) -> bool {
+        self.in_flight || (self.dirty && !solo_active)
     }
 
     /// Schedules a debounced calibration recalculation after `delay_ms` milliseconds.
@@ -1023,16 +1036,24 @@ impl WorkerManager {
         self.waveform.schedule_with_delay(WAVEFORM_DEBOUNCE_MS);
     }
 
-    /// Spawns the processed-waveform background pass once its debounce timer elapses.
+    /// Immediately cancels any in-flight processed-waveform pass and queues an immediate (`0 ms`) pass.
+    pub fn schedule_processed_waveform_immediate(&mut self) {
+        self.waveform.schedule_with_delay(0);
+    }
+
+    /// Spawns the processed-waveform background pass once its debounce timer elapses
+    /// and no auto-calibration pass is actively running (unless `solo_active` freezes calibration).
     pub fn tick_processed_waveform(
         &mut self,
+        solo_active: bool,
         session: &Arc<MultitrackSession>,
         analysis: &SessionAnalysis,
-        calibration: LiveCalibrationTable,
-        config: ResolvedConfig,
-        ceiling_dbtp: f32,
+        params: WaveformRenderParams,
         ctx: &egui::Context,
     ) {
+        if self.calibration.is_active(solo_active) {
+            return;
+        }
         let Some((generation, cancel)) = self.waveform.poll_ready(ctx) else {
             return;
         };
@@ -1048,9 +1069,9 @@ impl WorkerManager {
             if let Some(overview) = compute_processed_waveform_overview_streaming(
                 &session,
                 &analysis,
-                &calibration,
-                &config,
-                ceiling_dbtp,
+                &params.calibration,
+                &params.config,
+                params.ceiling_dbtp,
                 OVERVIEW_BINS,
                 &cancel,
                 |start_bin, b, l, r| {
@@ -1077,10 +1098,12 @@ impl WorkerManager {
         });
     }
 
-    /// Spawns a streaming processed-waveform pass from disk for `> 15 min` sessions without a RAM slab.
+    /// Spawns a streaming processed-waveform pass from disk for `> 15 min` sessions without a RAM slab,
+    /// deferring while auto-calibration is actively running (unless `solo_active` freezes calibration).
     #[allow(clippy::too_many_arguments)]
     pub fn tick_processed_waveform_streaming(
         &mut self,
+        solo_active: bool,
         source_path: PathBuf,
         ingest_options: IngestOptions,
         analysis: &SessionAnalysis,
@@ -1090,6 +1113,9 @@ impl WorkerManager {
         known_total_frames: Option<usize>,
         ctx: &egui::Context,
     ) {
+        if self.calibration.is_active(solo_active) {
+            return;
+        }
         let Some((generation, cancel)) = self.waveform.poll_ready(ctx) else {
             return;
         };
@@ -1152,6 +1178,27 @@ impl WorkerManager {
     #[must_use]
     pub const fn is_calibration_pending(&self) -> bool {
         self.calibration.is_pending()
+    }
+
+    /// Returns `true` if an auto-calibration pass is actively running, or queued while Solo is inactive.
+    #[must_use]
+    pub const fn is_calibration_active(&self, solo_active: bool) -> bool {
+        self.calibration.is_active(solo_active)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_tx(&self) -> mpsc::Sender<WorkerEvent> {
+        self.tx.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn test_load_generation(&self) -> u64 {
+        self.load_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn test_waveform_in_flight(&self) -> bool {
+        self.waveform.in_flight
     }
 
     /// Cancels pending and active background calibration, processed-waveform, and export jobs.

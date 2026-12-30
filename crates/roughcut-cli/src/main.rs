@@ -189,6 +189,24 @@ struct Cli {
     #[arg(long, visible_alias = "solo", value_delimiter = ',', value_name = "TRACKS")]
     only: Option<Vec<usize>>,
 
+    /// Invert polarity (Ø) on 1-based track indices, e.g. --invert 2,4
+    #[arg(
+        long,
+        visible_alias = "polarity",
+        value_delimiter = ',',
+        value_name = "TRACKS"
+    )]
+    invert: Option<Vec<usize>>,
+
+    /// Enable 100 Hz Rumble Cut (HPF) on 1-based track indices, e.g. --hpf 1,3
+    #[arg(
+        long,
+        visible_alias = "rumble-cut",
+        value_delimiter = ',',
+        value_name = "TRACKS"
+    )]
+    hpf: Option<Vec<usize>>,
+
     /// Disable the interactive terminal throbber / progress bar on stderr
     #[arg(long)]
     no_progress: bool,
@@ -269,7 +287,12 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         ..Default::default()
     };
 
-    let track_overrides = build_cli_track_overrides(cli.exclude.as_deref(), cli.only.as_deref());
+    let track_overrides = build_cli_track_overrides(
+        cli.exclude.as_deref(),
+        cli.only.as_deref(),
+        cli.invert.as_deref(),
+        cli.hpf.as_deref(),
+    );
 
     if cli.save_session {
         let mut sidecar = existing_sidecar.clone().unwrap_or_default();
@@ -505,6 +528,8 @@ fn warn_missing_track_overrides(
 fn build_cli_track_overrides(
     exclude: Option<&[usize]>,
     only: Option<&[usize]>,
+    invert: Option<&[usize]>,
+    hpf: Option<&[usize]>,
 ) -> Vec<TrackOverride> {
     let mut by_idx: BTreeMap<usize, TrackOverride> = BTreeMap::new();
     if let Some(indices) = exclude {
@@ -523,6 +548,18 @@ fn build_cli_track_overrides(
             }
         }
     }
+    if let Some(indices) = invert {
+        for &idx in indices {
+            let entry = by_idx.entry(idx).or_insert_with(|| TrackOverride::new(idx));
+            entry.polarity_invert = Some(true);
+        }
+    }
+    if let Some(indices) = hpf {
+        for &idx in indices {
+            let entry = by_idx.entry(idx).or_insert_with(|| TrackOverride::new(idx));
+            entry.rumble_cut = Some(true);
+        }
+    }
     by_idx.into_values().collect()
 }
 
@@ -533,6 +570,8 @@ fn track_override_is_empty(ov: &TrackOverride) -> bool {
         && ov.tame.is_none()
         && ov.mute.is_none()
         && ov.solo.is_none()
+        && ov.polarity_invert.is_none()
+        && ov.rumble_cut.is_none()
 }
 
 fn merge_track_overrides_into_sidecar(
@@ -552,6 +591,12 @@ fn merge_track_overrides_into_sidecar(
             }
             if ov.solo.is_some() {
                 existing.solo = ov.solo;
+            }
+            if ov.polarity_invert.is_some() {
+                existing.polarity_invert = ov.polarity_invert;
+            }
+            if ov.rumble_cut.is_some() {
+                existing.rumble_cut = ov.rumble_cut;
             }
         } else {
             dst.push(ov.clone());

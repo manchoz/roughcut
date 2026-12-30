@@ -835,6 +835,10 @@ pub struct TrackOverride {
     pub mute: Option<bool>,
     #[serde(default)]
     pub solo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polarity_invert: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rumble_cut: Option<bool>,
 }
 
 impl TrackOverride {
@@ -849,6 +853,8 @@ impl TrackOverride {
             tame: None,
             mute: None,
             solo: None,
+            polarity_invert: None,
+            rumble_cut: None,
         }
     }
 
@@ -1133,6 +1139,8 @@ pub struct ResolvedTrackConfig {
     pub tame: Option<bool>,
     pub mute: bool,
     pub solo: bool,
+    pub polarity_invert: bool,
+    pub rumble_cut: bool,
 }
 
 impl ResolvedTrackConfig {
@@ -1146,6 +1154,8 @@ impl ResolvedTrackConfig {
             tame: None,
             mute: false,
             solo: false,
+            polarity_invert: false,
+            rumble_cut: false,
         }
     }
 
@@ -1167,6 +1177,12 @@ impl ResolvedTrackConfig {
         }
         if let Some(solo) = ov.solo {
             self.solo = solo;
+        }
+        if let Some(polarity_invert) = ov.polarity_invert {
+            self.polarity_invert = polarity_invert;
+        }
+        if let Some(rumble_cut) = ov.rumble_cut {
+            self.rumble_cut = rumble_cut;
         }
     }
 

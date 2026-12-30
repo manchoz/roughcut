@@ -317,15 +317,15 @@ pub fn draw_gr_vu_meter(ui: &mut egui::Ui, input: VuMeterInput) {
     response.on_hover_text(tip);
 }
 
-/// Fixed vertical slot height for horizontal stem meters (`14 + 4 + 14 = 32 px` stereo;
-/// `20 px` bar vertically centered for mono so rows stay aligned across mixed sessions).
-pub const STEM_METER_SLOT_HEIGHT: f32 = 32.0;
-const STEREO_BAR_H: f32 = 14.0;
+/// Fixed vertical slot height for horizontal stem meters (`12 + 4 + 12 = 28 px` stereo;
+/// `16 px` bar vertically centered for mono so rows stay aligned across mixed sessions).
+pub const STEM_METER_SLOT_HEIGHT: f32 = 28.0;
+const STEREO_BAR_H: f32 = 12.0;
 const STEREO_BAR_GAP: f32 = 4.0;
-const MONO_BAR_H: f32 = 20.0;
+const MONO_BAR_H: f32 = 16.0;
 
-/// Renders recessed dual horizontal green-to-amber stereo level troughs (`14 px` L / `4 px` gap /
-/// `14 px` R, or a centered `20 px` mono trough) with bright crisp vertical peak-hold tick marks.
+/// Renders recessed dual horizontal green-to-amber stereo level troughs (`12 px` L / `4 px` gap /
+/// `12 px` R, or a centered `16 px` mono trough) with bright crisp vertical peak-hold tick marks.
 pub fn draw_stem_horizontal_stereo_meter(
     ui: &mut egui::Ui,
     peak_l: f32,

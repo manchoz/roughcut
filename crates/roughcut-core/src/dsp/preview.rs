@@ -12,7 +12,7 @@ use crate::dsp::limiter::{TruePeakLimiter, LOSSLESS_CEILING_DBTP, PREVIEW_LOOKAH
 use crate::dsp::master_macros::{ToneTiltEq, WidthBassMono};
 use crate::dsp::pipeline::{build_active_reader_stems, mix_reader_chunk_into_stereo};
 use crate::dsp::precondition::{
-    balance_gains_stereo, pan_gains_mono, AutoPeakTamer, ChannelPreconditioner,
+    balance_gains_stereo, effective_hpf_hz, pan_gains_mono, AutoPeakTamer, ChannelPreconditioner,
 };
 use crate::dsp::primitives::{
     db_to_lin, db_to_lin_f32, flush_subnormal, one_pole_coeff, CytomicSvf64, OnePoleSmoother,
@@ -78,6 +78,8 @@ pub struct LiveTrackParams {
     pub tame: bool,
     pub mute: bool,
     pub solo: bool,
+    pub polarity_invert: bool,
+    pub rumble_cut: bool,
 }
 
 impl Default for LiveTrackParams {
@@ -88,6 +90,8 @@ impl Default for LiveTrackParams {
             tame: false,
             mute: false,
             solo: false,
+            polarity_invert: false,
+            rumble_cut: false,
         }
     }
 }
@@ -101,6 +105,7 @@ pub struct LivePreviewFrameParams<'a> {
     pub bypass: BypassMode,
     pub ceiling_dbtp: f32,
     pub monitor_gain_db: f32,
+    pub monitor_mono: bool,
     pub tracks: &'a [LiveTrackParams],
 }
 
@@ -113,6 +118,7 @@ impl Default for LivePreviewFrameParams<'_> {
             bypass: BypassMode::Off,
             ceiling_dbtp: LOSSLESS_CEILING_DBTP,
             monitor_gain_db: 0.0,
+            monitor_mono: false,
             tracks: &[],
         }
     }
@@ -214,10 +220,30 @@ fn snap_zero_smoother(smoother: &mut OnePoleSmoother, target: f64) -> f64 {
     }
 }
 
-/// Zero-allocation per-stem live Pass 1 channel strip (`TRIM` -> `35 Hz` HPF -> `TAME` -> Pan/Balance + `M`/`S`).
+#[derive(Debug, Clone, Copy)]
+struct StripTargets {
+    trim_lin: f64,
+    gl: f64,
+    gr: f64,
+    hpf_mix: f64,
+    polarity: f64,
+    tame_mix: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StripValues {
+    trim: f64,
+    gl: f32,
+    gr: f32,
+    hpf_mix: f64,
+    polarity: f64,
+    tame_mix: f64,
+}
+
+/// Zero-allocation per-stem live Pass 1 channel strip (`TRIM` -> HPF/Rumble Cut -> `Ø` -> `TAME` -> Pan/Balance + `M`/`S`).
 ///
-/// Both the `35 Hz` [`CytomicSvf64`] HPF and [`AutoPeakTamer`] stay continuously active on every
-/// sample so toggling `TAME` or sweeping controls never produces clicks or stale filter states.
+/// The subsonic HPF, `100 Hz` Rumble Cut HPF, and [`AutoPeakTamer`] stay continuously active on
+/// every sample so toggling `HPF`, `Ø`, or `TAME` never produces clicks or stale filter states.
 #[derive(Debug, Clone)]
 pub struct LiveChannelStrip {
     track_index: usize,
@@ -226,11 +252,14 @@ pub struct LiveChannelStrip {
     auto_trim_db: f32,
     is_silent: bool,
     hpf: [CytomicSvf64; 2],
+    rumble_hpf: [CytomicSvf64; 2],
     tamer: AutoPeakTamer,
     auto_trim_smoother: OnePoleSmoother,
     trim_smoother: OnePoleSmoother,
     gain_l_smoother: OnePoleSmoother,
     gain_r_smoother: OnePoleSmoother,
+    hpf_mix_smoother: OnePoleSmoother,
+    polarity_smoother: OnePoleSmoother,
     tame_mix_smoother: OnePoleSmoother,
     peak_release_alpha: f64,
     peak_env_l: f64,
@@ -252,14 +281,14 @@ impl LiveChannelStrip {
         any_solo: bool,
     ) -> Self {
         let sr = sample_rate.max(1);
-        let fc = f64::from(sanitize_finite(subsonic_hpf_hz, 35.0).clamp(10.0, 120.0));
+        let fc = effective_hpf_hz(sanitize_finite(subsonic_hpf_hz, 35.0), false);
+        let rumble_fc = effective_hpf_hz(sanitize_finite(subsonic_hpf_hz, 35.0), true);
         let clean_auto_trim = if is_silent {
             0.0
         } else {
             sanitize_finite(auto_trim_db, 0.0)
         };
-        let (init_trim, init_gl, init_gr, init_tame) =
-            Self::compute_targets(is_stereo, &initial, any_solo);
+        let init = Self::compute_targets(is_stereo, &initial, any_solo);
         let init_auto_trim = db_to_lin(f64::from(clean_auto_trim));
 
         Self {
@@ -272,12 +301,18 @@ impl LiveChannelStrip {
                 CytomicSvf64::new(SvfMode::HighPass, sr, fc, FRAC_1_SQRT_2, 0.0),
                 CytomicSvf64::new(SvfMode::HighPass, sr, fc, FRAC_1_SQRT_2, 0.0),
             ],
+            rumble_hpf: [
+                CytomicSvf64::new(SvfMode::HighPass, sr, rumble_fc, FRAC_1_SQRT_2, 0.0),
+                CytomicSvf64::new(SvfMode::HighPass, sr, rumble_fc, FRAC_1_SQRT_2, 0.0),
+            ],
             tamer: AutoPeakTamer::new(sr),
             auto_trim_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init_auto_trim),
-            trim_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init_trim),
-            gain_l_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init_gl),
-            gain_r_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init_gr),
-            tame_mix_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init_tame),
+            trim_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init.trim_lin),
+            gain_l_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init.gl),
+            gain_r_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init.gr),
+            hpf_mix_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init.hpf_mix),
+            polarity_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init.polarity),
+            tame_mix_smoother: OnePoleSmoother::new(STRIP_SMOOTH_SEC, sr, init.tame_mix),
             peak_release_alpha: one_pole_coeff(METER_RELEASE_SEC, f64::from(sr)),
             peak_env_l: 0.0,
             peak_env_r: 0.0,
@@ -289,7 +324,7 @@ impl LiveChannelStrip {
         is_stereo: bool,
         params: &LiveTrackParams,
         any_solo: bool,
-    ) -> (f64, f64, f64, f64) {
+    ) -> StripTargets {
         let user_trim = sanitize_finite(params.trim_db, 0.0).clamp(-24.0, 24.0);
         let trim_lin = db_to_lin(f64::from(user_trim));
 
@@ -300,11 +335,43 @@ impl LiveChannelStrip {
             pan_gains_mono(sanitize_finite(params.pan, 0.0))
         };
         let gate = if active { 1.0 } else { 0.0 };
-        let gl = f64::from(pan_l) * gate;
-        let gr = f64::from(pan_r) * gate;
-        let tame_mix = if params.tame { 1.0 } else { 0.0 };
+        StripTargets {
+            trim_lin,
+            gl: f64::from(pan_l) * gate,
+            gr: f64::from(pan_r) * gate,
+            hpf_mix: if params.rumble_cut { 1.0 } else { 0.0 },
+            polarity: if params.polarity_invert { -1.0 } else { 1.0 },
+            tame_mix: if params.tame { 1.0 } else { 0.0 },
+        }
+    }
 
-        (trim_lin, gl, gr, tame_mix)
+    #[inline]
+    fn step_smoothers(
+        &mut self,
+        is_stereo: bool,
+        params: &LiveTrackParams,
+        any_solo: bool,
+    ) -> StripValues {
+        let t = Self::compute_targets(is_stereo, params, any_solo);
+        self.trim_smoother.set_target(t.trim_lin);
+        self.polarity_smoother.set_target(t.polarity);
+        StripValues {
+            trim: self.auto_trim_smoother.step() * self.trim_smoother.step(),
+            gl: snap_zero_smoother(&mut self.gain_l_smoother, t.gl) as f32,
+            gr: snap_zero_smoother(&mut self.gain_r_smoother, t.gr) as f32,
+            hpf_mix: snap_zero_smoother(&mut self.hpf_mix_smoother, t.hpf_mix),
+            polarity: self.polarity_smoother.step(),
+            tame_mix: snap_zero_smoother(&mut self.tame_mix_smoother, t.tame_mix),
+        }
+    }
+
+    /// Snaps conditional smoothers (`HPF` and `Ø`) immediately on silent restart.
+    #[inline]
+    pub(crate) fn snap_conditioners(&mut self, params: &LiveTrackParams) {
+        self.hpf_mix_smoother
+            .reset(if params.rumble_cut { 1.0 } else { 0.0 });
+        self.polarity_smoother
+            .reset(if params.polarity_invert { -1.0 } else { 1.0 });
     }
 
     /// Processes a mono sample, returning `(pre_pan_sample, gain_l, gain_r)` and updating the stem peak meter.
@@ -315,25 +382,21 @@ impl LiveChannelStrip {
         params: &LiveTrackParams,
         any_solo: bool,
     ) -> (f32, f32, f32) {
-        let (trim_target, gl_target, gr_target, tame_target) =
-            Self::compute_targets(false, params, any_solo);
-        self.trim_smoother.set_target(trim_target);
-        let trim = self.auto_trim_smoother.step() * self.trim_smoother.step();
-        let gl = snap_zero_smoother(&mut self.gain_l_smoother, gl_target) as f32;
-        let gr = snap_zero_smoother(&mut self.gain_r_smoother, gr_target) as f32;
-        let tame_mix = snap_zero_smoother(&mut self.tame_mix_smoother, tame_target);
+        let s = self.step_smoothers(false, params, any_solo);
 
-        let trimmed = (f64::from(sample) * trim) as f32;
-        let hp = self.hpf[0].process(f64::from(trimmed)) as f32;
+        let trimmed = (f64::from(sample) * s.trim) as f32;
+        let sub_hp = self.hpf[0].process(f64::from(trimmed));
+        let rum_hp = self.rumble_hpf[0].process(f64::from(trimmed));
+        let hp = (((1.0 - s.hpf_mix) * sub_hp + s.hpf_mix * rum_hp) * s.polarity) as f32;
         // Keep AutoPeakTamer running continuously so TAME toggles never click or leave stale state.
         let tamed = self.tamer.process_mono(hp);
-        let pre_pan = ((1.0 - tame_mix) * f64::from(hp) + tame_mix * f64::from(tamed)) as f32;
+        let pre_pan = ((1.0 - s.tame_mix) * f64::from(hp) + s.tame_mix * f64::from(tamed)) as f32;
 
-        let post_l = f64::from((pre_pan * gl).abs());
-        let post_r = f64::from((pre_pan * gr).abs());
+        let post_l = f64::from((pre_pan * s.gl).abs());
+        let post_r = f64::from((pre_pan * s.gr).abs());
         self.update_peaks(post_l, post_r);
 
-        (pre_pan, gl, gr)
+        (pre_pan, s.gl, s.gr)
     }
 
     /// Processes a stereo frame, returning `(pre_pan_l, pre_pan_r, gain_l, gain_r)` and updating the stem peak meter.
@@ -345,28 +408,26 @@ impl LiveChannelStrip {
         params: &LiveTrackParams,
         any_solo: bool,
     ) -> (f32, f32, f32, f32) {
-        let (trim_target, gl_target, gr_target, tame_target) =
-            Self::compute_targets(true, params, any_solo);
-        self.trim_smoother.set_target(trim_target);
-        let trim = self.auto_trim_smoother.step() * self.trim_smoother.step();
-        let gl = snap_zero_smoother(&mut self.gain_l_smoother, gl_target) as f32;
-        let gr = snap_zero_smoother(&mut self.gain_r_smoother, gr_target) as f32;
-        let tame_mix = snap_zero_smoother(&mut self.tame_mix_smoother, tame_target);
+        let s = self.step_smoothers(true, params, any_solo);
 
-        let tl = (f64::from(left) * trim) as f32;
-        let tr = (f64::from(right) * trim) as f32;
-        let hl = self.hpf[0].process(f64::from(tl)) as f32;
-        let hr = self.hpf[1].process(f64::from(tr)) as f32;
+        let tl = (f64::from(left) * s.trim) as f32;
+        let tr = (f64::from(right) * s.trim) as f32;
+        let sub_l = self.hpf[0].process(f64::from(tl));
+        let sub_r = self.hpf[1].process(f64::from(tr));
+        let rum_l = self.rumble_hpf[0].process(f64::from(tl));
+        let rum_r = self.rumble_hpf[1].process(f64::from(tr));
+        let hl = (((1.0 - s.hpf_mix) * sub_l + s.hpf_mix * rum_l) * s.polarity) as f32;
+        let hr = (((1.0 - s.hpf_mix) * sub_r + s.hpf_mix * rum_r) * s.polarity) as f32;
         // Keep AutoPeakTamer running continuously so TAME toggles never click or leave stale state.
         let (tamed_l, tamed_r) = self.tamer.process_stereo(hl, hr);
-        let pre_l = ((1.0 - tame_mix) * f64::from(hl) + tame_mix * f64::from(tamed_l)) as f32;
-        let pre_r = ((1.0 - tame_mix) * f64::from(hr) + tame_mix * f64::from(tamed_r)) as f32;
+        let pre_l = ((1.0 - s.tame_mix) * f64::from(hl) + s.tame_mix * f64::from(tamed_l)) as f32;
+        let pre_r = ((1.0 - s.tame_mix) * f64::from(hr) + s.tame_mix * f64::from(tamed_r)) as f32;
 
-        let post_l = f64::from((pre_l * gl).abs());
-        let post_r = f64::from((pre_r * gr).abs());
+        let post_l = f64::from((pre_l * s.gl).abs());
+        let post_r = f64::from((pre_r * s.gr).abs());
         self.update_peaks(post_l, post_r);
 
-        (pre_l, pre_r, gl, gr)
+        (pre_l, pre_r, s.gl, s.gr)
     }
 
     /// Processes a mono sample and returns the stereo post-pan/post-mute output `(left, right)`.
@@ -495,15 +556,18 @@ impl LiveChannelStrip {
     pub fn reset(&mut self, initial: &LiveTrackParams, any_solo: bool) {
         self.hpf[0].reset();
         self.hpf[1].reset();
+        self.rumble_hpf[0].reset();
+        self.rumble_hpf[1].reset();
         self.tamer.reset();
-        let (trim_lin, gl, gr, tame_mix) =
-            Self::compute_targets(self.is_stereo, initial, any_solo);
+        let init = Self::compute_targets(self.is_stereo, initial, any_solo);
         self.auto_trim_smoother
             .reset(db_to_lin(f64::from(self.auto_trim_db)));
-        self.trim_smoother.reset(trim_lin);
-        self.gain_l_smoother.reset(gl);
-        self.gain_r_smoother.reset(gr);
-        self.tame_mix_smoother.reset(tame_mix);
+        self.trim_smoother.reset(init.trim_lin);
+        self.gain_l_smoother.reset(init.gl);
+        self.gain_r_smoother.reset(init.gr);
+        self.hpf_mix_smoother.reset(init.hpf_mix);
+        self.polarity_smoother.reset(init.polarity);
+        self.tame_mix_smoother.reset(init.tame_mix);
         self.peak_env_l = 0.0;
         self.peak_env_r = 0.0;
     }
@@ -582,6 +646,8 @@ fn build_active_stems<'a>(
         let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
         let user_trim_db = cfg.map_or(0.0, |c| c.trim_db);
         let pan = cfg.map_or(0.0, |c| c.pan);
+        let polarity_invert = cfg.is_some_and(|c| c.polarity_invert);
+        let rumble_cut = cfg.is_some_and(|c| c.rumble_cut);
         let tame_active = if is_silent {
             false
         } else {
@@ -613,6 +679,8 @@ fn build_active_stems<'a>(
                 applied_trim_db,
                 tame_active,
                 pan,
+                polarity_invert,
+                rumble_cut,
             ),
             gain_l,
             gain_r,
@@ -860,6 +928,7 @@ pub struct PreviewDspGraph {
     makeup_smoother: OnePoleSmoother,
     cal_ramp_frames_left: usize,
     monitor_gain_smoother: OnePoleSmoother,
+    mono_mix_smoother: OnePoleSmoother,
     tone_eq: ToneTiltEq,
     width_ms: WidthBassMono,
     ab_bypass: LoudnessMatchedBypass,
@@ -909,6 +978,8 @@ pub fn live_track_params_from_resolved(
                 },
                 mute: cfg.is_some_and(|c| c.mute),
                 solo: cfg.is_some_and(|c| c.solo),
+                polarity_invert: cfg.is_some_and(|c| c.polarity_invert),
+                rumble_cut: cfg.is_some_and(|c| c.rumble_cut),
             }
         })
         .collect()
@@ -1104,6 +1175,7 @@ impl PreviewDspGraph {
             makeup_smoother: OnePoleSmoother::new(CALIBRATION_SMOOTH_SEC, sr, init_makeup),
             cal_ramp_frames_left: 0,
             monitor_gain_smoother: OnePoleSmoother::new(MONITOR_SMOOTH_SEC, sr, 1.0),
+            mono_mix_smoother: OnePoleSmoother::new(MONITOR_SMOOTH_SEC, sr, 0.0),
             tone_eq,
             width_ms,
             ab_bypass: LoudnessMatchedBypass::new(sr, BypassMode::Off),
@@ -1542,6 +1614,13 @@ impl PreviewDspGraph {
                 if previous_mix != self.mode_xfade.mix() || bypass_changed {
                     self.limiter.reset();
                 }
+                // Snap monitor-only Mono Check and per-stem conditioner smoothers on silent restart
+                // so changes made while paused take effect immediately on Play with no sweep.
+                self.mono_mix_smoother
+                    .reset(if params.monitor_mono { 1.0 } else { 0.0 });
+                for (strip, track_params) in self.strips.iter_mut().zip(params.tracks.iter()) {
+                    strip.snap_conditioners(track_params);
+                }
             }
             self.transport_fade = (self.transport_fade + self.transport_fade_step).min(1.0);
         }
@@ -1803,8 +1882,14 @@ impl PreviewDspGraph {
         self.monitor_gain_smoother.set_target(db_to_lin(mon_db));
         let mon_lin = self.monitor_gain_smoother.step() as f32;
 
-        let out_l = lim_l * mon_lin * transport_gain;
-        let out_r = lim_r * mon_lin * transport_gain;
+        let mono_target = if params.monitor_mono { 1.0 } else { 0.0 };
+        let mono_mix = snap_zero_smoother(&mut self.mono_mix_smoother, mono_target) as f32;
+        let mono_sum = 0.5 * (lim_l + lim_r);
+        let mon_l = lim_l + mono_mix * (mono_sum - lim_l);
+        let mon_r = lim_r + mono_mix * (mono_sum - lim_r);
+
+        let out_l = mon_l * mon_lin * transport_gain;
+        let out_r = mon_r * mon_lin * transport_gain;
         self.update_out_peaks(out_l, out_r);
 
         // Advance playhead & handle wraparound / EOF / deferred seek.
@@ -2856,6 +2941,8 @@ mod tests {
                 tame: (3_200..6_400).contains(&i),
                 mute: false,
                 solo: true,
+                polarity_invert: false,
+                rumble_cut: false,
             };
             let (yl, yr) = strip.process_mono(x, &params, true);
             assert!(yl.is_finite() && yr.is_finite());
@@ -2880,6 +2967,8 @@ mod tests {
             tame: true,
             mute: true,
             solo: true,
+            polarity_invert: false,
+            rumble_cut: false,
         };
         let mut last = (1.0_f32, 1.0_f32);
         for i in 0..12_000 {
@@ -3046,6 +3135,7 @@ mod tests {
                 },
                 ceiling_dbtp: LOSSLESS_CEILING_DBTP,
                 monitor_gain_db: 0.0,
+                monitor_mono: false,
                 tracks: &track_params,
             };
             let (ol, or) = graph.process_session_frame(&session, &frame_params);
@@ -3350,6 +3440,7 @@ mod tests {
             bypass: BypassMode::Off,
             ceiling_dbtp: LOSSLESS_CEILING_DBTP,
             monitor_gain_db: 0.0,
+            monitor_mono: false,
             tracks: &[hard_left],
         };
         for _ in 0..4_800 {
@@ -3739,5 +3830,144 @@ mod tests {
         );
         assert_eq!(graph.vu_gr_db(), 0.0);
         assert!(!graph.master_branch_active);
+    }
+
+    #[test]
+    fn polarity_invert_and_rumble_cut_match_offline_preconditioner() {
+        let sr = 48_000;
+        let len = 4_800;
+        // 50 Hz sine: passes through 35 Hz HPF with minimal attenuation, heavily attenuated by 100 Hz HPF.
+        let mut norm_cond = ChannelPreconditioner::new(sr, 35.0, 0.0, false, 0.0, false, false);
+        let mut inv_cond = ChannelPreconditioner::new(sr, 35.0, 0.0, false, 0.0, true, false);
+        let mut hpf_cond = ChannelPreconditioner::new(sr, 35.0, 0.0, false, 0.0, false, true);
+
+        let mut norm_rms = 0.0_f64;
+        let mut hpf_rms = 0.0_f64;
+        for i in 0..len {
+            let x = (0.5 * (2.0 * std::f64::consts::PI * 50.0 * i as f64 / f64::from(sr)).sin()) as f32;
+            let n = norm_cond.process_mono_sample(x);
+            let inv = inv_cond.process_mono_sample(x);
+            assert!((n + inv).abs() < 1e-6, "polarity invert must negate sample");
+            let h = hpf_cond.process_mono_sample(x);
+            if i >= 2_400 {
+                norm_rms += f64::from(n * n);
+                hpf_rms += f64::from(h * h);
+            }
+        }
+        assert!(
+            hpf_rms < norm_rms * 0.1,
+            "100 Hz rumble cut should strongly attenuate 50 Hz: hpf_rms={hpf_rms}, norm_rms={norm_rms}"
+        );
+
+        // Live stereo strip with polarity_invert negates both L and R identically.
+        let mut strip_norm = LiveChannelStrip::new(
+            1,
+            true,
+            0.0,
+            false,
+            sr,
+            35.0,
+            LiveTrackParams::default(),
+            false,
+        );
+        let inv_params = LiveTrackParams {
+            polarity_invert: true,
+            ..LiveTrackParams::default()
+        };
+        let mut strip_inv = LiveChannelStrip::new(1, true, 0.0, false, sr, 35.0, inv_params, false);
+        for i in 0..256 {
+            let l = (0.3 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / f64::from(sr)).sin()) as f32;
+            let r = (0.2 * (2.0 * std::f64::consts::PI * 660.0 * i as f64 / f64::from(sr)).sin()) as f32;
+            let (nl, nr) = strip_norm.process_stereo(l, r, &LiveTrackParams::default(), false);
+            let (il, ir) = strip_inv.process_stereo(l, r, &inv_params, false);
+            assert!((nl + il).abs() < 1e-6 && (nr + ir).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn monitor_mono_folds_stereo_down_post_limiter() {
+        let sr = 48_000;
+        let len = 16_000;
+        let mut left = vec![0.0_f32; len];
+        let mut right = vec![0.0_f32; len];
+        for i in 0..len {
+            let t = i as f64 / f64::from(sr);
+            left[i] = (0.4 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32;
+            right[i] = -left[i]; // anti-phase L/R cancels to ~0 under Mono Check
+        }
+        let session = MultitrackSession {
+            source_path: PathBuf::from("mono_check_test"),
+            source_kind: SourceKind::WavFile,
+            name: "mono_check_test".to_owned(),
+            metadata: SessionMetadata {
+                sample_rate: sr,
+                bit_depth: 24,
+                num_frames: len,
+                bpm_acid: None,
+                bpm_detected: None,
+                bwf: None,
+                cue_markers: Vec::new(),
+                raw_riff_chunks: Vec::new(),
+            },
+            tracks: vec![StemTrack {
+                track_index: 1,
+                source_channels: (0, 1),
+                name: "AntiPhase".to_owned(),
+                audio: StemChannels::Stereo([left, right]),
+                is_silent: false,
+            }],
+        };
+        let analysis = SessionAnalysis {
+            stems: vec![StemAnalysis {
+                track_index: 1,
+                is_silent: false,
+                gated_rms_dbfs: -12.0,
+                peak_linear: 0.4,
+                peak_dbfs: -8.0,
+                crest_factor_db: 4.0,
+                integrated_lufs: -12.0,
+                auto_trim_db: 0.0,
+                auto_tame_recommended: false,
+            }],
+            raw_sum_lufs: -12.0,
+            raw_sum_rms_dbfs: -12.0,
+            raw_sum_peak_dbfs: -8.0,
+            raw_sum_crest_factor_db: 4.0,
+            top_energy_timestamps_sec: Vec::new(),
+        };
+        let track_params = vec![LiveTrackParams::default()];
+        let mut graph = PreviewDspGraph::new(
+            &session,
+            &analysis,
+            LiveCalibrationTable::default(),
+            35.0,
+            FlavorEngine::Swiss71,
+            MacroSettings::default(),
+            &track_params,
+            LOSSLESS_CEILING_DBTP,
+            0,
+        );
+        graph.mode_xfade.reset(UiMode::Player);
+        graph.master_branch_active = false;
+        graph.set_playing(true);
+        let params = LivePreviewFrameParams {
+            mode: UiMode::Player,
+            monitor_mono: true,
+            tracks: &track_params,
+            ..Default::default()
+        };
+        let mut peak = 0.0_f32;
+        for _ in 0..4_800 {
+            let (ol, or) = graph.process_session_frame(&session, &params);
+            peak = peak.max(ol.abs()).max(or.abs());
+            assert!(
+                (ol - or).abs() < 1e-5,
+                "mono check must snap on cold start and keep L == R immediately"
+            );
+        }
+        assert!(
+            peak < 1e-3,
+            "anti-phase stereo signal should cancel under Mono Check immediately on cold start, got {peak}"
+        );
     }
 }

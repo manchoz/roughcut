@@ -22,7 +22,10 @@ pub struct WaveformViewProps<'a> {
     pub raw: &'a WaveformOverview,
     pub processed: Option<&'a WaveformOverview>,
     pub processed_updating: bool,
+    pub processed_calibrating: bool,
     pub processed_sweep_fraction: Option<f32>,
+    /// Optional `0.0..=1.0` progress while the initial raw waveform is scanning from disk.
+    pub loading_fraction: Option<f32>,
     pub playhead_frame: usize,
     pub loop_range: Option<(usize, usize)>,
     pub peak_timestamps_sec: &'a [f64],
@@ -218,11 +221,30 @@ pub fn draw_waveform_overview(
             );
         }
 
-        // Subtle "UPDATING..." pill top-right only while `processed_updating` is true.
-        if props.processed_updating {
+        // Unified top-right lifecycle pill:
+        // "LOADING  X%" -> "CALIBRATING..." (breathing LED) -> "UPDATING  X%" -> hidden.
+        let status_pill: Option<(String, bool)> = if let Some(frac) = props.loading_fraction {
+            let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+            Some((format!("LOADING {pct:>2}%"), true))
+        } else if props.processed_updating && props.processed_calibrating {
+            Some(("CALIBRATING...".to_owned(), true))
+        } else if props.processed_updating {
+            let txt = if let Some(frac) = props.processed_sweep_fraction {
+                format!("UPDATING {:>2}%", (frac.clamp(0.0, 1.0) * 100.0).round() as u32)
+            } else {
+                "UPDATING...".to_owned()
+            };
+            Some((txt, false))
+        } else {
+            None
+        };
+        if let Some((badge_txt, breathing)) = status_pill {
+            let font = egui::FontId::new(9.0, egui::FontFamily::Monospace);
+            let galley = painter.layout_no_wrap(badge_txt, font, AMBER_LED);
+            let badge_w = (galley.size().x + 24.0).max(88.0);
             let badge_rect = egui::Rect::from_min_size(
-                egui::pos2(plot_rect.right() - 94.0, plot_rect.top() + 6.0),
-                egui::vec2(88.0, 18.0),
+                egui::pos2(plot_rect.right() - badge_w - 6.0, plot_rect.top() + 6.0),
+                egui::vec2(badge_w, 18.0),
             );
             painter.rect(
                 badge_rect,
@@ -230,21 +252,26 @@ pub fn draw_waveform_overview(
                 with_alpha(BG_PANEL, 225),
                 egui::Stroke::new(1.0_f32, with_alpha(AMBER_LED, 165)),
             );
-            painter.circle_filled(
-                egui::pos2(badge_rect.left() + 9.0, badge_rect.center().y),
-                2.4,
-                AMBER_LED,
-            );
-            let badge_txt = if let Some(frac) = props.processed_sweep_fraction {
-                format!("UPDATING {:>2}%", (frac.clamp(0.0, 1.0) * 100.0).round() as u32)
+            let led_center = egui::pos2(badge_rect.left() + 9.0, badge_rect.center().y);
+            if breathing {
+                // Smooth ~1.2 s hardware LED breathing pulse so indeterminate states feel alive.
+                let t = ui.input(|i| i.time);
+                let pulse = (0.5 + 0.5 * (t * std::f64::consts::TAU / 1.2).sin()) as f32;
+                let halo_alpha = (28.0 + pulse * 62.0) as u8;
+                let core_alpha = (140.0 + pulse * 115.0) as u8;
+                painter.circle_filled(led_center, 4.6, with_alpha(AMBER_LED, halo_alpha));
+                painter.circle_filled(led_center, 2.4, with_alpha(AMBER_LED, core_alpha));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
             } else {
-                "UPDATING...".to_owned()
-            };
-            painter.text(
-                egui::pos2(badge_rect.left() + 16.0, badge_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                badge_txt,
-                egui::FontId::new(9.0, egui::FontFamily::Monospace),
+                painter.circle_filled(led_center, 2.4, AMBER_LED);
+            }
+            painter.galley(
+                egui::pos2(
+                    badge_rect.left() + 16.0,
+                    badge_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
                 AMBER_LED,
             );
         }
@@ -1207,7 +1234,9 @@ mod tests {
                             raw: &hot_raw,
                             processed: Some(&proc_wf),
                             processed_updating: false,
+                            processed_calibrating: false,
                             processed_sweep_fraction: None,
+                            loading_fraction: None,
                             playhead_frame: 0,
                             loop_range: None,
                             peak_timestamps_sec: &[],

@@ -27,6 +27,8 @@ pub struct AtomicTrackParams {
     tame: AtomicBool,
     mute: AtomicBool,
     solo: AtomicBool,
+    polarity_invert: AtomicBool,
+    rumble_cut: AtomicBool,
 }
 
 impl AtomicTrackParams {
@@ -39,6 +41,8 @@ impl AtomicTrackParams {
             tame: AtomicBool::new(initial.tame),
             mute: AtomicBool::new(initial.mute),
             solo: AtomicBool::new(initial.solo),
+            polarity_invert: AtomicBool::new(initial.polarity_invert),
+            rumble_cut: AtomicBool::new(initial.rumble_cut),
         }
     }
 
@@ -52,6 +56,8 @@ impl AtomicTrackParams {
             tame: self.tame.load(Ordering::Relaxed),
             mute: self.mute.load(Ordering::Relaxed),
             solo: self.solo.load(Ordering::Relaxed),
+            polarity_invert: self.polarity_invert.load(Ordering::Relaxed),
+            rumble_cut: self.rumble_cut.load(Ordering::Relaxed),
         }
     }
 
@@ -63,6 +69,9 @@ impl AtomicTrackParams {
         self.tame.store(params.tame, Ordering::Relaxed);
         self.mute.store(params.mute, Ordering::Relaxed);
         self.solo.store(params.solo, Ordering::Relaxed);
+        self.polarity_invert
+            .store(params.polarity_invert, Ordering::Relaxed);
+        self.rumble_cut.store(params.rumble_cut, Ordering::Relaxed);
     }
 }
 
@@ -83,6 +92,7 @@ pub struct AudioSharedParams {
     width: AtomicF32,
     ceiling_dbtp: AtomicF32,
     monitor_gain_db: AtomicF32,
+    monitor_mono: AtomicBool,
     bypass: AtomicU8,
     track_count: AtomicUsize,
     tracks: [AtomicTrackParams; MAX_LIVE_TRACKS],
@@ -102,6 +112,7 @@ impl AudioSharedParams {
             width: AtomicF32::new(macros.width),
             ceiling_dbtp: AtomicF32::new(LOSSLESS_CEILING_DBTP),
             monitor_gain_db: AtomicF32::new(0.0),
+            monitor_mono: AtomicBool::new(false),
             bypass: AtomicU8::new(BypassMode::Off as u8),
             track_count: AtomicUsize::new(0),
             tracks: std::array::from_fn(|_| AtomicTrackParams::default()),
@@ -164,6 +175,12 @@ impl AudioSharedParams {
             .store(monitor_gain_db, Ordering::Relaxed);
     }
 
+    /// Sets the ephemeral post-limiter monitor-only Mono Check flag.
+    #[inline]
+    pub fn set_monitor_mono(&self, monitor_mono: bool) {
+        self.monitor_mono.store(monitor_mono, Ordering::Relaxed);
+    }
+
     /// Replaces the entire live track list (up to [`MAX_LIVE_TRACKS`]).
     pub fn set_tracks(&self, tracks: &[LiveTrackParams]) {
         let count = tracks.len().min(MAX_LIVE_TRACKS);
@@ -210,6 +227,7 @@ impl AudioSharedParams {
         let bypass = BypassMode::from_u8(self.bypass.load(Ordering::Relaxed));
         let ceiling_dbtp = self.ceiling_dbtp.load(Ordering::Relaxed);
         let monitor_gain_db = self.monitor_gain_db.load(Ordering::Relaxed);
+        let monitor_mono = self.monitor_mono.load(Ordering::Relaxed);
         let count = self.track_count();
 
         for (dst, src) in track_buf[..count].iter_mut().zip(self.tracks[..count].iter()) {
@@ -223,6 +241,7 @@ impl AudioSharedParams {
             bypass,
             ceiling_dbtp,
             monitor_gain_db,
+            monitor_mono,
             tracks: &track_buf[..count],
         }
     }
@@ -980,6 +999,8 @@ mod tests {
                 tame: true,
                 mute: false,
                 solo: true,
+                polarity_invert: true,
+                rumble_cut: false,
             },
             LiveTrackParams {
                 trim_db: -3.0,
@@ -987,6 +1008,8 @@ mod tests {
                 tame: false,
                 mute: false,
                 solo: false,
+                polarity_invert: false,
+                rumble_cut: true,
             },
         ];
         shared.set_tracks(&initial_tracks);

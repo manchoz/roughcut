@@ -65,10 +65,13 @@ impl TrackStripLayout {
     const GAP_LEFT: f32 = 18.0; // VU meter right edge -> `[ M ]` left edge
     const GAP_RIGHT: f32 = 2.0; // `[ S ]` right edge -> `TRIM` column (2.0 + 15.9 = 17.9 px visual gap)
     const TOP_ROW_H: f32 = 20.0; // Matches `[ M ]` / `[ S ]` button height
-    const LEFT_METER_TOP_GAP: f32 = 9.0; // Gap between `TRK {:02}` row and `32 px` VU meter slot
-    const LEFT_INFO_TOP_GAP: f32 = 9.0; // Gap between VU meter slot and quick info line
-    const LEFT_INFO_H: f32 = 14.0; // Quick track info band (`20 + 9 + 32 + 9 + 14 == 84.0`)
-    const MID_STACK_H: f32 = 84.0; // 20 (`M`/`S`) + 4 (gap) + 60 (`PAN` knob)
+    const LEFT_METER_TOP_GAP: f32 = 6.0; // Gap between `TRK {:02}` row and `28 px` VU meter slot
+    const LEFT_PILL_TOP_GAP: f32 = 7.0; // Gap between VU meter slot and `16 px` switch bank
+    const LEFT_PILL_H: f32 = 16.0; // Exact height of recessed `Ø | HPF | TAME` switch bank
+    const LEFT_INFO_TOP_GAP: f32 = 5.0; // Gap between switch bank and quick info line
+    const LEFT_INFO_H: f32 = 12.0; // Quick track info band (`20 + 6 + 28 + 7 + 16 + 5 + 12 == 94.0`)
+    const MID_KNOB_TOP_GAP: f32 = 14.0; // Balanced vertical gap between `M`/`S` and `PAN` knob
+    const MID_STACK_H: f32 = 94.0; // 20 (`M`/`S`) + 14 (gap) + 60 (`PAN` knob)
 
     fn compute(content_size: egui::Vec2) -> Self {
         let left_col_w = (content_size.x
@@ -94,6 +97,8 @@ impl TrackStripLayout {
         Self::TOP_ROW_H
             + Self::LEFT_METER_TOP_GAP
             + crate::widgets::STEM_METER_SLOT_HEIGHT
+            + Self::LEFT_PILL_TOP_GAP
+            + Self::LEFT_PILL_H
             + Self::LEFT_INFO_TOP_GAP
             + Self::LEFT_INFO_H
     }
@@ -196,6 +201,7 @@ impl RoughCutApp {
             shared.set_bypass(state.bypass);
             shared.set_ceiling_dbtp(state.active_preview_ceiling_dbtp());
             shared.set_monitor_gain_db(state.monitor_gain_db);
+            shared.set_monitor_mono(state.monitor_mono);
         }
         Self {
             state,
@@ -223,7 +229,25 @@ impl RoughCutApp {
     }
 
     fn open_session_path(&mut self, path: PathBuf, ctx: &egui::Context) {
+        // Reset ephemeral monitor-only Mono Check strictly on new Session open (not setup reloads).
+        self.state.monitor_mono = false;
+        self.audio_engine.shared().set_monitor_mono(false);
         self.open_session_path_with_setup(path, None, ctx);
+    }
+
+    fn toggle_monitor_mono(&mut self) {
+        self.state.monitor_mono = !self.state.monitor_mono;
+        self.audio_engine
+            .shared()
+            .set_monitor_mono(self.state.monitor_mono);
+    }
+
+    fn sync_shared_monitor_state(&self) {
+        let shared = self.audio_engine.shared();
+        shared.set_mode(self.state.ui_mode);
+        shared.set_bypass(self.state.bypass);
+        shared.set_monitor_gain_db(self.state.monitor_gain_db);
+        shared.set_monitor_mono(self.state.monitor_mono);
     }
 
     fn open_session_path_with_setup(
@@ -290,7 +314,7 @@ impl RoughCutApp {
                     }
                 }
                 if self.state.session.as_ref().is_some_and(crate::state::LoadedSessionState::is_analysis_ready) {
-                    self.workers.schedule_processed_waveform();
+                    self.schedule_processed_waveform();
                 }
             }
         }
@@ -311,12 +335,29 @@ impl RoughCutApp {
         self.audio_engine.seek(clamped);
     }
 
+    fn schedule_processed_waveform(&mut self) {
+        if let Some(sess) = &mut self.state.session {
+            sess.processed_waveform_ready_bins = 0;
+        }
+        self.workers.schedule_processed_waveform();
+    }
+
+    fn schedule_processed_waveform_immediate(&mut self) {
+        if let Some(sess) = &mut self.state.session {
+            sess.processed_waveform_ready_bins = 0;
+        }
+        self.workers.schedule_processed_waveform_immediate();
+    }
+
     fn select_flavor_engine(&mut self, engine: FlavorEngine) {
+        if self.state.flavor_engine == engine && self.state.active_flavor_preset.is_none() {
+            return;
+        }
         self.state.select_flavor_engine(engine);
         self.audio_engine.shared().set_flavor(engine);
         self.reset_done_export_state();
         if self.state.session.is_some() {
-            self.workers.schedule_processed_waveform();
+            self.schedule_processed_waveform();
         }
     }
 
@@ -328,7 +369,7 @@ impl RoughCutApp {
                 shared.set_macros(self.state.macros);
                 self.reset_done_export_state();
                 if self.state.session.is_some() {
-                    self.workers.schedule_processed_waveform();
+                    self.schedule_processed_waveform();
                 }
             }
             Err(err) => {
@@ -389,13 +430,11 @@ impl RoughCutApp {
                             }
                         }
                     }
-                    let shared = self.audio_engine.shared();
-                    shared.set_bypass(self.state.bypass);
-                    shared.set_monitor_gain_db(self.state.monitor_gain_db);
+                    self.sync_shared_monitor_state();
                 }
                 self.reset_done_export_state();
                 if self.state.session.is_some() {
-                    self.workers.schedule_processed_waveform();
+                    self.schedule_processed_waveform();
                 }
             }
             Ok(SetupApplyEffect::ControlsOnly) => {
@@ -404,7 +443,7 @@ impl RoughCutApp {
                 self.reset_done_export_state();
                 if self.state.session.is_some() {
                     self.workers.schedule_calibration(CALIBRATION_DEBOUNCE_MS);
-                    self.workers.schedule_processed_waveform();
+                    self.schedule_processed_waveform();
                 }
             }
             Err(err) => {
@@ -537,7 +576,7 @@ impl RoughCutApp {
             }
             let tracks = self.state.live_track_params();
             self.audio_engine.shared().set_tracks(&tracks);
-            self.workers.schedule_processed_waveform();
+            self.schedule_processed_waveform();
         }
 
         let Some((session_opt, source_path, analysis_opt)) = self.state.session.as_ref().map(|s| {
@@ -747,10 +786,7 @@ impl RoughCutApp {
                         ) {
                             self.state.status_toast = Some((format!("Audio engine: {err}"), true));
                         }
-                        let shared = self.audio_engine.shared();
-                        shared.set_mode(self.state.ui_mode);
-                        shared.set_bypass(self.state.bypass);
-                        shared.set_monitor_gain_db(self.state.monitor_gain_db);
+                        self.sync_shared_monitor_state();
                     }
                 }
                 WorkerEvent::StreamReopened {
@@ -788,10 +824,7 @@ impl RoughCutApp {
                                     self.audio_engine.set_playing(true);
                                 }
                             }
-                            let shared = self.audio_engine.shared();
-                            shared.set_mode(self.state.ui_mode);
-                            shared.set_bypass(self.state.bypass);
-                            shared.set_monitor_gain_db(self.state.monitor_gain_db);
+                            self.sync_shared_monitor_state();
                         }
                     }
                 }
@@ -905,6 +938,7 @@ impl RoughCutApp {
                         sess.analysis = Some(analysis);
                     }
 
+                    let mut queued_calibration = false;
                     if let Some((_probe, _prov_trims, resolved_config)) =
                         self.pending_stream_init.take()
                     {
@@ -922,10 +956,7 @@ impl RoughCutApp {
                                     self.state.status_toast =
                                         Some((format!("Audio engine: {err}"), true));
                                 }
-                                let shared = self.audio_engine.shared();
-                                shared.set_mode(self.state.ui_mode);
-                                shared.set_bypass(self.state.bypass);
-                                shared.set_monitor_gain_db(self.state.monitor_gain_db);
+                                self.sync_shared_monitor_state();
                             }
                         }
                         let tracks = self.state.live_track_params();
@@ -949,10 +980,15 @@ impl RoughCutApp {
                             self.audio_engine.update_calibration_with_ramp(cal, cal_ramp);
                         } else if !has_ram {
                             self.workers.schedule_calibration(0);
+                            queued_calibration = true;
                         }
                     }
-                    if self.state.ui_mode == roughcut_core::config::UiMode::Master {
-                        self.workers.schedule_processed_waveform();
+                    // When streaming calibration is queued, wait for CalibrationReady to start
+                    // one single processed waveform pass instead of starting at stale 0.0 dB and restarting.
+                    if self.state.ui_mode == roughcut_core::config::UiMode::Master
+                        && !queued_calibration
+                    {
+                        self.schedule_processed_waveform();
                     }
                 }
                 WorkerEvent::StreamOpenFailed { error, .. } => {
@@ -968,10 +1004,14 @@ impl RoughCutApp {
                     self.state.recent_meta.insert(path, meta);
                 }
                 WorkerEvent::CalibrationReady { calibration, .. } => {
+                    let mut should_schedule = false;
                     if let Some(sess) = &mut self.state.session {
                         sess.calibration = calibration;
                         self.audio_engine.update_calibration(calibration);
-                        self.workers.schedule_processed_waveform();
+                        should_schedule = true;
+                    }
+                    if should_schedule {
+                        self.schedule_processed_waveform_immediate();
                     }
                 }
                 WorkerEvent::ProcessedWaveformChunk {
@@ -1085,11 +1125,14 @@ impl RoughCutApp {
                 if let Some(sess) = &self.state.session {
                     if let (Some(arc), Some(an)) = (&sess.session, &sess.analysis) {
                         self.workers.tick_processed_waveform(
+                            any_solo,
                             arc,
                             an,
-                            sess.calibration,
-                            resolved,
-                            ceiling,
+                            crate::workers::WaveformRenderParams {
+                                calibration: sess.calibration,
+                                config: resolved,
+                                ceiling_dbtp: ceiling,
+                            },
                             ctx,
                         );
                     } else if let Some(an) = &sess.analysis {
@@ -1098,6 +1141,7 @@ impl RoughCutApp {
                             ..roughcut_core::ingest::IngestOptions::default()
                         };
                         self.workers.tick_processed_waveform_streaming(
+                            any_solo,
                             sess.source_path().to_path_buf(),
                             ingest_opts,
                             an,
@@ -1128,6 +1172,7 @@ impl RoughCutApp {
             shift_b_pressed,
             loop_pressed,
             t_pressed,
+            m_pressed,
             esc_pressed,
             help_pressed,
             seek_delta_sec,
@@ -1145,6 +1190,7 @@ impl RoughCutApp {
             let shift_b_pressed = !any_non_shift && shift && i.key_pressed(egui::Key::B);
             let loop_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::L);
             let t_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::T);
+            let m_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::M);
             let esc_pressed = !any_non_shift && !shift && i.key_pressed(egui::Key::Escape);
             let help_pressed = !any_non_shift
                 && (i.key_pressed(egui::Key::Questionmark)
@@ -1188,6 +1234,7 @@ impl RoughCutApp {
                 shift_b_pressed,
                 loop_pressed,
                 t_pressed,
+                m_pressed,
                 esc_pressed,
                 help_pressed,
                 seek_delta_sec,
@@ -1239,6 +1286,9 @@ impl RoughCutApp {
         }
         if t_pressed && !is_player && self.state.session.is_some() {
             self.state.stems_drawer_open = !self.state.stems_drawer_open;
+        }
+        if m_pressed {
+            self.toggle_monitor_mono();
         }
         if space_pressed && self.state.session.is_some() {
             self.audio_engine.set_playing(!telemetry.is_playing);
@@ -1777,7 +1827,7 @@ impl RoughCutApp {
                                 if (next_ceiling - prev_ceiling).abs() > 1e-4
                                     && self.state.session.is_some()
                                 {
-                                    self.workers.schedule_processed_waveform();
+                                    self.schedule_processed_waveform();
                                 }
                                 self.reset_done_export_state();
                                 ui.close_menu();
@@ -2030,7 +2080,7 @@ impl RoughCutApp {
                             .filter(|t| !hide_silent || !t.is_silent)
                             .count()
                             .max(1);
-                        let strip_h = (avail_h / track_count as f32).clamp(96.0, 152.0);
+                        let strip_h = (avail_h / track_count as f32).clamp(106.0, 156.0);
 
                         for (idx, track) in sess.tracks.iter_mut().enumerate() {
                             if hide_silent && track.is_silent {
@@ -2111,8 +2161,9 @@ impl RoughCutApp {
 
                             let strip_layout = TrackStripLayout::compute(content_rect.size());
 
-                            // Left column: recessed `TRK {:02}` (16 pt) + clickable `TAME ●` aligned on
-                            // the exact vertical centerline of `[ M ]` `[ S ]`, over stereo VU meter.
+                            // Left column: recessed `TRK {:02}` (16 pt) + deduplicated name aligned on
+                            // the exact vertical centerline of `[ M ]` `[ S ]`, over stereo VU meter
+                            // and flush recessed `Ø | HPF | TAME` switch bank.
                             strip_ui.allocate_ui_with_layout(
                                 egui::vec2(strip_layout.left_col_w, content_rect.height()),
                                 egui::Layout::top_down(egui::Align::Min),
@@ -2139,11 +2190,16 @@ impl RoughCutApp {
                                             },
                                         );
                                         let trimmed_name = track.name.trim();
-                                        let show_name = !trimmed_name.is_empty()
-                                            && !trimmed_name.eq_ignore_ascii_case(&trk_code);
+                                        let display_name = trimmed_name
+                                            .strip_prefix(&trk_code)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or(trimmed_name);
+                                        let show_name = !display_name.is_empty()
+                                            && !display_name.eq_ignore_ascii_case(&trk_code);
                                         if show_name {
                                             let name_left = trk_rect.right() + 6.0;
-                                            let name_right = header_rect.right() - 52.0;
+                                            let name_right = header_rect.right();
                                             let name_w = name_right - name_left;
                                             if name_w >= 24.0 {
                                                 let name_font = egui::FontId::new(
@@ -2156,7 +2212,7 @@ impl RoughCutApp {
                                                     TEXT_ENGRAVED
                                                 };
                                                 let mut job = egui::text::LayoutJob::single_section(
-                                                    trimmed_name.to_owned(),
+                                                    display_name.to_owned(),
                                                     egui::TextFormat::simple(name_font, name_col),
                                                 );
                                                 job.wrap =
@@ -2192,21 +2248,6 @@ impl RoughCutApp {
                                             }
                                         }
                                     }
-                                    let mut tame_ui = ui.new_child(
-                                        egui::UiBuilder::new()
-                                            .max_rect(header_rect)
-                                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                                    );
-                                    let tame_resp = draw_tame_led_toggle(
-                                        &mut tame_ui,
-                                        track.tame,
-                                        track.is_silent,
-                                    );
-                                    if tame_resp.clicked() && !track.is_silent {
-                                        track.tame = !track.tame;
-                                        track.user_touched = true;
-                                        mix_changed = true;
-                                    }
 
                                     ui.add_space(TrackStripLayout::LEFT_METER_TOP_GAP);
                                     draw_stem_horizontal_stereo_meter(
@@ -2218,6 +2259,34 @@ impl RoughCutApp {
                                         track.is_stereo,
                                         muted_in_mix || track.is_silent,
                                     );
+
+                                    ui.add_space(TrackStripLayout::LEFT_PILL_TOP_GAP);
+                                    let cond_clicks = draw_stem_conditioner_bank(
+                                        ui,
+                                        StemConditionerBank {
+                                            track_index: track.track_index,
+                                            polarity_invert: track.polarity_invert,
+                                            rumble_cut: track.rumble_cut,
+                                            tame: track.tame,
+                                            disabled: track.is_silent,
+                                            accent,
+                                            width: strip_layout.left_col_w,
+                                            height: TrackStripLayout::LEFT_PILL_H,
+                                        },
+                                    );
+                                    if cond_clicks.polarity && !track.is_silent {
+                                        track.polarity_invert = !track.polarity_invert;
+                                        mix_changed = true;
+                                    }
+                                    if cond_clicks.hpf && !track.is_silent {
+                                        track.rumble_cut = !track.rumble_cut;
+                                        mix_changed = true;
+                                    }
+                                    if cond_clicks.tame && !track.is_silent {
+                                        track.tame = !track.tame;
+                                        track.user_touched = true;
+                                        mix_changed = true;
+                                    }
 
                                     ui.add_space(TrackStripLayout::LEFT_INFO_TOP_GAP);
                                     let (info_rect, _) = ui.allocate_exact_size(
@@ -2324,7 +2393,7 @@ impl RoughCutApp {
                                         );
                                     });
 
-                                    ui.add_space(4.0);
+                                    ui.add_space(TrackStripLayout::MID_KNOB_TOP_GAP);
                                     if RotaryKnob::pan(&mut track.pan, accent).show(ui).changed() {
                                         mix_changed = true;
                                     }
@@ -2403,7 +2472,7 @@ impl RoughCutApp {
         if mix_changed || solo_changed {
             let live_tracks = self.state.live_track_params();
             self.audio_engine.shared().set_tracks(&live_tracks);
-            self.workers.schedule_processed_waveform();
+            self.schedule_processed_waveform();
             if mix_changed {
                 self.workers.schedule_calibration(CALIBRATION_DEBOUNCE_MS);
                 self.reset_done_export_state();
@@ -2492,7 +2561,19 @@ impl RoughCutApp {
                         raw: &sess.raw_waveform,
                         processed: None,
                         processed_updating: false,
+                        processed_calibrating: false,
                         processed_sweep_fraction: None,
+                        loading_fraction: if sess.analysis.is_none()
+                            && sess.total_frames() > 0
+                            && sess.decoded_watermark_frames < sess.total_frames()
+                        {
+                            Some(
+                                sess.decoded_watermark_frames as f32
+                                    / sess.total_frames() as f32,
+                            )
+                        } else {
+                            None
+                        },
                         playhead_frame: telemetry.playhead_frame,
                         loop_range: if sess.loop_enabled {
                             sess.loop_range
@@ -2692,11 +2773,22 @@ impl RoughCutApp {
                     .set_monitor_gain_db(self.state.monitor_gain_db);
             }
             ui.label(
-                egui::RichText::new("MON")
+                egui::RichText::new("MONITOR")
                     .size(10.0)
                     .strong()
                     .color(TEXT_MUTED),
             );
+            if let Some(target_mono) = draw_monitor_mode_bank(
+                ui,
+                "player_mon_mode",
+                self.state.monitor_mono,
+                accent,
+                64.0,
+                18.0,
+            ) {
+                self.state.monitor_mono = target_mono;
+                self.audio_engine.shared().set_monitor_mono(target_mono);
+            }
         });
         if toggle_shortcuts {
             self.toggle_shortcuts_overlay();
@@ -2731,6 +2823,15 @@ impl RoughCutApp {
         let row_h = 34.0;
         let header_h = 18.0;
 
+        // Shared fractional column anchors so PLAYER header and rows can never drift.
+        const PLAYER_COL_NAME_MAX: f32 = 0.25;
+        const PLAYER_COL_METER: f32 = 0.28;
+        const PLAYER_COL_METER_END: f32 = 0.42;
+        const PLAYER_COL_BTNS: f32 = 0.44;
+        const PLAYER_COL_BTNS_END: f32 = 0.67;
+        const PLAYER_COL_PAN: f32 = 0.68;
+        const PLAYER_COL_TRIM: f32 = 0.82;
+
         // Column header band
         let (hdr_rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), header_h),
@@ -2747,28 +2848,28 @@ impl RoughCutApp {
             TEXT_MUTED,
         );
         painter.text(
-            egui::pos2(col_x(0.32), hdr_rect.center().y),
+            egui::pos2(col_x(PLAYER_COL_METER), hdr_rect.center().y),
             egui::Align2::LEFT_CENTER,
             "METER",
             hdr_font.clone(),
             TEXT_MUTED,
         );
         painter.text(
-            egui::pos2(col_x(0.48), hdr_rect.center().y),
+            egui::pos2(col_x(PLAYER_COL_BTNS), hdr_rect.center().y),
             egui::Align2::LEFT_CENTER,
-            "M / S / TAME",
+            "M / S / Ø / HPF / T",
             hdr_font.clone(),
             TEXT_MUTED,
         );
         painter.text(
-            egui::pos2(col_x(0.68), hdr_rect.center().y),
+            egui::pos2(col_x(PLAYER_COL_PAN), hdr_rect.center().y),
             egui::Align2::LEFT_CENTER,
             "PAN",
             hdr_font.clone(),
             TEXT_MUTED,
         );
         painter.text(
-            egui::pos2(col_x(0.82), hdr_rect.center().y),
+            egui::pos2(col_x(PLAYER_COL_TRIM), hdr_rect.center().y),
             egui::Align2::LEFT_CENTER,
             "TRIM",
             hdr_font,
@@ -2813,7 +2914,7 @@ impl RoughCutApp {
                     );
 
                     // Col 1: Track index + truncated name with elide tooltip
-                    let name_max_w = (row_rect.width() * 0.29).max(60.0);
+                    let name_max_w = (row_rect.width() * PLAYER_COL_NAME_MAX).max(52.0);
                     let label = format!("{:02} {}", track.track_index, track.name);
                     let mut job = egui::text::LayoutJob::single_section(
                         label,
@@ -2849,8 +2950,11 @@ impl RoughCutApp {
 
                     // Col 2: Recessed hardware level trough with green->amber gradient + peak-hold tick
                     let meter_rect = egui::Rect::from_min_max(
-                        egui::pos2(rx(0.32), row_rect.center().y - 6.0),
-                        egui::pos2((rx(0.46)).max(rx(0.32) + 20.0), row_rect.center().y + 6.0),
+                        egui::pos2(rx(PLAYER_COL_METER), row_rect.center().y - 6.0),
+                        egui::pos2(
+                            (rx(PLAYER_COL_METER_END)).max(rx(PLAYER_COL_METER) + 20.0),
+                            row_rect.center().y + 6.0,
+                        ),
                     );
                     let peak_l = telemetry.stem_peaks_l.get(idx).copied().unwrap_or(0.0);
                     let peak_r = telemetry.stem_peaks_r.get(idx).copied().unwrap_or(0.0);
@@ -2868,19 +2972,19 @@ impl RoughCutApp {
                         muted_in_mix,
                     );
 
-                    // Col 3: Tactile hardware M / S / TAME buttons matching MASTER drawer
+                    // Col 3: Tactile hardware M / S / Ø / HPF / TAME buttons
                     let btn_rect = egui::Rect::from_min_max(
-                        egui::pos2(rx(0.48), row_rect.top() + 5.0),
-                        egui::pos2(rx(0.67), row_rect.bottom() - 5.0),
+                        egui::pos2(rx(PLAYER_COL_BTNS), row_rect.top() + 5.0),
+                        egui::pos2(rx(PLAYER_COL_BTNS_END), row_rect.bottom() - 5.0),
                     );
                     let mut btn_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(btn_rect)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
-                    btn_ui.spacing_mut().item_spacing.x = 4.0;
+                    btn_ui.spacing_mut().item_spacing.x = 3.0;
 
-                    if draw_stem_ms_button(&mut btn_ui, "M", track.mute, true, egui::vec2(22.0, 20.0))
+                    if draw_stem_ms_button(&mut btn_ui, "M", track.mute, true, egui::vec2(20.0, 20.0))
                         .on_hover_text("Mute stem")
                         .clicked()
                     {
@@ -2893,7 +2997,7 @@ impl RoughCutApp {
                         "S",
                         track.solo,
                         false,
-                        egui::vec2(22.0, 20.0),
+                        egui::vec2(20.0, 20.0),
                     )
                     .on_hover_text("Solo stem")
                     .clicked()
@@ -2902,34 +3006,49 @@ impl RoughCutApp {
                         solo_changed = true;
                     }
 
-                    let t_btn = egui::Button::new(
-                        egui::RichText::new("T").size(10.0).strong().color(
-                            if track.tame && !track.is_silent {
-                                AMBER_LED
-                            } else {
-                                TEXT_MUTED
-                            },
-                        ),
+                    if draw_stem_conditioner_pill(
+                        &mut btn_ui,
+                        "Ø",
+                        track.polarity_invert,
+                        track.is_silent,
+                        AMBER_LED,
+                        egui::vec2(20.0, 20.0),
+                        "Polarity Invert (Ø) — flips all channels of this stem before summing",
                     )
-                    .min_size(egui::vec2(22.0, 20.0))
-                    .fill(if track.tame && !track.is_silent {
-                        with_alpha(AMBER_LED, 34)
-                    } else {
-                        BG_RECESS
-                    })
-                    .stroke(egui::Stroke::new(
-                        1.0_f32,
-                        if track.tame && !track.is_silent {
-                            with_alpha(AMBER_LED, 165)
-                        } else {
-                            BORDER_SUBTLE
-                        },
-                    ))
-                    .rounding(egui::Rounding::same(2.5));
-                    if btn_ui
-                        .add_enabled(!track.is_silent, t_btn)
-                        .on_hover_text("Auto Peak Tamer")
-                        .clicked()
+                    .clicked()
+                        && !track.is_silent
+                    {
+                        track.polarity_invert = !track.polarity_invert;
+                        mix_changed = true;
+                    }
+
+                    if draw_stem_conditioner_pill(
+                        &mut btn_ui,
+                        "HPF",
+                        track.rumble_cut,
+                        track.is_silent,
+                        accent,
+                        egui::vec2(28.0, 20.0),
+                        "100 Hz Rumble Cut (HPF) — replaces default subsonic filter",
+                    )
+                    .clicked()
+                        && !track.is_silent
+                    {
+                        track.rumble_cut = !track.rumble_cut;
+                        mix_changed = true;
+                    }
+
+                    if draw_stem_conditioner_pill(
+                        &mut btn_ui,
+                        "T",
+                        track.tame,
+                        track.is_silent,
+                        AMBER_LED,
+                        egui::vec2(20.0, 20.0),
+                        "Auto Peak Tamer",
+                    )
+                    .clicked()
+                        && !track.is_silent
                     {
                         track.tame = !track.tame;
                         track.user_touched = true;
@@ -3288,7 +3407,11 @@ impl RoughCutApp {
                         .processed_waveform
                         .as_ref()
                         .map_or(sess.raw_waveform.bins.len(), |w| w.bins.len());
+                    let calibration_active = self.workers.is_calibration_active(any_solo);
+                    let waveform_or_cal_updating =
+                        self.workers.is_waveform_updating() || calibration_active;
                     let processed_sweep_fraction = if self.workers.is_waveform_updating()
+                        && !calibration_active
                         && total_bins > 0
                         && sess.processed_waveform_ready_bins > 0
                         && sess.processed_waveform_ready_bins < total_bins
@@ -3297,11 +3420,21 @@ impl RoughCutApp {
                     } else {
                         None
                     };
+                    let loading_fraction = if sess.analysis.is_none()
+                        && sess.total_frames() > 0
+                        && sess.decoded_watermark_frames < sess.total_frames()
+                    {
+                        Some(sess.decoded_watermark_frames as f32 / sess.total_frames() as f32)
+                    } else {
+                        None
+                    };
                     let props = WaveformViewProps {
                         raw: &sess.raw_waveform,
                         processed: sess.processed_waveform.as_ref(),
-                        processed_updating: self.workers.is_waveform_updating(),
+                        processed_updating: waveform_or_cal_updating,
+                        processed_calibrating: calibration_active,
                         processed_sweep_fraction,
+                        loading_fraction,
                         playhead_frame: telemetry.playhead_frame,
                         loop_range: if sess.loop_enabled {
                             sess.loop_range
@@ -3565,6 +3698,12 @@ impl RoughCutApp {
                         draw_pill_badge(ui, "SOLO LOCK", AMBER_LED, with_alpha(AMBER_LED, 175))
                             .on_hover_text("Auto-calibration is frozen while Solo is active");
                     }
+                    if self.state.monitor_mono {
+                        draw_pill_badge(ui, "MONO", AMBER_LED, with_alpha(AMBER_LED, 200))
+                            .on_hover_text(
+                                "Monitor-only Mono Check active (M) — exports remain stereo",
+                            );
+                    }
 
                     // Remaining center space: calm muted session summary
                     ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
@@ -3773,6 +3912,7 @@ impl RoughCutApp {
                                     ("L / Shift+Drag", "Toggle loop / select loop range"),
                                     ("Esc", "Close overlay or clear loop"),
                                     ("B / Shift+B", "A/B MATCH / RAW bypass (MASTER)"),
+                                    ("M", "Toggle MONO monitor check"),
                                     ("1–5", "Select Analog Flavor (MASTER)"),
                                     ("1–8 / Shift+1–8", "Mute / Solo stem (PLAYER)"),
                                     ("T", "Toggle STEMS rack (MASTER)"),
@@ -3945,7 +4085,7 @@ impl RoughCutApp {
                         );
                         if macros_changed {
                             self.audio_engine.shared().set_macros(self.state.macros);
-                            self.workers.schedule_processed_waveform();
+                            self.schedule_processed_waveform();
                             self.reset_done_export_state();
                         }
 
@@ -3970,16 +4110,38 @@ impl RoughCutApp {
                                     },
                                 );
 
-                                let mon_resp =
-                                    RotaryKnob::mon(&mut self.state.monitor_gain_db, accent)
-                                        .show(ui);
-                                if mon_resp.changed() {
-                                    self.audio_engine
-                                        .shared()
-                                        .set_monitor_gain_db(self.state.monitor_gain_db);
-                                }
-                                mon_resp.on_hover_text(
-                                    "Post-limiter monitor level (double-click to reset to 0.0 dB)",
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(66.0, deck_h),
+                                    egui::Layout::top_down(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        let mon_stack_h = 78.0 + 6.0 + 16.0;
+                                        ui.add_space(((deck_h - mon_stack_h) * 0.5).max(0.0));
+                                        let mon_resp =
+                                            RotaryKnob::mon(&mut self.state.monitor_gain_db, accent)
+                                                .show(ui);
+                                        if mon_resp.changed() {
+                                            self.audio_engine
+                                                .shared()
+                                                .set_monitor_gain_db(self.state.monitor_gain_db);
+                                        }
+                                        mon_resp.on_hover_text(
+                                            "Post-limiter monitor level (double-click to reset to 0.0 dB)",
+                                        );
+                                        if let Some(target_mono) = draw_monitor_mode_bank(
+                                            ui,
+                                            "master_mon_mode",
+                                            self.state.monitor_mono,
+                                            accent,
+                                            66.0,
+                                            16.0,
+                                        ) {
+                                            self.state.monitor_mono = target_mono;
+                                            self.audio_engine
+                                                .shared()
+                                                .set_monitor_mono(target_mono);
+                                        }
+                                    },
                                 );
                             },
                         );
@@ -4058,7 +4220,7 @@ impl RoughCutApp {
                                     if (next_ceiling - prev_ceiling).abs() > 1e-4
                                         && self.state.session.is_some()
                                     {
-                                        self.workers.schedule_processed_waveform();
+                                        self.schedule_processed_waveform();
                                     }
                                     self.reset_done_export_state();
                                 }
@@ -4321,6 +4483,9 @@ impl RoughCutApp {
             || self.state.loading_path.is_some()
             || matches!(self.state.export_state, ExportUiState::Rendering(_))
             || self.workers.is_waveform_updating()
+            || self
+                .workers
+                .is_calibration_active(self.state.any_solo_active())
             || meters_active;
 
         if needs_active_repaint {
@@ -4425,68 +4590,295 @@ fn draw_mode_segmented_toggle(
     clicked
 }
 
-fn draw_tame_led_toggle(ui: &mut egui::Ui, active: bool, disabled: bool) -> egui::Response {
-    let desired = egui::vec2(48.0, 16.0);
-    let sense = if disabled {
+struct StemConditionerBank {
+    track_index: usize,
+    polarity_invert: bool,
+    rumble_cut: bool,
+    tame: bool,
+    disabled: bool,
+    accent: egui::Color32,
+    width: f32,
+    height: f32,
+}
+
+struct StemConditionerClicks {
+    polarity: bool,
+    hpf: bool,
+    tame: bool,
+}
+
+/// Recessed exact-height segmented micro-switch bank for per-stem `Ø | HPF | TAME`.
+/// Uses custom painting so allocated height never inflates past `cfg.height` (`16.0 px`).
+fn draw_stem_conditioner_bank(
+    ui: &mut egui::Ui,
+    cfg: StemConditionerBank,
+) -> StemConditionerClicks {
+    let bank_w = cfg.width.max(92.0);
+    let (bank_rect, _) =
+        ui.allocate_exact_size(egui::vec2(bank_w, cfg.height), egui::Sense::hover());
+    if !ui.is_rect_visible(bank_rect) {
+        return StemConditionerClicks {
+            polarity: false,
+            hpf: false,
+            tame: false,
+        };
+    }
+
+    let painter = ui.painter();
+    painter.rect(
+        bank_rect,
+        egui::Rounding::same(2.0),
+        BG_RECESS,
+        egui::Stroke::new(1.0_f32, BORDER_DARK),
+    );
+
+    let w_pol = (bank_w / 3.0).round();
+    let w_hpf = (bank_w / 3.0).round();
+    let w_tame = bank_w - w_pol - w_hpf;
+    let segments = [
+        (
+            "Ø",
+            w_pol,
+            cfg.polarity_invert,
+            AMBER_LED,
+            "Polarity Invert (Ø) — flips all channels before summing",
+        ),
+        (
+            "HPF",
+            w_hpf,
+            cfg.rumble_cut,
+            cfg.accent,
+            "100 Hz Rumble Cut (HPF) — replaces default subsonic filter",
+        ),
+        (
+            "TAME",
+            w_tame,
+            cfg.tame,
+            AMBER_LED,
+            "Auto Peak Tamer — soft-knee transient control",
+        ),
+    ];
+
+    let mut clicks = [false; 3];
+    let mut x = bank_rect.left();
+    let sense = if cfg.disabled {
         egui::Sense::hover()
     } else {
         egui::Sense::click()
     };
-    let (rect, resp) = ui.allocate_exact_size(desired, sense);
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let text_col = if disabled {
-            with_alpha(TEXT_MUTED, 120)
-        } else if active || resp.hovered() {
-            TEXT_ENGRAVED
+
+    for (i, &(label, seg_w, active, seg_accent, tip)) in segments.iter().enumerate() {
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(x, bank_rect.top()),
+            egui::vec2(seg_w, bank_rect.height()),
+        );
+        let resp = ui
+            .interact(
+                seg_rect,
+                ui.id().with(("cond_seg", cfg.track_index, i)),
+                sense,
+            )
+            .on_hover_text(tip);
+        let inner = seg_rect.shrink(1.0);
+        if active && !cfg.disabled {
+            painter.rect_filled(inner, egui::Rounding::same(1.0), with_alpha(seg_accent, 44));
+            // Crisp backlit top indicator hairline
+            painter.line_segment(
+                [
+                    egui::pos2(inner.left() + 2.0, inner.top() + 0.75),
+                    egui::pos2(inner.right() - 2.0, inner.top() + 0.75),
+                ],
+                egui::Stroke::new(1.5_f32, seg_accent),
+            );
+        } else if resp.hovered() && !cfg.disabled {
+            painter.rect_filled(
+                inner,
+                egui::Rounding::same(1.0),
+                egui::Color32::from_white_alpha(10),
+            );
+        }
+
+        if i > 0 {
+            painter.line_segment(
+                [
+                    egui::pos2(x, bank_rect.top() + 2.0),
+                    egui::pos2(x, bank_rect.bottom() - 2.0),
+                ],
+                egui::Stroke::new(1.0_f32, BORDER_DARK),
+            );
+        }
+
+        let text_col = if cfg.disabled {
+            with_alpha(TEXT_MUTED, 100)
+        } else if active {
+            seg_accent
+        } else if resp.hovered() {
+            TEXT_PRIMARY
         } else {
             TEXT_MUTED
         };
         painter.text(
-            egui::pos2(rect.left() + 2.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            "TAME",
-            egui::FontId::new(10.5, egui::FontFamily::Proportional),
+            seg_rect.center() + egui::vec2(0.0, 0.5),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::new(8.5, egui::FontFamily::Proportional),
             text_col,
         );
-
-        // 3D jewel micro-LED with recessed bezel ring, amber halo, and specular pinpoint.
-        let led_center = egui::pos2(rect.right() - 6.0, rect.center().y);
-        painter.circle_filled(led_center, 4.0, BG_RECESS);
-        if active && !disabled {
-            painter.circle_filled(led_center, 6.0, with_alpha(AMBER_LED, 68));
-            painter.circle_filled(led_center, 3.1, AMBER_LED);
-            painter.circle_stroke(
-                led_center,
-                3.1,
-                egui::Stroke::new(0.8_f32, blend_color(BORDER_DARK, AMBER_LED, 0.35)),
-            );
-            painter.circle_filled(
-                led_center + egui::vec2(-0.9, -0.9),
-                1.0,
-                egui::Color32::from_white_alpha(185),
-            );
-        } else {
-            painter.circle_filled(led_center, 3.0, BG_RECESS);
-            painter.circle_stroke(
-                led_center,
-                3.0,
-                egui::Stroke::new(
-                    0.8_f32,
-                    if !disabled && resp.hovered() {
-                        TEXT_MUTED
-                    } else {
-                        BORDER_SUBTLE
-                    },
-                ),
-            );
-        }
-        if !disabled && resp.has_focus() {
-            paint_focus_ring(painter, rect, 3.0);
-        }
+        clicks[i] = resp.clicked();
+        x += seg_w;
     }
-    resp.on_hover_text("Auto-Peak Tamer — tames high-crest stems in Pass 1")
+
+    StemConditionerClicks {
+        polarity: clicks[0],
+        hpf: clicks[1],
+        tame: clicks[2],
+    }
 }
+
+fn draw_stem_conditioner_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    disabled: bool,
+    accent: egui::Color32,
+    size: egui::Vec2,
+    tooltip: &str,
+) -> egui::Response {
+    let text_col = if disabled {
+        with_alpha(TEXT_MUTED, 110)
+    } else if active {
+        accent
+    } else {
+        TEXT_MUTED
+    };
+    let fill = if active && !disabled {
+        with_alpha(accent, 36)
+    } else {
+        BG_RECESS
+    };
+    let stroke_col = if active && !disabled {
+        with_alpha(accent, 175)
+    } else {
+        BORDER_SUBTLE
+    };
+    let btn = egui::Button::new(egui::RichText::new(label).size(9.5).strong().color(text_col))
+        .min_size(size)
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, stroke_col))
+        .rounding(egui::Rounding::same(2.5));
+    ui.add_enabled(!disabled, btn).on_hover_text(tooltip)
+}
+
+/// Recessed `ST | MONO` rocker switch bank matching the stem drawer's `Ø | HPF | TAME` rail.
+/// Returns `Some(new_monitor_mono)` when the user clicks a segment.
+fn draw_monitor_mode_bank(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    monitor_mono: bool,
+    accent: egui::Color32,
+    width: f32,
+    height: f32,
+) -> Option<bool> {
+    let (bank_rect, _) =
+        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if !ui.is_rect_visible(bank_rect) {
+        return None;
+    }
+
+    let painter = ui.painter();
+    painter.rect(
+        bank_rect,
+        egui::Rounding::same(2.0),
+        BG_RECESS,
+        egui::Stroke::new(1.0_f32, BORDER_DARK),
+    );
+
+    let w_st = (width * 0.42).round();
+    let w_mo = width - w_st;
+    let segments = [
+        (
+            "ST",
+            w_st,
+            !monitor_mono,
+            accent,
+            false,
+            "Stereo monitor output (M to toggle Mono Check)",
+        ),
+        (
+            "MONO",
+            w_mo,
+            monitor_mono,
+            AMBER_LED,
+            true,
+            "Monitor-only Mono Check (M) — folds post-limiter stereo to mono without affecting exports",
+        ),
+    ];
+
+    let mut result = None;
+    let mut x = bank_rect.left();
+    for (i, &(label, seg_w, active, seg_accent, target_mono, tip)) in segments.iter().enumerate() {
+        let seg_rect = egui::Rect::from_min_size(
+            egui::pos2(x, bank_rect.top()),
+            egui::vec2(seg_w, bank_rect.height()),
+        );
+        let resp = ui
+            .interact(seg_rect, ui.id().with((id_salt, i)), egui::Sense::click())
+            .on_hover_text(tip);
+        let inner = seg_rect.shrink(1.0);
+        if active {
+            let fill_alpha = if target_mono { 52 } else { 30 };
+            painter.rect_filled(
+                inner,
+                egui::Rounding::same(1.0),
+                with_alpha(seg_accent, fill_alpha),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(inner.left() + 2.0, inner.top() + 0.75),
+                    egui::pos2(inner.right() - 2.0, inner.top() + 0.75),
+                ],
+                egui::Stroke::new(1.5_f32, seg_accent),
+            );
+        } else if resp.hovered() {
+            painter.rect_filled(
+                inner,
+                egui::Rounding::same(1.0),
+                egui::Color32::from_white_alpha(10),
+            );
+        }
+
+        if i > 0 {
+            painter.line_segment(
+                [
+                    egui::pos2(x, bank_rect.top() + 2.0),
+                    egui::pos2(x, bank_rect.bottom() - 2.0),
+                ],
+                egui::Stroke::new(1.0_f32, BORDER_DARK),
+            );
+        }
+
+        let text_col = if active {
+            seg_accent
+        } else if resp.hovered() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        painter.text(
+            seg_rect.center() + egui::vec2(0.0, 0.5),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::new(8.5, egui::FontFamily::Proportional),
+            text_col,
+        );
+        if resp.clicked() && target_mono != monitor_mono {
+            result = Some(target_mono);
+        }
+        x += seg_w;
+    }
+    result
+}
+
 
 fn draw_peak_jump_pill(ui: &mut egui::Ui, index: usize) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(42.0, 20.0), egui::Sense::click());
@@ -5177,6 +5569,8 @@ mod tests {
             tame: false,
             mute: false,
             solo: false,
+            polarity_invert: false,
+            rumble_cut: false,
             user_touched: false,
         };
         assert_eq!(format_track_quick_info(&sample_track, 120.0), "ST · -18 dB · CF 12");
@@ -5863,6 +6257,135 @@ mod tests {
             2,
             "list_output_devices must be called once more on reopen"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_flavor_switch_during_streaming_load_never_restarts_waveform_progress() {
+        let dir = temp_config_dir("first_flavor_switch_progress");
+        let store = ConfigStore::from_dir(&dir);
+        store.init().expect("init store");
+        let hub = FileOpenHub::new_with_cli_arg(None);
+
+        let mut app = RoughCutApp::new_for_test(store, hub);
+        let ctx = egui::Context::default();
+        crate::theme::apply_industrial_theme(&ctx);
+
+        // Attach a probed streaming-only session (`sess.session = None`, `sess.analysis = None`),
+        // simulating the window immediately after opening a > 15 min session while Pass 1 runs.
+        attach_dummy_session(&mut app);
+        let analysis = {
+            let sess = app.state.session.as_mut().expect("session");
+            let an = sess.analysis.take().expect("analysis");
+            sess.session = None;
+            sess.is_ram_promoted = false;
+            sess.processed_waveform = None;
+            sess.processed_waveform_ready_bins = 0;
+            an
+        };
+
+        // User switches Flavor the first time while Pass 1 is still running (or while calibration runs).
+        app.select_flavor_engine(FlavorEngine::Tube60);
+        // Wait past the 300 ms waveform debounce window before Pass 1 completes.
+        std::thread::sleep(Duration::from_millis(320));
+
+        // Now Pass 1 finishes (`AnalysisReady`) on the streaming-only session (`!has_ram`).
+        let load_gen = app.workers.test_load_generation();
+        let total_frames = app.state.session.as_ref().unwrap().total_frames();
+        app.workers
+            .test_tx()
+            .send(WorkerEvent::AnalysisReady {
+                generation: load_gen,
+                analysis,
+                total_frames,
+            })
+            .expect("send AnalysisReady");
+
+        let frame_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(frame_input(), |ctx| app.update_ui(ctx));
+
+        // While streaming calibration is still pending (`is_calibration_pending() == true`),
+        // processed waveform MUST NOT launch prematurely (otherwise it reaches ~45% and restarts
+        // from 0% when CalibrationReady arrives!).
+        assert!(
+            app.workers.is_calibration_active(false),
+            "streaming calibration should be active immediately after AnalysisReady"
+        );
+        assert!(
+            !app.workers.test_waveform_in_flight(),
+            "processed waveform launched prematurely while calibration was still pending — will hit ~45% and restart on CalibrationReady!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn master_stem_strip_labels_never_overlap_vertically() {
+        let dir = temp_config_dir("stem_strip_no_overlap");
+        let store = ConfigStore::from_dir(&dir);
+        store.init().expect("init store");
+        let hub = FileOpenHub::new_with_cli_arg(None);
+
+        let mut app = RoughCutApp::new_for_test(store, hub);
+        app.state.ui_mode = roughcut_core::config::UiMode::Master;
+        app.state.stems_drawer_open = true;
+        attach_dummy_session(&mut app);
+        if let Some(sess) = &mut app.state.session {
+            let mut trk2 = sess.tracks[0].clone();
+            trk2.track_index = 2;
+            trk2.name = "Bass".to_owned();
+            sess.tracks.push(trk2);
+        }
+
+        let ctx = egui::Context::default();
+        crate::theme::apply_industrial_theme(&ctx);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1020.0, 640.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+        let out = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+
+        fn collect_text(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.text().to_owned())),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect_text(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut entries = Vec::new();
+        for s in &out.shapes {
+            collect_text(&s.shape, &mut entries);
+        }
+        let trk_y = |code: &str| {
+            entries
+                .iter()
+                .filter(|(r, t)| r.left() < STEMS_MAX_WIDTH && t == code)
+                .map(|(r, _)| r.top())
+                .next()
+        };
+        if let (Some(y1), Some(y2)) = (trk_y("TRK 01"), trk_y("TRK 02")) {
+            assert!(
+                y2 - y1 >= 100.0,
+                "adjacent stem strips must stay separated without vertical overlap: y1={y1}, y2={y2}"
+            );
+        } else {
+            panic!("expected TRK 01 and TRK 02 in MASTER stems drawer");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -138,10 +138,26 @@ pub fn balance_gains_stereo(pan: f32) -> (f32, f32) {
     ((1.0 - p).min(1.0), (1.0 + p).min(1.0))
 }
 
-/// Zero-allocation per-stem Pass 1 conditioner (`TRIM` -> `35 Hz` SVF HPF -> `TAME`).
+/// Default cutoff frequency (`Hz`) for per-stem Rumble Cut high-pass filtering.
+pub const RUMBLE_CUT_HZ: f32 = 100.0;
+
+/// Returns the effective per-stem HPF cutoff frequency (`Hz`) after applying Rumble Cut.
+#[inline]
+#[must_use]
+pub fn effective_hpf_hz(subsonic_hpf_hz: f32, rumble_cut: bool) -> f64 {
+    let base = f64::from(subsonic_hpf_hz.clamp(10.0, 120.0));
+    if rumble_cut {
+        base.max(f64::from(RUMBLE_CUT_HZ))
+    } else {
+        base
+    }
+}
+
+/// Zero-allocation per-stem Pass 1 conditioner (`TRIM` -> HPF/Rumble Cut -> `Ø` -> `TAME`).
 #[derive(Debug, Clone)]
 pub struct ChannelPreconditioner {
     trim_gain: f32,
+    polarity_gain: f32,
     hpf: [CytomicSvf64; 2],
     tamer: AutoPeakTamer,
     tame_enabled: bool,
@@ -156,10 +172,13 @@ impl ChannelPreconditioner {
         total_trim_db: f32,
         tame_enabled: bool,
         pan: f32,
+        polarity_invert: bool,
+        rumble_cut: bool,
     ) -> Self {
-        let fc = f64::from(subsonic_hpf_hz.clamp(10.0, 120.0));
+        let fc = effective_hpf_hz(subsonic_hpf_hz, rumble_cut);
         Self {
             trim_gain: db_to_lin_f32(total_trim_db),
+            polarity_gain: if polarity_invert { -1.0 } else { 1.0 },
             hpf: [
                 CytomicSvf64::new(SvfMode::HighPass, sample_rate, fc, FRAC_1_SQRT_2, 0.0),
                 CytomicSvf64::new(SvfMode::HighPass, sample_rate, fc, FRAC_1_SQRT_2, 0.0),
@@ -173,7 +192,7 @@ impl ChannelPreconditioner {
     #[inline]
     pub fn process_mono_sample(&mut self, x: f32) -> f32 {
         let trimmed = x * self.trim_gain;
-        let hp = self.hpf[0].process(f64::from(trimmed)) as f32;
+        let hp = self.hpf[0].process(f64::from(trimmed)) as f32 * self.polarity_gain;
         if self.tame_enabled {
             self.tamer.process_mono(hp)
         } else {
@@ -185,8 +204,8 @@ impl ChannelPreconditioner {
     pub fn process_stereo_sample(&mut self, left: f32, right: f32) -> (f32, f32) {
         let tl = left * self.trim_gain;
         let tr = right * self.trim_gain;
-        let hl = self.hpf[0].process(f64::from(tl)) as f32;
-        let hr = self.hpf[1].process(f64::from(tr)) as f32;
+        let hl = self.hpf[0].process(f64::from(tl)) as f32 * self.polarity_gain;
+        let hr = self.hpf[1].process(f64::from(tr)) as f32 * self.polarity_gain;
         if self.tame_enabled {
             self.tamer.process_stereo(hl, hr)
         } else {
@@ -247,6 +266,8 @@ fn build_track_preconditioner(
 
     let user_trim_db = cfg.map_or(0.0, |c| c.trim_db);
     let pan = cfg.map_or(0.0, |c| c.pan);
+    let polarity_invert = cfg.is_some_and(|c| c.polarity_invert);
+    let rumble_cut = cfg.is_some_and(|c| c.rumble_cut);
     let tame_active = if analysis.is_silent {
         false
     } else {
@@ -265,6 +286,8 @@ fn build_track_preconditioner(
         applied_trim_db,
         tame_active,
         pan,
+        polarity_invert,
+        rumble_cut,
     );
     Some((cond, pan, applied_trim_db, tame_active))
 }

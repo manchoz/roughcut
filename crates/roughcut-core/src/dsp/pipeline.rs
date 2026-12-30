@@ -348,6 +348,8 @@ pub fn render_master_bus_streaming_with_progress(
         let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
         let user_trim_db = cfg.map_or(0.0, |c| c.trim_db);
         let pan = cfg.map_or(0.0, |c| c.pan);
+        let polarity_invert = cfg.is_some_and(|c| c.polarity_invert);
+        let rumble_cut = cfg.is_some_and(|c| c.rumble_cut);
         let tame_active = if is_silent {
             false
         } else {
@@ -379,6 +381,8 @@ pub fn render_master_bus_streaming_with_progress(
                 applied_trim_db,
                 tame_active,
                 pan,
+                polarity_invert,
+                rumble_cut,
             ),
             gain_l,
             gain_r,
@@ -672,6 +676,8 @@ pub(crate) fn build_active_reader_stems(
         let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
         let user_trim_db = cfg.map_or(0.0, |c| c.trim_db);
         let pan = cfg.map_or(0.0, |c| c.pan);
+        let polarity_invert = cfg.is_some_and(|c| c.polarity_invert);
+        let rumble_cut = cfg.is_some_and(|c| c.rumble_cut);
         let tame_active = if is_silent {
             false
         } else {
@@ -703,6 +709,8 @@ pub(crate) fn build_active_reader_stems(
                 applied_trim_db,
                 tame_active,
                 pan,
+                polarity_invert,
+                rumble_cut,
             ),
         });
     }

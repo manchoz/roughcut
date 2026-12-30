@@ -203,18 +203,26 @@ $$
 g_{\text{trim},i} = 10^{\left(G_{\text{auto,dB},i} + U_{\text{trim,dB},i}\right) / 20.0}, \qquad x^{(\text{trim})} _ {i,c}[n] = g_{\text{trim},i} \cdot x_{i,c}[n]
 $$
 
-### 1.3 Master Subsonic Filter (`35.0 Hz` Cytomic SVF `f64`)
+### 1.3 Master Subsonic Filter, Rumble Cut (`HPF`) & Polarity Invert (`Ø`)
 
-Applied per stem channel immediately after `TRIM` (and prior to `TAME` and non-linear stages) to remove DC offset and subsonic rumble below $35\text{ Hz}$:
+Applied per stem channel immediately after `TRIM` (and prior to `TAME` and non-linear stages) to remove DC offset, subsonic rumble, and optional low-end bleed:
 
 * **Topology:** 2nd-order Butterworth High-Pass (`CytomicSvf64::HP`)
 * **Parameters:**
 
 $$
-f_c = 35.0\text{ Hz}, \qquad Q = \frac{1}{\sqrt{2}} \approx 0.7071067811865475
+f_c = \begin{cases} \max(\mathrm{clamp}(\text{subsonic\_hpf\_hz}, 10.0, 120.0), 100.0)\text{ Hz} & \text{if Rumble Cut enabled} \\ \mathrm{clamp}(\text{subsonic\_hpf\_hz}, 10.0, 120.0)\text{ Hz} & \text{otherwise (default } 35.0\text{ Hz)} \end{cases}, \qquad Q = \frac{1}{\sqrt{2}} \approx 0.7071067811865475
 $$
 
-* **Output:** $x^{(\text{hpf})} _ {i,c}[n] = \mathrm{SVF} _ {\text{HP}, 35\text{ Hz}}\left(x^{(\text{trim})} _ {i,c}[n]\right)$
+* **Offline Output:** $x^{(\text{hpf})} _ {i,c}[n] = p_i \cdot \mathrm{SVF} _ {\text{HP}, f_c}\left(x^{(\text{trim})} _ {i,c}[n]\right)$, where $p_i = -1$ if **Polarity Invert (`Ø`)** is active (applied identically to both L and R on stereo stems), else $+1$.
+* **Live Preview Transition:** Two parallel always-running SVFs (subsonic and `100 Hz` Rumble Cut) crossfade via a `10 ms` one-pole `hpf_mix_smoother` ($m_{\text{hpf}} \in [0, 1]$), and polarity transitions via a `10 ms` one-pole `polarity_smoother` ($p_i \in [-1, +1]$). Both snap immediately on silent restart (`transport_fade == 0.0`).
+* **Post-Limiter Monitor-Only Mono Check (`MONO`):** In live preview only (never baked into offline export), immediately after the safety limiter and alongside `MON` gain:
+
+$$
+y^{(\text{mon})} _ {L/R}[n] = y^{(\text{lim})} _ {L/R}[n] + m_{\text{mono}}[n] \cdot \left(\frac{y^{(\text{lim})}_L[n] + y^{(\text{lim})}_R[n]}{2} - y^{(\text{lim})} _ {L/R}[n]\right)
+$$
+
+where $m_{\text{mono}}[n] \in [0, 1]$ is smoothed with a `15 ms` one-pole filter (`MONITOR_SMOOTH_SEC`) and snapped on silent restart.
 
 ### 1.4 Auto-Peak Tamer (`TAME`)
 
