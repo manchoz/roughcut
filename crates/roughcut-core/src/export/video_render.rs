@@ -123,11 +123,16 @@ struct VideoLayout {
     title_y: f32,
     subtitle_y: f32,
     footer_y: f32,
-    tc_x: f32,
-    dot_x: f32,
     meter_segs: usize,
     badge_h: f32,
-    font_scale: f32,
+    badge_w: f32,
+    badge_font_px: f32,
+    pill_font_px: f32,
+    hud_meta_px: f32,
+    sub_font_px: f32,
+    title_font_px: f32,
+    subtitle_font_px: f32,
+    footer_font_px: f32,
 }
 
 impl VideoLayout {
@@ -136,48 +141,8 @@ impl VideoLayout {
         let h = height as f32;
         match aspect {
             VideoAspect::Vertical9x16 => {
-                // Respect 9:16 social safe zones: top ~12%, bottom ~18%, right ~12%.
-                let s = w / 1080.0;
-                let pad_l = 54.0 * s;
-                let pad_r = 128.0 * s;
-                let content_w = w - pad_l - pad_r;
-                let hud_y = 230.0 * s;
-                let sub_y = 312.0 * s;
-                let stage_y = 352.0 * s;
-                let stage_h = 840.0 * s;
-                let wave_y = 1222.0 * s;
-                let wave_h = 126.0 * s;
-                Self {
-                    w,
-                    h,
-                    scale: s,
-                    pad_l,
-                    pad_r,
-                    hud_y,
-                    sub_y,
-                    stage: BoxRect {
-                        x: pad_l,
-                        y: stage_y,
-                        w: content_w,
-                        h: stage_h,
-                    },
-                    wave: BoxRect {
-                        x: pad_l,
-                        y: wave_y,
-                        w: content_w,
-                        h: wave_h,
-                    },
-                    title_y: 1378.0 * s,
-                    subtitle_y: 1428.0 * s,
-                    footer_y: 1482.0 * s,
-                    tc_x: w - pad_r - 220.0 * s,
-                    dot_x: w - pad_r - 242.0 * s,
-                    meter_segs: 22,
-                    badge_h: 54.0 * s,
-                    font_scale: s,
-                }
-            }
-            VideoAspect::Square1x1 => {
+                // Symmetric horizontal margins keep all visuals centered; tall stage fills 9:16 frame
+                // with smartphone-readable typography.
                 let s = w / 1080.0;
                 let pad = 48.0 * s;
                 let content_w = w - pad * 2.0;
@@ -187,33 +152,38 @@ impl VideoLayout {
                     scale: s,
                     pad_l: pad,
                     pad_r: pad,
-                    hud_y: 36.0 * s,
-                    sub_y: 108.0 * s,
+                    hud_y: 136.0 * s,
+                    sub_y: 232.0 * s,
                     stage: BoxRect {
                         x: pad,
-                        y: 142.0 * s,
+                        y: 280.0 * s,
                         w: content_w,
-                        h: 642.0 * s,
+                        h: 1150.0 * s,
                     },
                     wave: BoxRect {
                         x: pad,
-                        y: 806.0 * s,
+                        y: 1460.0 * s,
                         w: content_w,
-                        h: 104.0 * s,
+                        h: 158.0 * s,
                     },
-                    title_y: 930.0 * s,
-                    subtitle_y: 974.0 * s,
-                    footer_y: 1022.0 * s,
-                    tc_x: w - pad - 220.0 * s,
-                    dot_x: w - pad - 242.0 * s,
-                    meter_segs: 18,
-                    badge_h: 50.0 * s,
-                    font_scale: s,
+                    title_y: 1652.0 * s,
+                    subtitle_y: 1716.0 * s,
+                    footer_y: 1776.0 * s,
+                    meter_segs: 24,
+                    badge_h: 68.0 * s,
+                    badge_w: 150.0 * s,
+                    badge_font_px: 42.0 * s,
+                    pill_font_px: 34.0 * s,
+                    hud_meta_px: 28.0 * s,
+                    sub_font_px: 26.0 * s,
+                    title_font_px: 44.0 * s,
+                    subtitle_font_px: 26.0 * s,
+                    footer_font_px: 22.0 * s,
                 }
             }
-            VideoAspect::Landscape16x9 => {
-                let s = h / 1080.0;
-                let pad = 64.0 * s;
+            VideoAspect::Square1x1 => {
+                let s = w / 1080.0;
+                let pad = 44.0 * s;
                 let content_w = w - pad * 2.0;
                 Self {
                     w,
@@ -221,28 +191,72 @@ impl VideoLayout {
                     scale: s,
                     pad_l: pad,
                     pad_r: pad,
-                    hud_y: 36.0 * s,
-                    sub_y: 108.0 * s,
+                    hud_y: 30.0 * s,
+                    sub_y: 104.0 * s,
                     stage: BoxRect {
                         x: pad,
-                        y: 142.0 * s,
+                        y: 144.0 * s,
                         w: content_w,
-                        h: 650.0 * s,
+                        h: 636.0 * s,
                     },
                     wave: BoxRect {
                         x: pad,
-                        y: 814.0 * s,
+                        y: 802.0 * s,
                         w: content_w,
-                        h: 104.0 * s,
+                        h: 108.0 * s,
                     },
-                    title_y: 938.0 * s,
+                    title_y: 928.0 * s,
+                    subtitle_y: 978.0 * s,
+                    footer_y: 1024.0 * s,
+                    meter_segs: 18,
+                    badge_h: 58.0 * s,
+                    badge_w: 132.0 * s,
+                    badge_font_px: 36.0 * s,
+                    pill_font_px: 30.0 * s,
+                    hud_meta_px: 25.0 * s,
+                    sub_font_px: 23.0 * s,
+                    title_font_px: 38.0 * s,
+                    subtitle_font_px: 23.0 * s,
+                    footer_font_px: 20.0 * s,
+                }
+            }
+            VideoAspect::Landscape16x9 => {
+                let s = h / 1080.0;
+                let pad = 56.0 * s;
+                let content_w = w - pad * 2.0;
+                Self {
+                    w,
+                    h,
+                    scale: s,
+                    pad_l: pad,
+                    pad_r: pad,
+                    hud_y: 30.0 * s,
+                    sub_y: 104.0 * s,
+                    stage: BoxRect {
+                        x: pad,
+                        y: 144.0 * s,
+                        w: content_w,
+                        h: 644.0 * s,
+                    },
+                    wave: BoxRect {
+                        x: pad,
+                        y: 810.0 * s,
+                        w: content_w,
+                        h: 106.0 * s,
+                    },
+                    title_y: 934.0 * s,
                     subtitle_y: 984.0 * s,
                     footer_y: 1026.0 * s,
-                    tc_x: w - pad - 220.0 * s,
-                    dot_x: w - pad - 242.0 * s,
                     meter_segs: 18,
-                    badge_h: 50.0 * s,
-                    font_scale: s,
+                    badge_h: 58.0 * s,
+                    badge_w: 132.0 * s,
+                    badge_font_px: 36.0 * s,
+                    pill_font_px: 30.0 * s,
+                    hud_meta_px: 25.0 * s,
+                    sub_font_px: 23.0 * s,
+                    title_font_px: 40.0 * s,
+                    subtitle_font_px: 24.0 * s,
+                    footer_font_px: 20.0 * s,
                 }
             }
         }
@@ -395,24 +409,31 @@ impl VideoRenderer {
         let cur_sec = fi as f32 / self.fps as f32;
         let tot_sec = self.total_frames as f32 / self.fps as f32;
         let tc = format!("{} / {}", fmt_tc(cur_sec), fmt_tc(tot_sec));
+        let right_edge = self.layout.w - self.layout.pad_r;
+        let tc_px = self.layout.sub_font_px;
+        let tc_w = self
+            .font
+            .as_ref()
+            .map_or(220.0 * s, |font| measure_text_width(font, &tc, tc_px));
+        let tc_x = right_edge - tc_w;
         if let Some(font) = &self.font {
             draw_text(
                 &mut pm,
                 font,
                 &tc,
-                self.layout.tc_x,
+                tc_x,
                 self.layout.sub_y,
-                21.0 * self.layout.font_scale,
+                tc_px,
                 Rgba::hex(0xD8, 0xDE, 0xE9, 0xFF),
             );
         }
         let blink_on = (fi / (self.fps as usize / 2).max(1)) % 2 == 0;
-        let dot_sz = 10.0 * s;
+        let dot_sz = 12.0 * s;
         fill_rect(
             &mut pm,
             BoxRect {
-                x: self.layout.dot_x,
-                y: self.layout.sub_y + 6.0 * s,
+                x: tc_x - dot_sz - 12.0 * s,
+                y: self.layout.sub_y + (tc_px - dot_sz) * 0.55,
                 w: dot_sz,
                 h: dot_sz,
             },
@@ -458,7 +479,6 @@ fn build_base_pixmap(
     let h = layout.h.round().max(1.0) as u32;
     let mut pm = Pixmap::new(w, h)?;
     let s = layout.scale;
-    let fs = layout.font_scale;
 
     // 1. Matte industrial dark chassis (#111216).
     pm.fill(Color::from_rgba8(0x11, 0x12, 0x16, 0xFF));
@@ -536,7 +556,7 @@ fn build_base_pixmap(
     draw_corner_brackets(&mut pm, st, 22.0 * s, 3.0 * s, Rgba::new(accent, 0xCC));
 
     // 3. Top HUD: R/C badge + Flavor/Mode pill + LUFS/TP telemetry (omitted in RAW).
-    let badge_w = 122.0 * s;
+    let badge_w = layout.badge_w;
     let bh = layout.badge_h;
     fill_rect(
         &mut pm,
@@ -561,14 +581,18 @@ fn build_base_pixmap(
     );
     draw_line(
         &mut pm,
-        (layout.pad_l + 52.0 * s, layout.hud_y + bh * 0.78),
-        (layout.pad_l + 70.0 * s, layout.hud_y + bh * 0.22),
-        4.0 * s,
+        (layout.pad_l + badge_w * 0.42, layout.hud_y + bh * 0.78),
+        (layout.pad_l + badge_w * 0.58, layout.hud_y + bh * 0.22),
+        4.5 * s,
         Rgba::new(accent, 0xFF),
     );
 
     let pill_x = layout.pad_l + badge_w + 18.0 * s;
-    let pill_w = ((meta.badge_label.chars().count() as f32 * 19.0) + 64.0) * s;
+    let pill_text_w = font.map_or(
+        meta.badge_label.chars().count() as f32 * layout.pill_font_px * 0.62,
+        |f| measure_text_width(f, &meta.badge_label, layout.pill_font_px),
+    );
+    let pill_w = pill_text_w + 68.0 * s;
     fill_rect(
         &mut pm,
         BoxRect {
@@ -590,81 +614,90 @@ fn build_base_pixmap(
         Rgba::new(accent, 0xFF),
         2.5 * s,
     );
+    let dot_sz = 12.0 * s;
     fill_rect(
         &mut pm,
         BoxRect {
-            x: pill_x + 16.0 * s,
-            y: layout.hud_y + (bh - 12.0 * s) * 0.5,
-            w: 12.0 * s,
-            h: 12.0 * s,
+            x: pill_x + 18.0 * s,
+            y: layout.hud_y + (bh - dot_sz) * 0.5,
+            w: dot_sz,
+            h: dot_sz,
         },
         Rgba::new(accent, 0xFF),
     );
 
     if let Some(font) = font {
+        let rc_y = layout.hud_y + (bh - layout.badge_font_px) * 0.42;
         draw_text(
             &mut pm,
             font,
             "R",
-            layout.pad_l + 20.0 * s,
-            layout.hud_y + bh * 0.18,
-            34.0 * fs,
+            layout.pad_l + badge_w * 0.16,
+            rc_y,
+            layout.badge_font_px,
             Rgba::hex(0xF0, 0xF2, 0xF6, 0xFF),
         );
         draw_text(
             &mut pm,
             font,
             "C",
-            layout.pad_l + 78.0 * s,
-            layout.hud_y + bh * 0.18,
-            34.0 * fs,
+            layout.pad_l + badge_w * 0.65,
+            rc_y,
+            layout.badge_font_px,
             Rgba::hex(0xF0, 0xF2, 0xF6, 0xFF),
         );
         draw_text(
             &mut pm,
             font,
             &meta.badge_label,
-            pill_x + 40.0 * s,
-            layout.hud_y + bh * 0.22,
-            28.0 * fs,
+            pill_x + 44.0 * s,
+            layout.hud_y + (bh - layout.pill_font_px) * 0.42,
+            layout.pill_font_px,
             Rgba::hex(0xF6, 0xF7, 0xFA, 0xFF),
         );
 
         // LUFS & TP telemetry readout (omitted when target_lufs/true_peak_dbtp are None, i.e. RAW).
         let right_edge = layout.w - layout.pad_r;
+        let meta_px = layout.hud_meta_px;
         if let Some(lufs) = meta.target_lufs {
             let lufs_txt = format!("INT {lufs:.1} LUFS");
+            let lufs_w = measure_text_width(font, &lufs_txt, meta_px);
             draw_text(
                 &mut pm,
                 font,
                 &lufs_txt,
-                right_edge - 210.0 * s,
+                right_edge - lufs_w,
                 layout.hud_y + 2.0 * s,
-                22.0 * fs,
+                meta_px,
                 Rgba::hex(0xC8, 0xCE, 0xDB, 0xFF),
             );
         }
         if let Some(tp) = meta.true_peak_dbtp {
             let tp_txt = format!("TP  {tp:.1} dBTP");
+            let tp_w = measure_text_width(font, &tp_txt, meta_px);
             draw_text(
                 &mut pm,
                 font,
                 &tp_txt,
-                right_edge - 210.0 * s,
-                layout.hud_y + 28.0 * s,
-                22.0 * fs,
+                right_edge - tp_w,
+                layout.hud_y + meta_px + 6.0 * s,
+                meta_px,
                 Rgba::hex(0x84, 0x8C, 0x9E, 0xFF),
             );
         }
 
-        // Mode subtitle strip above scope.
+        // Mode subtitle strip above scope (truncated so it never collides with live timecode).
+        let tc_reserve = measure_text_width(font, "00:00.00 / 00:00.00", layout.sub_font_px) + 48.0 * s;
+        let sub_avail_w = (layout.stage.w - tc_reserve).max(160.0 * s);
+        let max_mode_chars = (sub_avail_w / (layout.sub_font_px * 0.62)).floor() as usize;
+        let mode_disp = truncate_ellipsis(style.subtitle(), max_mode_chars.max(12));
         draw_text(
             &mut pm,
             font,
-            style.subtitle(),
-            layout.pad_l + 4.0 * s,
+            &mode_disp,
+            layout.pad_l + 2.0 * s,
             layout.sub_y,
-            20.0 * fs,
+            layout.sub_font_px,
             Rgba::new(accent, 0xDD),
         );
     }
@@ -679,46 +712,46 @@ fn build_base_pixmap(
     );
 
     if let Some(font) = font {
-        let max_title_chars = ((layout.stage.w / (19.0 * fs)).floor() as usize).max(16);
+        let max_title_chars = ((layout.stage.w / (layout.title_font_px * 0.62)).floor() as usize).max(14);
         let title_disp = truncate_ellipsis(&meta.title.to_uppercase(), max_title_chars);
         draw_text(
             &mut pm,
             font,
             &title_disp,
-            layout.pad_l + 4.0 * s,
+            layout.pad_l + 2.0 * s,
             layout.title_y,
-            32.0 * fs,
+            layout.title_font_px,
             Rgba::hex(0xF4, 0xF6, 0xFA, 0xFF),
         );
-        let max_sub_chars = ((layout.stage.w / (13.0 * fs)).floor() as usize).max(20);
+        let max_sub_chars = ((layout.stage.w / (layout.subtitle_font_px * 0.62)).floor() as usize).max(18);
         let sub_disp = truncate_ellipsis(&meta.subtitle.to_uppercase(), max_sub_chars);
         draw_text(
             &mut pm,
             font,
             &sub_disp,
-            layout.pad_l + 4.0 * s,
+            layout.pad_l + 2.0 * s,
             layout.subtitle_y,
-            20.0 * fs,
+            layout.subtitle_font_px,
             Rgba::hex(0x8A, 0x92, 0xA4, 0xFF),
         );
         draw_text(
             &mut pm,
             font,
             "SIGNAL // TELEMETRY",
-            layout.pad_l + 4.0 * s,
+            layout.pad_l + 2.0 * s,
             layout.footer_y,
-            17.0 * fs,
+            layout.footer_font_px,
             Rgba::hex(0x55, 0x5D, 0x6E, 0xFF),
         );
         let right_edge = layout.w - layout.pad_r;
-        let spec_w = meta.footer_spec.chars().count() as f32 * 10.5 * fs;
+        let spec_w = measure_text_width(font, &meta.footer_spec, layout.footer_font_px);
         draw_text(
             &mut pm,
             font,
             &meta.footer_spec,
-            (right_edge - spec_w).max(layout.pad_l + 240.0 * s),
+            (right_edge - spec_w).max(layout.pad_l + 260.0 * s),
             layout.footer_y,
-            17.0 * fs,
+            layout.footer_font_px,
             Rgba::hex(0x55, 0x5D, 0x6E, 0xFF),
         );
     }
@@ -1492,6 +1525,22 @@ fn draw_corner_brackets(pm: &mut Pixmap, b: BoxRect, len: f32, t: f32, col: Rgba
     for r in rects {
         fill_rect(pm, r, col);
     }
+}
+
+fn measure_text_width(font: &FontRef<'_>, text: &str, px: f32) -> f32 {
+    let scale = PxScale::from(px.max(6.0));
+    let scaled = font.as_scaled(scale);
+    let mut width = 0.0_f32;
+    let mut prev_id = None;
+    for ch in text.chars() {
+        let gid = font.glyph_id(ch);
+        if let Some(prev) = prev_id {
+            width += scaled.kern(prev, gid);
+        }
+        prev_id = Some(gid);
+        width += scaled.h_advance(gid);
+    }
+    width
 }
 
 fn draw_text(
