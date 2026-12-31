@@ -10,7 +10,7 @@ Read during `/code-review` (Standards axis) and whenever modifying the correspon
 - **Branch-per-issue hygiene:** Work on a dedicated feature branch (e.g. `feat/issue-<n>-<slug>`) rather than accumulating unrelated edits (`TODO.md`, steering docs) in the same diff as a ticket.
 - **Closed domain sets:** Model closed string enumerations (e.g. alignment strategies, codecs, bypass modes) as Rust `enum`s rather than raw `String`s compared with `==`.
 - **Precision policy:** Audio sample buffers are `f32`; all IIR/SVF filter state registers (`s1`, `s2`), DC blockers, and envelope accumulators MUST use `f64` with subnormal flushing (`|s| < 1e-30 -> 0.0`).
-- **Zero temp files:** Ingest (`.tp7/`, `.mka`, `.wv`, `.wav`) and export pipelines MUST stream/demux in memory without writing temporary `.wav` files to disk.
+- **Zero temp files:** Ingest (`.tp7/`, `.mka`, `.wv`, `.wav`) and audio export pipelines MUST stream/demux in memory without writing temporary `.wav` files to disk. Exception: offline **MP4** clip export (`export/mp4.rs`) passes its finalized stereo clip slice via an RAII-guarded temp `.wav` alongside `pipe:0` raw RGBA video per [ADR-0003](docs/adr/0003-mp4-video-export-architecture.md).
 - **Error size on Windows MSVC:** Keep `ConfigError` / `ExportError` variants below MSVC's 128-byte `clippy::result_large_err` limit (box large external errors like `Box<toml::de::Error>`).
 
 ---
