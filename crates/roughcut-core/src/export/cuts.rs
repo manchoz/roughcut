@@ -198,6 +198,19 @@ pub fn resolve_cuts(
     Ok(resolved)
 }
 
+fn validate_cuts_for_video(
+    formats: &[ExportFormat],
+    config: &ResolvedConfig,
+    resolved_cuts: &[ResolvedCut],
+) -> Result<(), ExportError> {
+    if formats.contains(&ExportFormat::Mp4) && !config.export.video.allow_long_video {
+        for cut in resolved_cuts {
+            mp4::validate_video_duration(cut.end_sec - cut.start_sec, false)?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs single-pass multi-Cut export over an in-memory [`MultitrackSession`].
 ///
 /// Matches [`export_cuts_from_reader_with_analysis`] bit-for-bit.
@@ -218,12 +231,7 @@ pub fn export_cuts_streaming_with_analysis(
         .unwrap_or(session.metadata.num_frames);
     let sr = session.metadata.sample_rate;
     let resolved_cuts = resolve_cuts(cuts, sr, total_frames)?;
-    if formats.contains(&ExportFormat::Mp4) && !config.export.video.allow_long_video {
-        for cut in &resolved_cuts {
-            let dur_sec = cut.end_sec - cut.start_sec;
-            mp4::validate_video_duration(dur_sec, false)?;
-        }
-    }
+    validate_cuts_for_video(&formats, config, &resolved_cuts)?;
     let ranges: Vec<FrameRange> = resolved_cuts.iter().map(|c| c.frames).collect();
 
     let ctx = ExportSessionContext::from_session(session);
@@ -298,12 +306,7 @@ pub fn export_cuts_from_reader_with_analysis(
     let ctx = ExportSessionContext::from_probe(reader.probe());
     let sr = ctx.metadata.sample_rate;
     let resolved_cuts = resolve_cuts(cuts, sr, ctx.metadata.num_frames)?;
-    if formats.contains(&ExportFormat::Mp4) && !config.export.video.allow_long_video {
-        for cut in &resolved_cuts {
-            let dur_sec = cut.end_sec - cut.start_sec;
-            mp4::validate_video_duration(dur_sec, false)?;
-        }
-    }
+    validate_cuts_for_video(&formats, config, &resolved_cuts)?;
     let ranges: Vec<FrameRange> = resolved_cuts.iter().map(|c| c.frames).collect();
 
     let base_out_dir = resolve_output_dir(&ctx.source_path, &config.export)?;

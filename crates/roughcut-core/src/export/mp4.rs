@@ -28,6 +28,8 @@ const DEFAULT_AUDIO_BITRATE_KBPS: u32 = 192;
 const MID_AUDIO_BITRATE_KBPS: u32 = 128;
 const MIN_AUDIO_BITRATE_KBPS: u32 = 96;
 const MIN_VIDEO_BITRATE_KBPS: u32 = 350;
+const HIGH_VIDEO_THRESHOLD_KBPS: u32 = 1500;
+const MID_AUDIO_HEADROOM_KBPS: u32 = 200;
 const DOWNSCALE_720P_THRESHOLD_KBPS: u32 = 900;
 const MUX_OVERHEAD_FACTOR: f64 = 0.94;
 const RENDER_BATCH_FRAMES: usize = 16;
@@ -107,9 +109,10 @@ pub fn compute_video_budget(
         });
     }
 
-    let audio_kbps = if total_kbps >= 1500 + DEFAULT_AUDIO_BITRATE_KBPS {
+    let audio_kbps = if total_kbps >= HIGH_VIDEO_THRESHOLD_KBPS + DEFAULT_AUDIO_BITRATE_KBPS {
         DEFAULT_AUDIO_BITRATE_KBPS
-    } else if total_kbps >= MIN_VIDEO_BITRATE_KBPS + MID_AUDIO_BITRATE_KBPS + 200 {
+    } else if total_kbps >= MIN_VIDEO_BITRATE_KBPS + MID_AUDIO_BITRATE_KBPS + MID_AUDIO_HEADROOM_KBPS
+    {
         MID_AUDIO_BITRATE_KBPS
     } else {
         MIN_AUDIO_BITRATE_KBPS
@@ -124,7 +127,7 @@ pub fn compute_video_budget(
     };
 
     let capped_video = video_kbps.min(DEFAULT_VIDEO_MAXRATE_KBPS);
-    let maxrate_kbps = video_kbps;
+    let maxrate_kbps = capped_video;
     let bufsize_kbps = maxrate_kbps.saturating_mul(2);
 
     Ok(VideoBitrateBudget {
@@ -276,6 +279,17 @@ pub(crate) fn write_mp4(
     tag_mp4(params.path, params.meta, params.cover_png)?;
 
     let bytes_written = fs::metadata(params.path)?.len();
+    if let Some(cap_mb) = params.max_size_mb {
+        let cap_bytes = (f64::from(cap_mb) * 1_000_000.0).floor() as u64;
+        if bytes_written > cap_bytes {
+            let _ = fs::remove_file(params.path);
+            return Err(ExportError::MaxSizeTooSmall {
+                max_size_mb: cap_mb,
+                duration_sec,
+                required_min_kbps: MIN_VIDEO_BITRATE_KBPS + MIN_AUDIO_BITRATE_KBPS,
+            });
+        }
+    }
     Ok((bytes_written, budget.video_kbps + budget.audio_kbps))
 }
 
@@ -284,6 +298,7 @@ fn encoder_fallback_chain() -> &'static [(&'static str, &'static str)] {
     {
         &[
             ("h264_videotoolbox", "aac_at"),
+            ("h264_videotoolbox", "aac"),
             ("libx264", "aac"),
             ("libopenh264", "aac"),
         ]
@@ -432,6 +447,15 @@ fn run_ffmpeg_mp4_pipe(job: &FfmpegMp4Job<'_>) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("failed to spawn ffmpeg ({}): {e}", job.ffmpeg.display()))?;
 
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        })
+    });
+
     let mut write_err: Option<String> = None;
     if let Some(mut stdin) = child.stdin.take() {
         let total = job.renderer.total_frames();
@@ -447,14 +471,17 @@ fn run_ffmpeg_mp4_pipe(job: &FfmpegMp4Job<'_>) -> Result<(), String> {
         }
     }
 
-    let output = child
-        .wait_with_output()
+    let status = child
+        .wait()
         .map_err(|e| format!("failed waiting for ffmpeg: {e}"))?;
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(if stderr.is_empty() {
-            write_err.unwrap_or_else(|| format!("ffmpeg exited with status {}", output.status))
+            write_err.unwrap_or_else(|| format!("ffmpeg exited with status {status}"))
         } else {
             format!("ffmpeg ({}/{}) failed: {stderr}", job.vcodec, job.acodec)
         });
