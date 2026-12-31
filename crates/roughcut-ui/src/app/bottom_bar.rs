@@ -243,10 +243,11 @@ impl RoughCutApp {
                                         }
 
                                         let mp4_tip = if !self.ffmpeg_available {
-                                            "MP4 clip export requires ffmpeg (install via brew install ffmpeg or apt install ffmpeg). Right-click for clip settings.".to_owned()
+                                            format!("{MP4_MISSING_FFMPEG_MSG} Right-click for clip settings.")
                                         } else if let Some(dur) = mp4_duration_over {
                                             format!(
-                                                "MP4 clip is {dur:.1} s (limit 90 s). Select a <= 90 s Loop/Cut. Right-click or click gear for settings."
+                                                "{} Right-click or click gear for settings.",
+                                                mp4_duration_limit_msg(dur)
                                             )
                                         } else if mp4_active {
                                             format!(
@@ -258,21 +259,20 @@ impl RoughCutApp {
                                         } else {
                                             "Audio-reactive MP4 clip (-1.5 dBTP if lossy-only). Right-click for settings.".to_owned()
                                         };
-                                        let (rect, toggle_clicked, gear_clicked, right_clicked) =
-                                            draw_mp4_format_pill(
-                                                ui,
-                                                Mp4PillProps {
-                                                    active: mp4_active,
-                                                    accent,
-                                                    width: MP4_PILL_WIDTH,
-                                                    popover_open: self.mp4_popover_open,
-                                                    ffmpeg_available: self.ffmpeg_available,
-                                                    duration_over: mp4_duration_over.is_some(),
-                                                    tooltip: &mp4_tip,
-                                                },
-                                            );
-                                        mp4_rect_opt = Some(rect);
-                                        if toggle_clicked {
+                                        let outcome = draw_mp4_format_pill(
+                                            ui,
+                                            Mp4PillProps {
+                                                active: mp4_active,
+                                                accent,
+                                                width: MP4_PILL_WIDTH,
+                                                popover_open: self.mp4_popover_open,
+                                                ffmpeg_available: self.ffmpeg_available,
+                                                duration_over: mp4_duration_over.is_some(),
+                                                tooltip: &mp4_tip,
+                                            },
+                                        );
+                                        mp4_rect_opt = Some(outcome.rect);
+                                        if outcome.toggle_clicked {
                                             self.state.toggle_export_format(ExportFormat::Mp4);
                                             formats_changed = true;
                                             if !self
@@ -284,8 +284,13 @@ impl RoughCutApp {
                                                 self.mp4_popover_open = false;
                                             }
                                         }
-                                        if gear_clicked || right_clicked {
+                                        if outcome.gear_clicked || outcome.right_clicked {
                                             self.mp4_popover_open = !self.mp4_popover_open;
+                                            if self.mp4_popover_open && !self.ffmpeg_available {
+                                                self.ffmpeg_available =
+                                                    roughcut_core::export::find_ffmpeg_executable()
+                                                        .is_some();
+                                            }
                                         }
                                     },
                                 );
@@ -764,10 +769,14 @@ struct Mp4PillProps<'a> {
     tooltip: &'a str,
 }
 
-fn draw_mp4_format_pill(
-    ui: &mut egui::Ui,
-    props: Mp4PillProps<'_>,
-) -> (egui::Rect, bool, bool, bool) {
+struct Mp4PillOutcome {
+    rect: egui::Rect,
+    toggle_clicked: bool,
+    gear_clicked: bool,
+    right_clicked: bool,
+}
+
+fn draw_mp4_format_pill(ui: &mut egui::Ui, props: Mp4PillProps<'_>) -> Mp4PillOutcome {
     let Mp4PillProps {
         active,
         accent,
@@ -779,8 +788,10 @@ fn draw_mp4_format_pill(
     } = props;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
     let gear_w = if active { 14.0 } else { 0.0 };
-    let toggle_rect = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - gear_w, rect.bottom()));
-    let gear_rect = egui::Rect::from_min_max(egui::pos2(rect.right() - gear_w, rect.top()), rect.max);
+    let toggle_rect =
+        egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - gear_w, rect.bottom()));
+    let gear_rect =
+        egui::Rect::from_min_max(egui::pos2(rect.right() - gear_w, rect.top()), rect.max);
 
     let toggle_resp = ui
         .interact(toggle_rect, ui.id().with("mp4_pill_toggle"), egui::Sense::click())
@@ -792,34 +803,8 @@ fn draw_mp4_format_pill(
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let any_hovered = toggle_resp.hovered() || gear_resp.as_ref().is_some_and(egui::Response::hovered);
-        let fill = if active {
-            blend_color(egui::Color32::from_rgb(0x1D, 0x20, 0x25), accent, 0.14)
-        } else if any_hovered {
-            egui::Color32::from_rgb(0x1A, 0x1D, 0x22)
-        } else {
-            egui::Color32::from_rgb(0x13, 0x15, 0x19)
-        };
-        let inner_border = if active || popover_open {
-            blend_color(BORDER_SUBTLE, accent, 0.72)
-        } else if any_hovered {
-            TEXT_MUTED
-        } else {
-            with_alpha(BORDER_SUBTLE, 110)
-        };
-
-        painter.rect(
-            rect,
-            egui::Rounding::same(2.5),
-            fill,
-            egui::Stroke::new(1.0_f32, BORDER_DARK),
-        );
-        painter.rect_stroke(
-            rect.shrink(1.0),
-            egui::Rounding::same(1.8),
-            egui::Stroke::new(0.9_f32, inner_border),
-        );
-
+        let any_hovered =
+            toggle_resp.hovered() || gear_resp.as_ref().is_some_and(egui::Response::hovered);
         let led_color = if !active {
             egui::Color32::from_rgb(0x28, 0x2B, 0x32)
         } else if !ffmpeg_available {
@@ -829,23 +814,17 @@ fn draw_mp4_format_pill(
         } else {
             accent
         };
-        let led_rect = egui::Rect::from_center_size(
-            egui::pos2(toggle_rect.center().x, rect.top() + 3.2),
-            egui::vec2(14.0, 2.0),
-        );
-        painter.rect_filled(led_rect, egui::Rounding::same(1.0), led_color);
-
-        painter.text(
-            egui::pos2(toggle_rect.center().x, rect.center().y + 1.5),
-            egui::Align2::CENTER_CENTER,
-            "MP4",
-            egui::FontId::new(9.0, egui::FontFamily::Proportional),
-            if active {
-                TEXT_PRIMARY
-            } else if toggle_resp.hovered() {
-                TEXT_ENGRAVED
-            } else {
-                TEXT_MUTED
+        paint_format_pill_chrome(
+            painter,
+            FormatPillChrome {
+                rect,
+                label_rect: toggle_rect,
+                label: "MP4",
+                active,
+                hovered: any_hovered,
+                border_active: active || popover_open,
+                led_color,
+                accent,
             },
         );
 
@@ -888,7 +867,12 @@ fn draw_mp4_format_pill(
     let gear_clicked = gear_resp.as_ref().is_some_and(egui::Response::clicked);
     let right_clicked = toggle_resp.secondary_clicked()
         || gear_resp.as_ref().is_some_and(egui::Response::secondary_clicked);
-    (rect, toggle_resp.clicked(), gear_clicked, right_clicked)
+    Mp4PillOutcome {
+        rect,
+        toggle_clicked: toggle_resp.clicked(),
+        gear_clicked,
+        right_clicked,
+    }
 }
 
 impl RoughCutApp {
@@ -901,20 +885,25 @@ impl RoughCutApp {
     ) {
         use roughcut_core::config::{VideoAspect, VideoFps, VideoStyle};
 
+        const STYLE_ROWS: [[(VideoStyle, &str); 3]; 2] = [
+            [
+                (VideoStyle::Auto, "Auto"),
+                (VideoStyle::Ribbon, "Ribbon"),
+                (VideoStyle::Crt, "CRT"),
+            ],
+            [
+                (VideoStyle::Terrain, "Terrain"),
+                (VideoStyle::Goniometer, "Goniometer"),
+                (VideoStyle::Mirror, "Mirror"),
+            ],
+        ];
         let popover_w = 276.0_f32;
-        let est_h = if !self.ffmpeg_available || duration_over.is_some() {
-            168.0
-        } else {
-            132.0
-        };
-        let pos = egui::pos2(
-            (anchor_rect.right() - popover_w).max(8.0),
-            (anchor_rect.top() - est_h - 6.0).max(8.0),
-        );
+        let anchor_pos = egui::pos2(anchor_rect.right().max(popover_w + 8.0), anchor_rect.top() - 6.0);
 
         let area_resp = egui::Area::new(egui::Id::new("mp4_settings_popover"))
             .order(egui::Order::Foreground)
-            .fixed_pos(pos)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(anchor_pos)
             .show(ctx, |ui| {
                 egui::Frame::none()
                     .fill(BG_PANEL)
@@ -973,40 +962,23 @@ impl RoughCutApp {
                             );
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                                ui.horizontal(|ui| {
-                                    for (style, label) in [
-                                        (VideoStyle::Auto, "Auto"),
-                                        (VideoStyle::Ribbon, "Ribbon"),
-                                        (VideoStyle::Crt, "CRT"),
-                                    ] {
-                                        let selected =
-                                            self.state.export_config.video.style == style;
-                                        if draw_popover_option(ui, label, selected, accent, false)
+                                for row in &STYLE_ROWS {
+                                    ui.horizontal(|ui| {
+                                        for &(style, label) in row {
+                                            let selected =
+                                                self.state.export_config.video.style == style;
+                                            if draw_popover_option(
+                                                ui, label, selected, accent, false,
+                                            )
                                             .clicked()
-                                            && !selected
-                                        {
-                                            self.state.export_config.video.style = style;
-                                            changed = true;
+                                                && !selected
+                                            {
+                                                self.state.export_config.video.style = style;
+                                                changed = true;
+                                            }
                                         }
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    for (style, label) in [
-                                        (VideoStyle::Terrain, "Terrain"),
-                                        (VideoStyle::Goniometer, "Goniometer"),
-                                        (VideoStyle::Mirror, "Mirror"),
-                                    ] {
-                                        let selected =
-                                            self.state.export_config.video.style == style;
-                                        if draw_popover_option(ui, label, selected, accent, false)
-                                            .clicked()
-                                            && !selected
-                                        {
-                                            self.state.export_config.video.style = style;
-                                            changed = true;
-                                        }
-                                    }
-                                });
+                                    });
+                                }
                             });
                         });
 
@@ -1047,19 +1019,15 @@ impl RoughCutApp {
                             ui.add_space(2.0);
                             if !self.ffmpeg_available {
                                 ui.label(
-                                    egui::RichText::new(
-                                        "ffmpeg not found. Install ffmpeg to export MP4.",
-                                    )
-                                    .size(9.5)
-                                    .color(CLIP_RED),
+                                    egui::RichText::new(MP4_MISSING_FFMPEG_MSG)
+                                        .size(9.5)
+                                        .color(CLIP_RED),
                                 );
                             } else if let Some(dur) = duration_over {
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "Scope is {dur:.0} s (> 90 s). Select a <= 90 s Loop or Cut."
-                                    ))
-                                    .size(9.5)
-                                    .color(AMBER_LED),
+                                    egui::RichText::new(mp4_duration_limit_msg(dur))
+                                        .size(9.5)
+                                        .color(AMBER_LED),
                                 );
                             }
                         }

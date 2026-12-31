@@ -694,19 +694,13 @@ impl RoughCutApp {
         };
 
         if resolved.export.formats.contains(&ExportFormat::Mp4) {
-            let ffmpeg_ok = self.ffmpeg_available
-                && roughcut_core::export::find_ffmpeg_executable().is_some();
-            if !ffmpeg_ok {
-                let err = "ffmpeg is required for MP4 export. Install ffmpeg (e.g. brew install ffmpeg or apt install ffmpeg).".to_owned();
-                self.state.export_state = ExportUiState::Failed(err.clone());
-                self.state.status_toast = Some((err, true));
-                return;
+            if !self.ffmpeg_available {
+                self.ffmpeg_available = roughcut_core::export::find_ffmpeg_executable().is_some();
             }
-            if let Some(dur) = self.state.mp4_scope_duration_exceeds_limit() {
-                let limit = roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC;
-                let err = format!(
-                    "MP4 clip is {dur:.1} s (limit {limit:.0} s). Select a <= {limit:.0} s Loop or Cut, or set export.video.allow_long_video = true."
-                );
+            if let Err(err) = mp4_export_guard(
+                self.ffmpeg_available,
+                self.state.mp4_scope_duration_exceeds_limit(),
+            ) {
                 self.state.export_state = ExportUiState::Failed(err.clone());
                 self.state.status_toast = Some((err, true));
                 return;
@@ -2078,6 +2072,96 @@ fn draw_stem_ms_button(
     ui.add(btn)
 }
 
+const MP4_MISSING_FFMPEG_MSG: &str =
+    "ffmpeg is required for MP4 export. Install ffmpeg (macOS: brew install ffmpeg, Linux: apt install ffmpeg, Windows: winget install Gyan.FFmpeg).";
+
+fn mp4_duration_limit_msg(dur: f64) -> String {
+    let limit = roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC;
+    format!(
+        "MP4 clip is {dur:.1} s (limit {limit:.0} s). Select a <= {limit:.0} s Loop or Cut, or set export.video.allow_long_video = true."
+    )
+}
+
+fn mp4_export_guard(ffmpeg_available: bool, duration_over: Option<f64>) -> Result<(), String> {
+    if !ffmpeg_available {
+        return Err(MP4_MISSING_FFMPEG_MSG.to_owned());
+    }
+    if let Some(dur) = duration_over {
+        return Err(mp4_duration_limit_msg(dur));
+    }
+    Ok(())
+}
+
+struct FormatPillChrome<'a> {
+    rect: egui::Rect,
+    label_rect: egui::Rect,
+    label: &'a str,
+    active: bool,
+    hovered: bool,
+    border_active: bool,
+    led_color: egui::Color32,
+    accent: egui::Color32,
+}
+
+fn paint_format_pill_chrome(painter: &egui::Painter, chrome: FormatPillChrome<'_>) {
+    let FormatPillChrome {
+        rect,
+        label_rect,
+        label,
+        active,
+        hovered,
+        border_active,
+        led_color,
+        accent,
+    } = chrome;
+    let fill = if active {
+        blend_color(egui::Color32::from_rgb(0x1D, 0x20, 0x25), accent, 0.14)
+    } else if hovered {
+        egui::Color32::from_rgb(0x1A, 0x1D, 0x22)
+    } else {
+        egui::Color32::from_rgb(0x13, 0x15, 0x19)
+    };
+    let inner_border = if border_active {
+        blend_color(BORDER_SUBTLE, accent, 0.72)
+    } else if hovered {
+        TEXT_MUTED
+    } else {
+        with_alpha(BORDER_SUBTLE, 110)
+    };
+
+    painter.rect(
+        rect,
+        egui::Rounding::same(2.5),
+        fill,
+        egui::Stroke::new(1.0_f32, BORDER_DARK),
+    );
+    painter.rect_stroke(
+        rect.shrink(1.0),
+        egui::Rounding::same(1.8),
+        egui::Stroke::new(0.9_f32, inner_border),
+    );
+
+    let led_rect = egui::Rect::from_center_size(
+        egui::pos2(label_rect.center().x, rect.top() + 3.2),
+        egui::vec2(14.0, 2.0),
+    );
+    painter.rect_filled(led_rect, egui::Rounding::same(1.0), led_color);
+
+    painter.text(
+        egui::pos2(label_rect.center().x, rect.center().y + 1.5),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::new(9.0, egui::FontFamily::Proportional),
+        if active {
+            TEXT_PRIMARY
+        } else if hovered {
+            TEXT_ENGRAVED
+        } else {
+            TEXT_MUTED
+        },
+    );
+}
+
 fn draw_format_micro_pill(
     ui: &mut egui::Ui,
     label: &str,
@@ -2088,61 +2172,22 @@ fn draw_format_micro_pill(
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let hovered = resp.hovered();
-
-        let fill = if active {
-            blend_color(egui::Color32::from_rgb(0x1D, 0x20, 0x25), accent, 0.14)
-        } else if hovered {
-            egui::Color32::from_rgb(0x1A, 0x1D, 0x22)
+        let led_color = if active {
+            accent
         } else {
-            egui::Color32::from_rgb(0x13, 0x15, 0x19)
+            egui::Color32::from_rgb(0x28, 0x2B, 0x32)
         };
-        let inner_border = if active {
-            blend_color(BORDER_SUBTLE, accent, 0.72)
-        } else if hovered {
-            TEXT_MUTED
-        } else {
-            with_alpha(BORDER_SUBTLE, 110)
-        };
-
-        painter.rect(
-            rect,
-            egui::Rounding::same(2.5),
-            fill,
-            egui::Stroke::new(1.0_f32, BORDER_DARK),
-        );
-        painter.rect_stroke(
-            rect.shrink(1.0),
-            egui::Rounding::same(1.8),
-            egui::Stroke::new(0.9_f32, inner_border),
-        );
-
-        // Top micro-LED bar indicating active export target.
-        let led_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.center().x, rect.top() + 3.2),
-            egui::vec2(14.0, 2.0),
-        );
-        painter.rect_filled(
-            led_rect,
-            egui::Rounding::same(1.0),
-            if active {
-                accent
-            } else {
-                egui::Color32::from_rgb(0x28, 0x2B, 0x32)
-            },
-        );
-
-        painter.text(
-            egui::pos2(rect.center().x, rect.center().y + 1.5),
-            egui::Align2::CENTER_CENTER,
-            label,
-            egui::FontId::new(9.0, egui::FontFamily::Proportional),
-            if active {
-                TEXT_PRIMARY
-            } else if hovered {
-                TEXT_ENGRAVED
-            } else {
-                TEXT_MUTED
+        paint_format_pill_chrome(
+            painter,
+            FormatPillChrome {
+                rect,
+                label_rect: rect,
+                label,
+                active,
+                hovered: resp.hovered(),
+                border_active: active,
+                led_color,
+                accent,
             },
         );
         if resp.has_focus() {

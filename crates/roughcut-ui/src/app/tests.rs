@@ -2241,20 +2241,16 @@ fn mp4_pill_popover_persists_settings_and_shows_diagnostics() {
     assert_eq!(reloaded.export.video.style, VideoStyle::Goniometer);
     assert_eq!(reloaded.export.video.fps, VideoFps::Fps24);
 
-    // 4. Missing ffmpeg surfaces actionable diagnostic in popover and start_export.
+    // 4. Missing ffmpeg surfaces actionable diagnostic in popover and guard helper.
     app.ffmpeg_available = false;
     let out_missing = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
     assert!(
         texts_of(&out_missing)
             .iter()
-            .any(|(_, t)| t.contains("ffmpeg not found")),
+            .any(|(_, t)| t.contains("ffmpeg is required")),
         "expected missing-ffmpeg diagnostic in MP4 popover"
     );
-    app.start_export(false, &ctx);
-    assert!(matches!(
-        &app.state.export_state,
-        ExportUiState::Failed(msg) if msg.contains("ffmpeg")
-    ));
+    assert!(mp4_export_guard(false, None).is_err_and(|m| m.contains("ffmpeg") && m.contains("Windows")));
 
     // 5. > 90 s scope shows actionable warning when ffmpeg is available.
     app.ffmpeg_available = true;
@@ -2267,7 +2263,7 @@ fn mp4_pill_popover_persists_settings_and_shows_diagnostics() {
     assert!(
         texts_of(&out_long)
             .iter()
-            .any(|(_, t)| t.contains("> 90 s")),
+            .any(|(_, t)| t.contains("limit 90 s")),
         "expected > 90 s warning in MP4 popover"
     );
     app.start_export(false, &ctx);
