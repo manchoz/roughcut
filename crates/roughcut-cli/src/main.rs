@@ -11,7 +11,8 @@ use roughcut_core::dsp::{
     PipelineOutput, SessionAnalysis,
 };
 use roughcut_core::export::{
-    export_session_owned, write_preview_wav_24bit, ExportOptions, ExportReport,
+    export_session_owned, parse_timestamp_sec, write_preview_wav_24bit, ExportOptions,
+    ExportRange, ExportReport,
 };
 use roughcut_core::flavors::create_flavor;
 use roughcut_core::ingest::{
@@ -210,6 +211,14 @@ struct Cli {
     /// Disable the interactive terminal throbber / progress bar on stderr
     #[arg(long)]
     no_progress: bool,
+
+    /// Start time for single-range export (decimal seconds, MM:SS(.frac), or HH:MM:SS(.frac))
+    #[arg(long, value_name = "TIME", allow_hyphen_values = true)]
+    start: Option<String>,
+
+    /// End time for single-range export (decimal seconds, MM:SS(.frac), or HH:MM:SS(.frac))
+    #[arg(long, value_name = "TIME", allow_hyphen_values = true)]
+    end: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -265,6 +274,8 @@ fn main() -> ExitCode {
 }
 
 fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), String> {
+    let export_range = parse_cli_export_range(cli.start.as_deref(), cli.end.as_deref())?;
+
     let sidecar_path = ConfigStore::sidecar_path_for_source(input_path);
     let existing_sidecar = ConfigStore::load_sidecar(&sidecar_path).map_err(|e| e.to_string())?;
 
@@ -407,6 +418,7 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
             &ExportOptions {
                 bypass,
                 date_override: None,
+                range: export_range,
                 progress: progress_cb.clone(),
             },
         )
@@ -500,6 +512,26 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
     }
 
     Ok(())
+}
+
+fn parse_cli_export_range(
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<Option<ExportRange>, String> {
+    if start.is_none() && end.is_none() {
+        return Ok(None);
+    }
+    let start_sec = match start {
+        Some(raw) => parse_timestamp_sec(raw).map_err(|e| e.to_string())?,
+        None => 0.0,
+    };
+    let end_sec = match end {
+        Some(raw) => Some(parse_timestamp_sec(raw).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let range = ExportRange::new(start_sec, end_sec);
+    range.validate().map_err(|e| e.to_string())?;
+    Ok(Some(range))
 }
 
 fn warn_missing_track_overrides(
@@ -1565,6 +1597,157 @@ mod tests {
         assert!(
             e880 > 0.05 && e880 > e220 * 20.0,
             "expected ONLY track 2 (880 Hz) to play, got e880={e880:.6}, e220={e220:.6}"
+        );
+    }
+
+    #[test]
+    fn cli_single_range_export_and_validation_errors() {
+        let dir = TempDirGuard::new("cli_single_range");
+        let cfg_dir = dir.path().join("cfg");
+        let out_dir = dir.path().join("out");
+        let in_wav = dir.path().join("rehearsal.wav");
+
+        let sr = 48_000u32;
+        let total_frames = 3 * sr as usize;
+        let tone: Vec<f32> = (0..total_frames)
+            .map(|i| 0.35 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        write_preview_wav_24bit(&in_wav, &tone, &tone, sr).expect("write input wav");
+
+        let store = ConfigStore::resolve(Some(&cfg_dir)).expect("resolve store");
+
+        // Invalid range: end <= start fails before rendering.
+        let bad_order = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "wav",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--start",
+            "00:02",
+            "--end",
+            "00:01",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse bad order");
+        assert!(run_session(&store, &in_wav, &bad_order).is_err());
+
+        // Invalid range: negative start fails fast.
+        let bad_neg = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "wav",
+            "--start",
+            "-1.0",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse negative start");
+        assert!(run_session(&store, &in_wav, &bad_neg).is_err());
+
+        // Invalid range: start beyond session duration fails fast.
+        let bad_oob = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "wav",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--start",
+            "10.0",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse out-of-bounds start");
+        assert!(run_session(&store, &in_wav, &bad_oob).is_err());
+        assert!(!out_dir.exists(), "invalid range must not create output directory");
+
+        // Valid range with MM:SS(.frac) and omitted --start defaulting to 0.
+        let ok_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "wav",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--end",
+            "00:01.5",
+            "--no-progress",
+            "--no-cover",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse valid range");
+        run_session(&store, &in_wav, &ok_cli).expect("run valid range export");
+
+        let entries: Vec<String> = fs::read_dir(&out_dir)
+            .expect("read out dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 1, "expected 1 output file: {entries:?}");
+        assert!(
+            entries[0].contains("_00m00s-00m01s_["),
+            "expected range suffix before flavor tag, got {:?}",
+            entries[0]
+        );
+        let exported = load_session(out_dir.join(&entries[0]), &IngestOptions::default())
+            .expect("reload exported wav");
+        assert_eq!(exported.metadata.num_frames, (1.5 * sr as f64) as usize);
+    }
+
+    #[test]
+    fn cli_single_range_respects_max_size_mb() {
+        let dir = TempDirGuard::new("cli_single_range_max_size");
+        let cfg_dir = dir.path().join("cfg");
+        let out_dir = dir.path().join("out");
+        let in_wav = dir.path().join("long_jam.wav");
+
+        let sr = 48_000u32;
+        let total_frames = 10 * sr as usize;
+        let tone: Vec<f32> = (0..total_frames)
+            .map(|i| 0.3 * (2.0 * PI * 330.0 * i as f32 / sr as f32).sin())
+            .collect();
+        write_preview_wav_24bit(&in_wav, &tone, &tone, sr).expect("write long input wav");
+
+        let store = ConfigStore::resolve(Some(&cfg_dir)).expect("resolve store");
+        let cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "mp3-hq",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--start",
+            "2.0",
+            "--end",
+            "7.0",
+            "--max-size",
+            "0.1",
+            "--no-cover",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse mp3 range max-size");
+        run_session(&store, &in_wav, &cli).expect("run mp3 range max-size export");
+
+        let entries: Vec<PathBuf> = fs::read_dir(&out_dir)
+            .expect("read out dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let size_bytes = fs::metadata(&entries[0]).expect("stat mp3").len();
+        assert!(
+            size_bytes <= 100_000,
+            "expected range mp3 <= 0.1 MB (100_000 bytes), got {size_bytes} bytes"
         );
     }
 }

@@ -198,11 +198,23 @@ pub(super) fn filename_for_label(
     format: ExportFormat,
     disambiguate_mp3: bool,
 ) -> String {
+    filename_for_label_with_range(date, session_name, label, format, disambiguate_mp3, None)
+}
+
+pub(super) fn filename_for_label_with_range(
+    date: &str,
+    session_name: &str,
+    label: ExportLabel,
+    format: ExportFormat,
+    disambiguate_mp3: bool,
+    range_tag: Option<&str>,
+) -> String {
     let clean_session = sanitize_filename_component(session_name);
     let tag = match label {
         ExportLabel::Flavor(engine, _) => engine.filename_tag(),
         _ => label.display_name(),
     };
+    let range_segment = range_tag.map(|r| format!("_{r}")).unwrap_or_default();
     let lufs_suffix = label.lufs_label("").map(|s| format!("_{s}")).unwrap_or_default();
     let mp3_suffix = if disambiguate_mp3 {
         match format {
@@ -215,7 +227,7 @@ pub(super) fn filename_for_label(
         ""
     };
     format!(
-        "{date}_{clean_session}_[{tag}]{lufs_suffix}{mp3_suffix}.{}",
+        "{date}_{clean_session}{range_segment}_[{tag}]{lufs_suffix}{mp3_suffix}.{}",
         format.extension()
     )
 }

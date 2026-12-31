@@ -24,6 +24,19 @@ use crate::ingest::{MultitrackChunkReader, MultitrackSession, StemChannels, Stem
 use crate::progress::{emit_progress, ProgressCallback, ProgressEvent, ProgressStage};
 use std::collections::BTreeMap;
 
+/// Frame-level bounds for single-range Pass 2 rendering with pre-roll settling.
+///
+/// Pre-bus preconditioners and any per-channel flavor stage process
+/// `[preroll_start_frame, start_frame)` to settle filter/detector state while discarding
+/// those frames from the output buffer and loudness/calibration measurements.
+/// Only `[start_frame, end_frame)` is captured into the rendered stereo bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRange {
+    pub preroll_start_frame: usize,
+    pub start_frame: usize,
+    pub end_frame: usize,
+}
+
 /// Configuration parameters for a two-pass [`process_session`] run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineOptions {
@@ -37,6 +50,7 @@ pub struct PipelineOptions {
     pub limiter_lookahead_ms: f32,
     pub bypass: BypassMode,
     pub tracks: BTreeMap<usize, ResolvedTrackConfig>,
+    pub range: Option<FrameRange>,
 }
 
 impl Default for PipelineOptions {
@@ -52,6 +66,7 @@ impl Default for PipelineOptions {
             limiter_lookahead_ms: OFFLINE_LOOKAHEAD_MS,
             bypass: BypassMode::Off,
             tracks: BTreeMap::new(),
+            range: None,
         }
     }
 }
@@ -71,6 +86,7 @@ impl PipelineOptions {
             limiter_lookahead_ms: OFFLINE_LOOKAHEAD_MS,
             bypass: BypassMode::Off,
             tracks: cfg.tracks.clone(),
+            range: None,
         }
     }
 }
@@ -403,27 +419,102 @@ pub fn render_master_bus_streaming_with_progress(
     };
     let per_channel = options.bypass != BypassMode::Raw && flavor.has_per_channel_stage();
 
-    let mut bus_l = vec![0.0_f32; n_frames];
-    let mut bus_r = vec![0.0_f32; n_frames];
+    let (preroll_start, range_start, range_end) = match options.range {
+        Some(r) => {
+            let start = r.start_frame.min(n_frames);
+            let end = r.end_frame.min(n_frames);
+            if end <= start {
+                return Err(DspError::EmptyInput);
+            }
+            let pre = r.preroll_start_frame.min(start);
+            (pre, start, end)
+        }
+        None => (0, 0, n_frames),
+    };
+    let out_frames = range_end - range_start;
+
+    let mut bus_l = vec![0.0_f32; out_frames];
+    let mut bus_r = vec![0.0_f32; out_frames];
     let mut dry_buf = (options.bypass == BypassMode::Matched && per_channel)
-        .then(|| (vec![0.0_f32; n_frames], vec![0.0_f32; n_frames]));
+        .then(|| (vec![0.0_f32; out_frames], vec![0.0_f32; out_frames]));
     let mut pre_channel_acc = (per_channel && dry_buf.is_none() && options.bypass != BypassMode::Raw)
         .then(|| StereoSumAccumulator::new(sr));
     let mut pre_scratch_l = if pre_channel_acc.is_some() {
-        vec![0.0_f32; STREAM_CHUNK_FRAMES.min(n_frames)]
+        vec![0.0_f32; STREAM_CHUNK_FRAMES.min(out_frames)]
     } else {
         Vec::new()
     };
     let mut pre_scratch_r = if pre_channel_acc.is_some() {
-        vec![0.0_f32; STREAM_CHUNK_FRAMES.min(n_frames)]
+        vec![0.0_f32; STREAM_CHUNK_FRAMES.min(out_frames)]
     } else {
         Vec::new()
     };
 
-    let mut pos = 0usize;
-    while pos < n_frames {
-        let end = (pos + STREAM_CHUNK_FRAMES).min(n_frames);
+    // Advance pre-bus preconditioners and any per-channel flavor stage over `[preroll_start, range_start)`
+    // without recording those samples into the output bus or loudness/calibration accumulators.
+    let mut pre_pos = preroll_start;
+    while pre_pos < range_start {
+        let end = (pre_pos + STREAM_CHUNK_FRAMES).min(range_start);
+        let mut slot = 0usize;
+        for stem in &mut active_stems {
+            let trk_idx = stem.track.track_index;
+            match &stem.track.audio {
+                StemChannels::Mono(ch) => {
+                    let avail_end = end.min(ch.len());
+                    if pre_pos < avail_end {
+                        for &s in &ch[pre_pos..avail_end] {
+                            let pre = stem.cond.process_mono_sample(s);
+                            if per_channel {
+                                let _ = flavor.process_channel_sample(
+                                    slot,
+                                    trk_idx,
+                                    0,
+                                    pre,
+                                    flavor_params,
+                                );
+                            }
+                        }
+                    }
+                    slot += 1;
+                }
+                StemChannels::Stereo([l, r]) => {
+                    let avail_end = end.min(l.len().min(r.len()));
+                    let slot_l = slot;
+                    let slot_r = slot + 1;
+                    if pre_pos < avail_end {
+                        for (&sl, &sr_s) in l[pre_pos..avail_end].iter().zip(&r[pre_pos..avail_end])
+                        {
+                            let (pre_l, pre_r) = stem.cond.process_stereo_sample(sl, sr_s);
+                            if per_channel {
+                                let _ = flavor.process_channel_sample(
+                                    slot_l,
+                                    trk_idx,
+                                    0,
+                                    pre_l,
+                                    flavor_params,
+                                );
+                                let _ = flavor.process_channel_sample(
+                                    slot_r,
+                                    trk_idx,
+                                    1,
+                                    pre_r,
+                                    flavor_params,
+                                );
+                            }
+                        }
+                    }
+                    slot += 2;
+                }
+            }
+        }
+        pre_pos = end;
+    }
+
+    let mut pos = range_start;
+    while pos < range_end {
+        let end = (pos + STREAM_CHUNK_FRAMES).min(range_end);
         let chunk_len = end - pos;
+        let out_pos = pos - range_start;
         if pre_channel_acc.is_some() {
             pre_scratch_l[..chunk_len].fill(0.0);
             pre_scratch_r[..chunk_len].fill(0.0);
@@ -437,11 +528,12 @@ pub fn render_master_bus_streaming_with_progress(
                 StemChannels::Mono(ch) => {
                     let avail_end = end.min(ch.len());
                     if pos < avail_end {
-                        let out_l = &mut bus_l[pos..avail_end];
-                        let out_r = &mut bus_r[pos..avail_end];
+                        let sub_len = avail_end - pos;
+                        let out_l = &mut bus_l[out_pos..out_pos + sub_len];
+                        let out_r = &mut bus_r[out_pos..out_pos + sub_len];
                         if let Some((ref mut dry_l, ref mut dry_r)) = dry_buf {
-                            let dl = &mut dry_l[pos..avail_end];
-                            let dr = &mut dry_r[pos..avail_end];
+                            let dl = &mut dry_l[out_pos..out_pos + sub_len];
+                            let dr = &mut dry_r[out_pos..out_pos + sub_len];
                             for (i, &s) in ch[pos..avail_end].iter().enumerate() {
                                 let pre = stem.cond.process_mono_sample(s);
                                 dl[i] += pre * gl;
@@ -461,7 +553,6 @@ pub fn render_master_bus_streaming_with_progress(
                                 out_r[i] += y * gr;
                             }
                         } else if pre_channel_acc.is_some() {
-                            let sub_len = avail_end - pos;
                             let dl = &mut pre_scratch_l[..sub_len];
                             let dr = &mut pre_scratch_r[..sub_len];
                             for (i, &s) in ch[pos..avail_end].iter().enumerate() {
@@ -504,11 +595,12 @@ pub fn render_master_bus_streaming_with_progress(
                     let slot_l = slot;
                     let slot_r = slot + 1;
                     if pos < avail_end {
-                        let out_l = &mut bus_l[pos..avail_end];
-                        let out_r = &mut bus_r[pos..avail_end];
+                        let sub_len = avail_end - pos;
+                        let out_l = &mut bus_l[out_pos..out_pos + sub_len];
+                        let out_r = &mut bus_r[out_pos..out_pos + sub_len];
                         if let Some((ref mut dry_l, ref mut dry_r)) = dry_buf {
-                            let dl = &mut dry_l[pos..avail_end];
-                            let dr = &mut dry_r[pos..avail_end];
+                            let dl = &mut dry_l[out_pos..out_pos + sub_len];
+                            let dr = &mut dry_r[out_pos..out_pos + sub_len];
                             for (i, (&sl, &sr_s)) in l[pos..avail_end]
                                 .iter()
                                 .zip(&r[pos..avail_end])
@@ -541,7 +633,6 @@ pub fn render_master_bus_streaming_with_progress(
                                 out_r[i] += yr * gr;
                             }
                         } else if pre_channel_acc.is_some() {
-                            let sub_len = avail_end - pos;
                             let dl = &mut pre_scratch_l[..sub_len];
                             let dr = &mut pre_scratch_r[..sub_len];
                             for (i, (&sl, &sr_s)) in l[pos..avail_end]
@@ -618,7 +709,7 @@ pub fn render_master_bus_streaming_with_progress(
     // Measure Auto-Calibrate on the pre-conditioned sum before per-channel flavor stages
     // (100% parity with live preview `compute_live_calibration`).
     let sum_metrics = if let Some(acc) = pre_channel_acc {
-        acc.finish(n_frames)
+        acc.finish(out_frames)
     } else if let Some((ref dl, ref dr)) = dry_buf {
         measure_stereo_sum_metrics(dl, dr, sr)
     } else {
@@ -627,7 +718,7 @@ pub fn render_master_bus_streaming_with_progress(
 
     finish_master_bus_render(
         sr,
-        n_frames,
+        out_frames,
         analysis,
         sum_metrics,
         bus_l,
@@ -813,23 +904,46 @@ pub fn render_master_bus_from_reader_with_progress(
     flavor.reset();
     let per_channel = options.bypass != BypassMode::Raw && flavor.has_per_channel_stage();
 
-    let mut bus_l = Vec::with_capacity(known_frames);
-    let mut bus_r = Vec::with_capacity(known_frames);
-    let mut dry_buf = (options.bypass == BypassMode::Matched && per_channel)
-        .then(|| (Vec::with_capacity(known_frames), Vec::with_capacity(known_frames)));
+    let (preroll_start, range_start, range_end_opt) = match options.range {
+        Some(r) => {
+            let start = if known_frames > 0 {
+                r.start_frame.min(known_frames)
+            } else {
+                r.start_frame
+            };
+            let end = if known_frames > 0 {
+                r.end_frame.min(known_frames)
+            } else {
+                r.end_frame
+            };
+            if end <= start {
+                return Err(DspError::EmptyInput);
+            }
+            (r.preroll_start_frame.min(start), start, Some(end))
+        }
+        None => (0, 0, (known_frames > 0).then_some(known_frames)),
+    };
+    let expected_frames = range_end_opt
+        .map(|end| end.saturating_sub(range_start))
+        .unwrap_or(0);
 
-    // Empty active stems with known `num_frames > 0` produce stereo silence (`AGENTS.md` §3.6).
-    if active_stems.is_empty() && known_frames > 0 {
-        bus_l.resize(known_frames, 0.0);
-        bus_r.resize(known_frames, 0.0);
+    let mut bus_l = Vec::with_capacity(expected_frames);
+    let mut bus_r = Vec::with_capacity(expected_frames);
+    let mut dry_buf = (options.bypass == BypassMode::Matched && per_channel)
+        .then(|| (Vec::with_capacity(expected_frames), Vec::with_capacity(expected_frames)));
+
+    // Empty active stems with known length produce stereo silence (`AGENTS.md` §3.6).
+    if active_stems.is_empty() && expected_frames > 0 {
+        bus_l.resize(expected_frames, 0.0);
+        bus_r.resize(expected_frames, 0.0);
         if let Some((ref mut dl, ref mut dr)) = dry_buf {
-            dl.resize(known_frames, 0.0);
-            dr.resize(known_frames, 0.0);
+            dl.resize(expected_frames, 0.0);
+            dr.resize(expected_frames, 0.0);
         }
         let sum_metrics = measure_stereo_sum_metrics(&bus_l, &bus_r, sr);
         return finish_master_bus_render(
             sr,
-            known_frames,
+            expected_frames,
             analysis.clone(),
             sum_metrics,
             bus_l,
@@ -843,7 +957,7 @@ pub fn render_master_bus_from_reader_with_progress(
     }
 
     reader
-        .seek_frame(0)
+        .seek_frame(preroll_start)
         .map_err(|e| DspError::LoudnessMeter(format!("stream rewind failed: {e}")))?;
 
     const CHUNK_FRAMES: usize = 16_384;
@@ -865,16 +979,61 @@ pub fn render_master_bus_from_reader_with_progress(
         ProgressEvent::determinate(ProgressStage::MasterBus, 0.0, flavor_label),
     );
 
-    while let Some(chunk) = reader
-        .read_chunk(CHUNK_FRAMES)
-        .map_err(|e| DspError::LoudnessMeter(format!("stream read failed: {e}")))?
-    {
-        let len = if known_frames > 0 {
-            chunk
+    // Pre-roll settling loop: read up to `range_start`, advancing preconditioners and any
+    // per-channel flavor stage while discarding output samples.
+    let mut pos = reader.current_frame();
+    if pos < range_start {
+        let mut discard_l = vec![0.0_f32; CHUNK_FRAMES.min(range_start - pos)];
+        let mut discard_r = vec![0.0_f32; CHUNK_FRAMES.min(range_start - pos)];
+        while pos < range_start {
+            let want = CHUNK_FRAMES.min(range_start - pos);
+            let Some(chunk) = reader
+                .read_chunk(want)
+                .map_err(|e| DspError::LoudnessMeter(format!("stream read failed: {e}")))?
+            else {
+                break;
+            };
+            let len = chunk.num_frames.min(range_start - pos);
+            if len == 0 {
+                continue;
+            }
+            discard_l[..len].fill(0.0);
+            discard_r[..len].fill(0.0);
+            mix_reader_chunk_into_stereo(
+                &chunk,
+                len,
+                &mut active_stems,
+                (options.bypass != BypassMode::Raw).then_some((flavor, per_channel, flavor_params)),
+                &mut discard_l[..len],
+                &mut discard_r[..len],
+                None,
+            );
+            pos += len;
+        }
+    }
+
+    loop {
+        let want = match range_end_opt {
+            Some(end_frame) => {
+                let remaining = end_frame.saturating_sub(range_start + bus_l.len());
+                if remaining == 0 {
+                    break;
+                }
+                CHUNK_FRAMES.min(remaining)
+            }
+            None => CHUNK_FRAMES,
+        };
+        let Some(chunk) = reader
+            .read_chunk(want)
+            .map_err(|e| DspError::LoudnessMeter(format!("stream read failed: {e}")))?
+        else {
+            break;
+        };
+        let len = match range_end_opt {
+            Some(end_frame) => chunk
                 .num_frames
-                .min(known_frames.saturating_sub(bus_l.len()))
-        } else {
-            chunk.num_frames
+                .min(end_frame.saturating_sub(range_start + bus_l.len())),
+            None => chunk.num_frames,
         };
         if len == 0 {
             continue;
@@ -916,8 +1075,8 @@ pub fn render_master_bus_from_reader_with_progress(
             );
         }
 
-        if known_frames > 0 {
-            let frac = (end as f32 / known_frames as f32).clamp(0.0, 1.0);
+        if expected_frames > 0 {
+            let frac = (end as f32 / expected_frames as f32).clamp(0.0, 1.0);
             emit_progress(
                 progress,
                 ProgressEvent::determinate(ProgressStage::MasterBus, frac, flavor_label),

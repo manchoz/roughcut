@@ -568,6 +568,7 @@ fn multi_target_parallel_export_honors_lufs_ceilings_and_naming() {
         &ExportOptions {
             bypass: BypassMode::Off,
             date_override: Some("2026-11-18".to_owned()),
+            range: None,
             progress: Some(std::sync::Arc::new(move |ev| {
                 events_sink.lock().unwrap().push(ev);
             })),
@@ -681,6 +682,7 @@ fn bypass_exports_preserve_all_three_masters_and_label_flac_tags() {
             &ExportOptions {
                 bypass,
                 date_override: Some("2026-11-18".to_owned()),
+                range: None,
                 progress: None,
             },
         )
@@ -808,6 +810,7 @@ fn export_session_owned_matches_borrowed_and_cover_reflects_finalized_audio() {
     let opts = ExportOptions {
         bypass: BypassMode::Off,
         date_override: Some("2026-11-18".to_owned()),
+        range: None,
         progress: None,
     };
 
@@ -981,6 +984,7 @@ fn export_session_with_analysis_matches_owned_bit_for_bit() {
     let opts = ExportOptions {
         bypass: BypassMode::Off,
         date_override: Some("2026-11-18".to_owned()),
+        range: None,
         progress: None,
     };
 
@@ -1089,6 +1093,7 @@ fn export_stream_with_analysis_matches_export_session_with_analysis() {
     let opts = ExportOptions {
         bypass: BypassMode::Off,
         date_override: Some("2026-12-19".to_owned()),
+        range: None,
         progress: None,
     };
 
@@ -1126,4 +1131,401 @@ fn export_stream_with_analysis_matches_export_session_with_analysis() {
         assert!((m.finalizer.final_lufs - s.finalizer.final_lufs).abs() < 0.01);
         assert!((m.finalizer.final_true_peak_dbtp - s.finalizer.final_true_peak_dbtp).abs() < 0.01);
     }
+}
+
+struct TrackingChunkReader {
+    inner: crate::ingest::stream::InMemoryChunkReader,
+    direct_seek: bool,
+    seek_calls: Vec<usize>,
+    max_frame_read: usize,
+}
+
+impl TrackingChunkReader {
+    fn new(session: std::sync::Arc<MultitrackSession>, direct_seek: bool) -> Self {
+        Self {
+            inner: crate::ingest::stream::InMemoryChunkReader::from_arc_session(session),
+            direct_seek,
+            seek_calls: Vec::new(),
+            max_frame_read: 0,
+        }
+    }
+}
+
+impl crate::ingest::MultitrackChunkReader for TrackingChunkReader {
+    fn probe(&self) -> &crate::ingest::SessionProbe {
+        self.inner.probe()
+    }
+
+    fn supports_direct_seek(&self) -> bool {
+        self.direct_seek
+    }
+
+    fn current_frame(&self) -> usize {
+        self.inner.current_frame()
+    }
+
+    fn read_chunk(
+        &mut self,
+        max_frames: usize,
+    ) -> Result<Option<crate::ingest::AudioChunk>, crate::ingest::IngestError> {
+        let chunk = self.inner.read_chunk(max_frames)?;
+        if let Some(ref c) = chunk {
+            self.max_frame_read = self.max_frame_read.max(c.start_frame + c.num_frames);
+        }
+        Ok(chunk)
+    }
+
+    fn seek_frame(&mut self, target_frame: usize) -> Result<(), crate::ingest::IngestError> {
+        self.seek_calls.push(target_frame);
+        self.inner.seek_frame(target_frame)
+    }
+}
+
+fn make_range_test_cfg(
+    root: &Path,
+    out_dir: PathBuf,
+    formats: Vec<ExportFormat>,
+    trim_silence: Option<bool>,
+) -> ResolvedConfig {
+    let store = crate::config::ConfigStore::from_dir(root.join("cfg"));
+    store
+        .resolve_effective(
+            None,
+            &RuntimeOverrides {
+                flavor: Some("swiss-71".to_owned()),
+                export: crate::config::ExportOverrides {
+                    formats: Some(formats),
+                    output_mode: Some(crate::config::OutputDirectoryMode::Custom),
+                    output_dir: Some(out_dir),
+                    trim_silence,
+                    embed_cover_art: Some(false),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("resolve range test config")
+}
+
+fn make_range_test_metadata(sr: u32, num_frames: usize) -> SessionMetadata {
+    SessionMetadata {
+        sample_rate: sr,
+        bit_depth: 24,
+        num_frames,
+        bpm_acid: None,
+        bpm_detected: None,
+        bwf: None,
+        cue_markers: Vec::new(),
+        raw_riff_chunks: Vec::new(),
+    }
+}
+
+#[test]
+fn parse_timestamp_and_range_validation() {
+    assert!((parse_timestamp_sec("72.5").unwrap() - 72.5).abs() < 1e-9);
+    assert!((parse_timestamp_sec("0").unwrap() - 0.0).abs() < 1e-9);
+    assert!((parse_timestamp_sec("01:12").unwrap() - 72.0).abs() < 1e-9);
+    assert!((parse_timestamp_sec("1:12.5").unwrap() - 72.5).abs() < 1e-9);
+    assert!((parse_timestamp_sec("01:02:03.25").unwrap() - 3723.25).abs() < 1e-9);
+
+    for bad in [
+        "",
+        "  ",
+        "-1",
+        "-00:05",
+        "NaN",
+        "inf",
+        "1:60",
+        "1:60:00",
+        "1:2:3:4",
+        "abc",
+        "+5",
+    ] {
+        assert!(
+            parse_timestamp_sec(bad).is_err(),
+            "expected error for timestamp '{bad}'"
+        );
+    }
+
+    assert!(ExportRange::new(5.0, Some(5.0)).resolve(48_000, 480_000).is_err());
+    assert!(ExportRange::new(6.0, Some(5.0)).resolve(48_000, 480_000).is_err());
+    assert!(ExportRange::new(10.0, None).resolve(48_000, 480_000).is_err());
+    assert!(ExportRange::new(12.0, Some(15.0)).resolve(48_000, 480_000).is_err());
+
+    let resolved = ExportRange::new(1.5, Some(3.0))
+        .resolve(48_000, 480_000)
+        .expect("valid range");
+    assert_eq!(resolved.frames.preroll_start_frame, 48_000);
+    assert_eq!(resolved.frames.start_frame, 72_000);
+    assert_eq!(resolved.frames.end_frame, 144_000);
+
+    assert_eq!(format_range_tag(72.5, 278.9), "01m12s-04m38s");
+    assert_eq!(format_range_tag(3723.0, 3900.0), "01h02m03s-01h05m00s");
+}
+
+#[test]
+fn single_range_export_ram_and_stream_parity_seekable_and_sequential() {
+    let dir = TempDirGuard::new("single_range_parity");
+    let sr = 48_000u32;
+    let total_frames = 4 * sr as usize;
+
+    let mut left = Vec::with_capacity(total_frames);
+    let mut right = Vec::with_capacity(total_frames);
+    for i in 0..total_frames {
+        let t = i as f32 / sr as f32;
+        let amp = if t < 1.5 { 0.45 } else if t < 3.0 { 0.25 } else { 0.5 };
+        left.push(amp * (2.0 * PI * 220.0 * t).sin());
+        right.push(amp * (2.0 * PI * 330.0 * t).sin());
+    }
+
+    let session = MultitrackSession {
+        source_path: dir.path().join("jam.wav"),
+        source_kind: SourceKind::WavFile,
+        name: "jam".to_owned(),
+        metadata: make_range_test_metadata(sr, total_frames),
+        tracks: vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 2),
+            name: "mix".to_owned(),
+            audio: StemChannels::Stereo([left, right]),
+            is_silent: false,
+        }],
+    };
+    let analysis = crate::dsp::analyze_session(&session, -18.0, 16.0);
+    let range = ExportRange::new(1.5, Some(3.0));
+    let opts = ExportOptions {
+        bypass: BypassMode::Off,
+        date_override: Some("2026-12-31".to_owned()),
+        range: Some(range),
+        progress: None,
+    };
+
+    let cfg_ram = make_range_test_cfg(dir.path(), dir.path().join("ram"), vec![ExportFormat::Wav], Some(true));
+    let cfg_owned =
+        make_range_test_cfg(dir.path(), dir.path().join("owned"), vec![ExportFormat::Wav], Some(true));
+    let cfg_seek =
+        make_range_test_cfg(dir.path(), dir.path().join("seek"), vec![ExportFormat::Wav], Some(true));
+    let cfg_seq = make_range_test_cfg(dir.path(), dir.path().join("seq"), vec![ExportFormat::Wav], Some(true));
+
+    let mut f_ram = create_flavor(cfg_ram.flavor_engine);
+    let r_ram = export_session_with_analysis(&session, Some(&analysis), f_ram.as_mut(), &cfg_ram, &opts)
+        .expect("ram range export");
+
+    let mut f_owned = create_flavor(cfg_owned.flavor_engine);
+    let r_owned = export_session_owned(session.clone(), f_owned.as_mut(), &cfg_owned, &opts)
+        .expect("owned range export");
+
+    let session_arc = std::sync::Arc::new(session);
+
+    let mut seek_reader = TrackingChunkReader::new(std::sync::Arc::clone(&session_arc), true);
+    let mut f_seek = create_flavor(cfg_seek.flavor_engine);
+    let r_seek = export_stream_with_analysis(&mut seek_reader, &analysis, f_seek.as_mut(), &cfg_seek, &opts)
+        .expect("seekable stream range export");
+
+    let mut seq_reader = TrackingChunkReader::new(session_arc, false);
+    let mut f_seq = create_flavor(cfg_seq.flavor_engine);
+    let r_seq = export_stream_with_analysis(&mut seq_reader, &analysis, f_seq.as_mut(), &cfg_seq, &opts)
+        .expect("sequential stream range export");
+
+    // Pre-roll settling at 1.5s - 0.5s = 1.0s and immediate stop at 3.0s.
+    assert_eq!(seek_reader.seek_calls, vec![sr as usize]);
+    assert_eq!(seek_reader.max_frame_read, 3 * sr as usize);
+    assert_eq!(seq_reader.seek_calls, vec![sr as usize]);
+    assert_eq!(seq_reader.max_frame_read, 3 * sr as usize);
+
+    let bytes_ram = fs::read(&r_ram.artifacts[0].path).expect("read ram wav");
+    let bytes_owned = fs::read(&r_owned.artifacts[0].path).expect("read owned wav");
+    let bytes_seek = fs::read(&r_seek.artifacts[0].path).expect("read seek wav");
+    let bytes_seq = fs::read(&r_seq.artifacts[0].path).expect("read seq wav");
+    assert_eq!(bytes_ram, bytes_owned, "owned export must match RAM bit-for-bit");
+    assert_eq!(bytes_ram, bytes_seek, "seekable stream must match RAM bit-for-bit");
+    assert_eq!(bytes_ram, bytes_seq, "sequential stream must match RAM bit-for-bit");
+
+    let name = r_ram.artifacts[0].path.file_name().unwrap().to_str().unwrap();
+    assert!(
+        name.contains("_00m01s-00m03s_[SWISS-71]"),
+        "expected range suffix before flavor tag, got {name}"
+    );
+    assert_eq!(r_ram.artifacts[0].final_frames, (1.5 * sr as f64) as usize);
+    assert_eq!(r_ram.artifacts[0].trimmed_leading_frames, 0);
+}
+
+#[test]
+fn single_range_keeps_session_auto_trim_and_computes_per_range_auto_calibrate_and_lufs() {
+    let dir = TempDirGuard::new("single_range_calibration");
+    let sr = 48_000u32;
+    let total_frames = 4 * sr as usize;
+
+    // First 2s loud (0.60), last 2s quiet (0.04) (~23.5 dB quieter).
+    let mut mono = Vec::with_capacity(total_frames);
+    for i in 0..total_frames {
+        let t = i as f32 / sr as f32;
+        let amp = if t < 2.0 { 0.60 } else { 0.04 };
+        mono.push(amp * (2.0 * PI * 300.0 * t).sin());
+    }
+
+    let session = MultitrackSession {
+        source_path: dir.path().join("dynamic.wav"),
+        source_kind: SourceKind::WavFile,
+        name: "dynamic".to_owned(),
+        metadata: make_range_test_metadata(sr, total_frames),
+        tracks: vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 1),
+            name: "gtr".to_owned(),
+            audio: StemChannels::Mono(mono),
+            is_silent: false,
+        }],
+    };
+
+    let cfg_full = make_range_test_cfg(dir.path(), dir.path().join("full"), vec![ExportFormat::Wav], Some(false));
+    let cfg_quiet =
+        make_range_test_cfg(dir.path(), dir.path().join("quiet"), vec![ExportFormat::Wav], Some(false));
+
+    let mut f_full = create_flavor(cfg_full.flavor_engine);
+    let r_full = export_session(
+        &session,
+        f_full.as_mut(),
+        &cfg_full,
+        &ExportOptions {
+            bypass: BypassMode::Off,
+            date_override: Some("2026-12-31".to_owned()),
+            range: None,
+            progress: None,
+        },
+    )
+    .expect("full export");
+
+    let mut f_quiet = create_flavor(cfg_quiet.flavor_engine);
+    let r_quiet = export_session(
+        &session,
+        f_quiet.as_mut(),
+        &cfg_quiet,
+        &ExportOptions {
+            bypass: BypassMode::Off,
+            date_override: Some("2026-12-31".to_owned()),
+            range: Some(ExportRange::new(2.0, Some(4.0))),
+            progress: None,
+        },
+    )
+    .expect("quiet range export");
+
+    assert_eq!(
+        r_quiet.analysis.stems[0].auto_trim_db,
+        r_full.analysis.stems[0].auto_trim_db,
+        "Auto-Trim must stay Session-wide"
+    );
+    assert!(
+        r_quiet.auto_calibrate_gain_db > r_full.auto_calibrate_gain_db + 10.0,
+        "quiet range Auto-Calibrate ({:.2} dB) must be significantly higher than full session ({:.2} dB)",
+        r_quiet.auto_calibrate_gain_db,
+        r_full.auto_calibrate_gain_db
+    );
+    let target_lufs = cfg_quiet.export.target_lufs;
+    assert!(
+        (r_quiet.artifacts[0].finalizer.final_lufs - target_lufs).abs() < 0.6,
+        "quiet range final LUFS ({:.2}) must hit target ({target_lufs:.2})",
+        r_quiet.artifacts[0].finalizer.final_lufs
+    );
+}
+
+#[test]
+fn single_range_applies_15ms_edge_fades_and_skips_trim_silence() {
+    let dir = TempDirGuard::new("single_range_fades");
+    let sr = 48_000u32;
+    let total_frames = 5 * sr as usize;
+
+    // Leading silence [0, 1.5s], constant tone [1.5s, 3.5s], trailing silence [3.5s, 5.0s].
+    // Default silence_preroll_sec is 1.0s, so full-session trim removes ~0.5s leading silence.
+    let mut left = vec![0.0_f32; total_frames];
+    for (i, sample) in left.iter_mut().enumerate() {
+        let t = i as f32 / sr as f32;
+        if (1.5..3.5).contains(&t) {
+            *sample = 0.4 * (2.0 * PI * 440.0 * t).sin();
+        }
+    }
+    let session = MultitrackSession {
+        source_path: dir.path().join("padded.wav"),
+        source_kind: SourceKind::WavFile,
+        name: "padded".to_owned(),
+        metadata: make_range_test_metadata(sr, total_frames),
+        tracks: vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 2),
+            name: "tone".to_owned(),
+            audio: StemChannels::Stereo([left.clone(), left]),
+            is_silent: false,
+        }],
+    };
+
+    let cfg_full = make_range_test_cfg(dir.path(), dir.path().join("full"), vec![ExportFormat::Wav], Some(true));
+    let cfg_range =
+        make_range_test_cfg(dir.path(), dir.path().join("range"), vec![ExportFormat::Wav], Some(true));
+
+    let mut f_full = create_flavor(cfg_full.flavor_engine);
+    let r_full = export_session(
+        &session,
+        f_full.as_mut(),
+        &cfg_full,
+        &ExportOptions {
+            bypass: BypassMode::Off,
+            date_override: Some("2026-12-31".to_owned()),
+            range: None,
+            progress: None,
+        },
+    )
+    .expect("full export with trim");
+    assert!(
+        r_full.artifacts[0].trimmed_leading_frames > 0,
+        "full-session export must still run --trim-silence"
+    );
+
+    // Export [0.0, 2.5] with 1.5s leading silence; trim must be skipped.
+    let mut f_range = create_flavor(cfg_range.flavor_engine);
+    let r_range = export_session(
+        &session,
+        f_range.as_mut(),
+        &cfg_range,
+        &ExportOptions {
+            bypass: BypassMode::Off,
+            date_override: Some("2026-12-31".to_owned()),
+            range: Some(ExportRange::new(0.0, Some(2.5))),
+            progress: None,
+        },
+    )
+    .expect("range export skips trim");
+
+    assert_eq!(r_range.artifacts[0].trimmed_leading_frames, 0);
+    assert_eq!(r_range.artifacts[0].final_frames, (2.5 * sr as f64) as usize);
+
+    // Also verify [1.8, 2.8] (active tone on both ends) starts and ends at ~0.0 due to 15ms fades.
+    let cfg_mid = make_range_test_cfg(dir.path(), dir.path().join("mid"), vec![ExportFormat::Wav], Some(true));
+    let mut f_mid = create_flavor(cfg_mid.flavor_engine);
+    let r_mid = export_session(
+        &session,
+        f_mid.as_mut(),
+        &cfg_mid,
+        &ExportOptions {
+            bypass: BypassMode::Off,
+            date_override: Some("2026-12-31".to_owned()),
+            range: Some(ExportRange::new(1.8, Some(2.8))),
+            progress: None,
+        },
+    )
+    .expect("mid range export");
+
+    let mut reader = hound::WavReader::open(&r_mid.artifacts[0].path).expect("open range wav");
+    let samples: Vec<i32> = reader.samples::<i32>().map(Result::unwrap).collect();
+    let last_idx = samples.len() - 1;
+    assert!(
+        samples[0].abs() <= 2 && samples[1].abs() <= 2,
+        "first stereo frame must be faded to zero (within 24-bit TPDF dither), got ({}, {})",
+        samples[0],
+        samples[1]
+    );
+    assert!(
+        samples[last_idx].abs() < 2_000,
+        "last sample must be faded close to zero, got {}",
+        samples[last_idx]
+    );
 }

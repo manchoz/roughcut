@@ -10,6 +10,7 @@ pub mod flac;
 pub mod metadata;
 pub mod mp3;
 pub mod quantize;
+pub mod range;
 pub mod silence;
 pub mod wav;
 
@@ -46,6 +47,10 @@ pub use cover::render_cover_png;
 pub use metadata::{build_export_metadata, build_output_filename, sanitize_filename_component, ExportMetadata};
 pub use mp3::compute_max_size_bitrate_kbps;
 pub use quantize::quantize_stereo_24bit_tpdf;
+pub use range::{
+    apply_raised_cosine_edge_fades, format_range_tag, parse_timestamp_sec, ExportRange,
+    ResolvedRange, RANGE_EDGE_FADE_MS, RANGE_PREROLL_SEC,
+};
 pub use silence::{trim_silence_stereo, TrimmedStereo};
 
 /// Errors returned during multi-format export.
@@ -166,6 +171,7 @@ impl ExportSessionContext {
 pub struct ExportOptions {
     pub bypass: BypassMode,
     pub date_override: Option<String>,
+    pub range: Option<ExportRange>,
     pub progress: Option<ProgressCallback>,
 }
 
@@ -174,6 +180,7 @@ impl fmt::Debug for ExportOptions {
         f.debug_struct("ExportOptions")
             .field("bypass", &self.bypass)
             .field("date_override", &self.date_override)
+            .field("range", &self.range)
             .field("has_progress", &self.progress.is_some())
             .finish()
     }
@@ -299,9 +306,20 @@ pub fn export_session_with_analysis(
     options: &ExportOptions,
 ) -> Result<ExportReport, ExportError> {
     let _ = collect_unique_formats(config)?;
+    let total_frames = session
+        .tracks
+        .iter()
+        .map(|t| t.audio.len())
+        .max()
+        .unwrap_or(session.metadata.num_frames);
+    let resolved_range = options
+        .range
+        .map(|r| r.resolve(session.metadata.sample_rate, total_frames))
+        .transpose()?;
     let mut pipeline_opts =
         PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
     pipeline_opts.bypass = options.bypass;
+    pipeline_opts.range = resolved_range.map(|rr| rr.frames);
 
     let progress = options.progress.as_ref();
     let ctx = ExportSessionContext::from_session(session);
@@ -312,7 +330,14 @@ pub fn export_session_with_analysis(
         &pipeline_opts,
         progress,
     )?;
-    finish_export_from_bus(&ctx, session.metadata.sample_rate, bus, config, options)
+    finish_export_from_bus(
+        &ctx,
+        session.metadata.sample_rate,
+        bus,
+        config,
+        options,
+        resolved_range,
+    )
 }
 
 /// Streams multitrack stems from `reader` through Pass 1 preconditioners and Pass 2 mastering,
@@ -325,12 +350,17 @@ pub fn export_stream_with_analysis(
     options: &ExportOptions,
 ) -> Result<ExportReport, ExportError> {
     let _ = collect_unique_formats(config)?;
+    let mut ctx = ExportSessionContext::from_probe(reader.probe());
+    let sr = ctx.metadata.sample_rate;
+    let resolved_range = options
+        .range
+        .map(|r| r.resolve(sr, ctx.metadata.num_frames))
+        .transpose()?;
     let mut pipeline_opts =
         PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
     pipeline_opts.bypass = options.bypass;
+    pipeline_opts.range = resolved_range.map(|rr| rr.frames);
 
-    let mut ctx = ExportSessionContext::from_probe(reader.probe());
-    let sr = ctx.metadata.sample_rate;
     let progress = options.progress.as_ref();
     let bus = render_master_bus_from_reader_with_progress(
         reader,
@@ -340,7 +370,7 @@ pub fn export_stream_with_analysis(
         progress,
     )?;
     ctx.metadata.num_frames = bus.left.len();
-    finish_export_from_bus(&ctx, sr, bus, config, options)
+    finish_export_from_bus(&ctx, sr, bus, config, options, resolved_range)
 }
 
 /// Runs Pass 1 + Pass 2 + multi-format export for `session`.
@@ -361,17 +391,41 @@ pub fn export_session_owned(
     options: &ExportOptions,
 ) -> Result<ExportReport, ExportError> {
     let _ = collect_unique_formats(config)?;
+    let total_frames = session
+        .tracks
+        .iter()
+        .map(|t| t.audio.len())
+        .max()
+        .unwrap_or(session.metadata.num_frames);
+    let sr = session.metadata.sample_rate;
+    let resolved_range = options
+        .range
+        .map(|r| r.resolve(sr, total_frames))
+        .transpose()?;
     let ctx = ExportSessionContext::from_session(&session);
     let mut pipeline_opts =
         PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
     pipeline_opts.bypass = options.bypass;
+    pipeline_opts.range = resolved_range.map(|rr| rr.frames);
 
     let progress = options.progress.as_ref();
-    let prepared = prepare_session_owned_with_progress(session, &pipeline_opts, progress)?;
-    let sr = prepared.sample_rate;
-    let bus = render_master_bus_with_progress(&prepared, flavor, &pipeline_opts, progress)?;
-    drop(prepared);
-    finish_export_from_bus(&ctx, sr, bus, config, options)
+    let bus = if resolved_range.is_some() {
+        let bus = render_master_bus_streaming_with_progress(
+            &session,
+            None,
+            flavor,
+            &pipeline_opts,
+            progress,
+        )?;
+        drop(session);
+        bus
+    } else {
+        let prepared = prepare_session_owned_with_progress(session, &pipeline_opts, progress)?;
+        let bus = render_master_bus_with_progress(&prepared, flavor, &pipeline_opts, progress)?;
+        drop(prepared);
+        bus
+    };
+    finish_export_from_bus(&ctx, sr, bus, config, options, resolved_range)
 }
 
 /// Executes Pass 2 once on `prepared` and renders all configured export formats in parallel.
@@ -389,7 +443,7 @@ pub fn export_prepared_session(
 
     let progress = options.progress.as_ref();
     let bus = render_master_bus_with_progress(prepared, flavor, &pipeline_opts, progress)?;
-    finish_export_from_bus(ctx, prepared.sample_rate, bus, config, options)
+    finish_export_from_bus(ctx, prepared.sample_rate, bus, config, options, None)
 }
 
 fn finish_export_from_bus(
@@ -398,18 +452,25 @@ fn finish_export_from_bus(
     bus: MasterBusRender,
     config: &ResolvedConfig,
     options: &ExportOptions,
+    resolved_range: Option<ResolvedRange>,
 ) -> Result<ExportReport, ExportError> {
     let formats = collect_unique_formats(config)?;
     let progress = options.progress.as_ref();
+    let is_explicit_range = resolved_range.is_some();
 
     // 1. Group targets by `(trim_silence, ceiling_bits)` to avoid redundant LUFS & limiter passes.
+    // Silence trimming is always skipped for explicit ranges; 15 ms edge fades are applied instead.
     emit_progress(
         progress,
         ProgressEvent::indeterminate(ProgressStage::Finalize, "LUFS & True-Peak"),
     );
     let mut trim_groups: BTreeMap<bool, Vec<i32>> = BTreeMap::new();
     for &fmt in &formats {
-        let trim = config.export.should_trim_silence(fmt);
+        let trim = if is_explicit_range {
+            false
+        } else {
+            config.export.should_trim_silence(fmt)
+        };
         let ceiling_key = (config.export.true_peak_ceiling_for(fmt) * 100.0).round() as i32;
         let list = trim_groups.entry(trim).or_default();
         if !list.contains(&ceiling_key) {
@@ -429,6 +490,11 @@ fn finish_export_from_bus(
     let mut limited_masters: BTreeMap<(bool, i32), Arc<LimitedMaster>> = BTreeMap::new();
     let group_count = ordered_groups.len();
     let mut bus_opt = Some((bus.left, bus.right));
+    if is_explicit_range {
+        if let Some((ref mut l, ref mut r)) = bus_opt {
+            apply_raised_cosine_edge_fades(l, r, sr, RANGE_EDGE_FADE_MS);
+        }
+    }
 
     for (g_idx, (trim, ceilings)) in ordered_groups.into_iter().enumerate() {
         let is_last_group = g_idx + 1 == group_count;
@@ -511,7 +577,11 @@ fn finish_export_from_bus(
                 progress,
                 ProgressEvent::indeterminate(ProgressStage::CoverArt, "500x500 PNG"),
             );
-            let trim = config.export.should_trim_silence(fmt);
+            let trim = if is_explicit_range {
+                false
+            } else {
+                config.export.should_trim_silence(fmt)
+            };
             let ceiling_key = (config.export.true_peak_ceiling_for(fmt) * 100.0).round() as i32;
             let master = &limited_masters[&(trim, ceiling_key)];
             Some(Arc::from(cover::cover_for_label(
@@ -538,18 +608,24 @@ fn finish_export_from_bus(
 
     let raw_riff_chunks: &[PreservedRiffChunk] = &ctx.metadata.raw_riff_chunks;
 
+    let range_tag = resolved_range.map(|rr| format_range_tag(rr.start_sec, rr.end_sec));
     let jobs: Vec<(ExportFormat, PathBuf, Arc<LimitedMaster>)> = formats
         .iter()
         .map(|&fmt| {
-            let trim = config.export.should_trim_silence(fmt);
+            let trim = if is_explicit_range {
+                false
+            } else {
+                config.export.should_trim_silence(fmt)
+            };
             let ceiling_key = (config.export.true_peak_ceiling_for(fmt) * 100.0).round() as i32;
             let master = Arc::clone(&limited_masters[&(trim, ceiling_key)]);
-            let filename = metadata::filename_for_label(
+            let filename = metadata::filename_for_label_with_range(
                 &export_meta.date,
                 &ctx.session_name,
                 label,
                 fmt,
                 disambiguate_mp3,
+                range_tag.as_deref(),
             );
             (fmt, output_dir.join(filename), master)
         })

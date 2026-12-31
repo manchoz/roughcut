@@ -1239,6 +1239,7 @@ impl WorkerManager {
             let export_opts = ExportOptions {
                 bypass,
                 date_override: None,
+                range: None,
                 progress: Some(progress_cb),
             };
             let mut flavor = create_flavor(config.flavor_engine);
