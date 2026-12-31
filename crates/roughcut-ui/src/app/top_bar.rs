@@ -227,7 +227,6 @@ impl RoughCutApp {
                 let avail_right = right_ui.available_width();
                 let compact_header = avail_right < 880.0;
                 let short_brand = avail_right < 760.0;
-                let show_flavor_caption = avail_right >= 1010.0;
                 let base_spacing = if avail_right >= 980.0 {
                     7.0
                 } else if !compact_header {
@@ -334,17 +333,7 @@ impl RoughCutApp {
                     );
                 } else {
                     right_ui.add_space(div_pad);
-                    if show_flavor_caption {
-                        embossed_label(
-                            &mut right_ui,
-                            "ANALOG FLAVOR",
-                            egui::FontId::new(10.5, egui::FontFamily::Proportional),
-                            TEXT_MUTED,
-                        );
-                        right_ui.add_space(2.0);
-                    }
 
-                    // 5 recessed Flavor toggle pills laid out directly in `right_ui` on the shared centerline.
                     let pill_gap = if avail_right >= 880.0 {
                         5.0
                     } else if !compact_header {
@@ -352,6 +341,33 @@ impl RoughCutApp {
                     } else {
                         3.0
                     };
+                    let flavor_group_id = egui::Id::new("top_bar_flavor_group_w");
+                    let right_util_id = egui::Id::new("top_bar_right_util_w");
+                    let est_flavor_w = if compact_header {
+                        5.0 * 58.0 + 4.0 * pill_gap
+                    } else {
+                        5.0 * 88.0 + 4.0 * pill_gap
+                    };
+                    let est_right_util_w = if self.state.session.is_some() {
+                        230.0
+                    } else {
+                        156.0
+                    };
+                    let prev_flavor_w = ctx
+                        .data(|d| d.get_temp::<f32>(flavor_group_id))
+                        .unwrap_or(est_flavor_w);
+                    let prev_right_util_w = ctx
+                        .data(|d| d.get_temp::<f32>(right_util_id))
+                        .unwrap_or(est_right_util_w);
+                    let span_start = right_ui.cursor().left();
+                    let span_end = right_inner.right() - prev_right_util_w - base_spacing;
+                    let center_pad = ((span_end - span_start - prev_flavor_w) * 0.5).max(0.0);
+                    if center_pad > 0.0 {
+                        right_ui.add_space(center_pad);
+                    }
+
+                    // 5 recessed Flavor toggle pills centered between `PLAYER | MASTER` and `PRESETS`.
+                    let flavor_start_x = right_ui.cursor().left();
                     right_ui.spacing_mut().item_spacing.x = pill_gap;
                     for engine in FlavorEngine::all() {
                         let is_selected = self.state.flavor_engine == engine;
@@ -367,6 +383,9 @@ impl RoughCutApp {
                             self.select_flavor_engine(engine);
                         }
                     }
+                    let measured_flavor_w =
+                        (right_ui.cursor().left() - flavor_start_x - pill_gap).max(0.0);
+                    ctx.data_mut(|d| d.insert_temp(flavor_group_id, measured_flavor_w));
                     right_ui.spacing_mut().item_spacing.x = base_spacing;
                 }
 
@@ -601,6 +620,13 @@ impl RoughCutApp {
                             self.save_sidecar();
                         }
                     });
+
+                    if !is_player {
+                        let right_util_w = (right_inner.right() - ui.cursor().right()).max(0.0);
+                        ctx.data_mut(|d| {
+                            d.insert_temp(egui::Id::new("top_bar_right_util_w"), right_util_w);
+                        });
+                    }
                 });
             });
 
