@@ -64,13 +64,13 @@ impl RoughCutApp {
                     }
                 }
 
-                // Single-row hardware master console deck (height 136 px, 100% window width).
+                // Single-row hardware master console deck (height 148 px, 100% window width).
                 let avail_w = ui.available_width();
                 let knob_gap = ((avail_w - 966.0).max(0.0) * 0.14).clamp(6.0, 22.0);
                 let knobs_w = 4.0 * 96.0 + 3.0 * knob_gap;
                 let center_w = 260.0 + 14.0 + 66.0;
                 let group_gap = ((avail_w - knobs_w - center_w - ACTION_STACK_W) * 0.5).max(8.0);
-                let deck_h = 136.0;
+                let deck_h = 148.0;
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(avail_w, deck_h),
@@ -174,7 +174,7 @@ impl RoughCutApp {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                let stack_h = AB_SWITCH_HEIGHT + 12.0 + 22.0 + 12.0 + 40.0;
+                                let stack_h = AB_SWITCH_HEIGHT + 8.0 + 48.0 + 8.0 + 40.0;
                                 ui.add_space(((deck_h - stack_h) * 0.5).max(0.0));
 
                                 let mut bypass = self.state.bypass;
@@ -187,10 +187,12 @@ impl RoughCutApp {
                                     self.set_bypass_mode(bypass);
                                 }
 
-                                ui.add_space(12.0);
+                                ui.add_space(8.0);
 
-                                // Single-line engraved 1-click export format micro-pills (exact 224 px total).
-                                const FORMAT_PILLS: &[(ExportFormat, &str, &str)] = &[
+                                // 3×2 equal engraved export format keycap bank (3 × 72 + 2 × 4 = 224 px).
+                                // Row 1: archival / fidelity (`WAV`, `FLAC`, `320`).
+                                // Row 2: shareable / social (`CHAT`, `AAC`, `MP4`).
+                                const ROW1_PILLS: &[(ExportFormat, &str, &str)] = &[
                                     (ExportFormat::Wav, "WAV", "24-bit Stereo WAV (-1.0 dBTP)"),
                                     (ExportFormat::Flac, "FLAC", "24-bit Lossless FLAC (-1.0 dBTP)"),
                                     (
@@ -198,6 +200,8 @@ impl RoughCutApp {
                                         "320",
                                         "MP3 320 kbps High Quality (-1.5 dBTP if lossy-only)",
                                     ),
+                                ];
+                                const ROW2_PILLS: &[(ExportFormat, &str, &str)] = &[
                                     (
                                         ExportFormat::Mp3Chat,
                                         "CHAT",
@@ -209,8 +213,7 @@ impl RoughCutApp {
                                         "AAC 256 kbps M4A (-1.5 dBTP if lossy-only)",
                                     ),
                                 ];
-                                const PILL_WIDTHS: [f32; 5] = [32.0, 34.0, 30.0, 35.0, 30.0];
-                                const MP4_PILL_WIDTH: f32 = 43.0;
+                                const PILL_W: f32 = 72.0;
                                 let prev_ceiling = self.state.active_preview_ceiling_dbtp();
                                 let mut formats_changed = false;
                                 let mp4_active = self
@@ -221,18 +224,40 @@ impl RoughCutApp {
                                 let mp4_duration_over =
                                     self.state.mp4_scope_duration_exceeds_limit();
                                 let mut mp4_rect_opt = None;
+
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(ACTION_STACK_W, 22.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                        for (&(fmt, label, tip), &pill_w) in
-                                            FORMAT_PILLS.iter().zip(PILL_WIDTHS.iter())
-                                        {
+                                        for &(fmt, label, tip) in ROW1_PILLS {
                                             let active =
                                                 self.state.export_config.formats.contains(&fmt);
                                             if draw_format_micro_pill(
-                                                ui, label, active, accent, pill_w,
+                                                ui, label, active, accent, PILL_W,
+                                            )
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                            {
+                                                self.state.toggle_export_format(fmt);
+                                                formats_changed = true;
+                                            }
+                                        }
+                                    },
+                                );
+
+                                ui.add_space(4.0);
+
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ACTION_STACK_W, 22.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        for &(fmt, label, tip) in ROW2_PILLS {
+                                            let active =
+                                                self.state.export_config.formats.contains(&fmt);
+                                            if draw_format_micro_pill(
+                                                ui, label, active, accent, PILL_W,
                                             )
                                             .on_hover_text(tip)
                                             .clicked()
@@ -264,7 +289,7 @@ impl RoughCutApp {
                                             Mp4PillProps {
                                                 active: mp4_active,
                                                 accent,
-                                                width: MP4_PILL_WIDTH,
+                                                width: PILL_W,
                                                 popover_open: self.mp4_popover_open,
                                                 ffmpeg_available: self.ffmpeg_available,
                                                 duration_over: mp4_duration_over.is_some(),
@@ -315,7 +340,7 @@ impl RoughCutApp {
                                     self.reset_done_export_state();
                                 }
 
-                                ui.add_space(12.0);
+                                ui.add_space(8.0);
 
                                 self.draw_render_cluster(ctx, ui, accent);
                             },
@@ -787,7 +812,7 @@ fn draw_mp4_format_pill(ui: &mut egui::Ui, props: Mp4PillProps<'_>) -> Mp4PillOu
         tooltip,
     } = props;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
-    let gear_w = if active { 14.0 } else { 0.0 };
+    let gear_w = if active { 18.0 } else { 0.0 };
     let toggle_rect =
         egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - gear_w, rect.bottom()));
     let gear_rect =
@@ -814,11 +839,12 @@ fn draw_mp4_format_pill(ui: &mut egui::Ui, props: Mp4PillProps<'_>) -> Mp4PillOu
         } else {
             accent
         };
+        // Pin label and LED to the full keycap rect so activating the gear never shifts "MP4".
         paint_format_pill_chrome(
             painter,
             FormatPillChrome {
                 rect,
-                label_rect: toggle_rect,
+                label_rect: rect,
                 label: "MP4",
                 active,
                 hovered: any_hovered,

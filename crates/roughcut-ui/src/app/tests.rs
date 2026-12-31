@@ -563,7 +563,7 @@ fn footer_vu_meter_symmetry_and_face_markings() {
     }
     let output = last_output.expect("frame output");
 
-    let footer_top = screen_h - 156.0;
+    let footer_top = screen_h - 168.0;
     let bezel_fill = egui::Color32::from_rgb(0x13, 0x15, 0x19);
     let mut bezel_rect_found: Option<egui::Rect> = None;
     let mut saw_gain_reduction_caption = false;
@@ -610,8 +610,8 @@ fn footer_vu_meter_symmetry_and_face_markings() {
     let top_margin = bezel_rect.top() - footer_top;
     let bottom_margin = screen_h - bezel_rect.bottom();
     assert!(
-        (top_margin - 10.0).abs() <= 1.0 && (bottom_margin - 10.0).abs() <= 1.0,
-        "VU bezel should have symmetric ~10 px footer margins (top={top_margin}, bottom={bottom_margin})"
+        (top_margin - 16.0).abs() <= 1.0 && (bottom_margin - 16.0).abs() <= 1.0,
+        "VU bezel should have symmetric ~16 px footer margins (top={top_margin}, bottom={bottom_margin})"
     );
 
     assert!(
