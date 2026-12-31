@@ -3821,6 +3821,7 @@ mod tests {
             raw_sum_peak_dbfs: 6.0,
             raw_sum_crest_factor_db: 12.0,
             top_energy_timestamps_sec: Vec::new(),
+            sum_rms_envelope_dbfs: Vec::new(),
         };
         let cal = LiveCalibrationTable::default();
         let track_params = vec![LiveTrackParams::default(); 8];
@@ -3975,6 +3976,7 @@ mod tests {
             raw_sum_peak_dbfs: -8.0,
             raw_sum_crest_factor_db: 4.0,
             top_energy_timestamps_sec: Vec::new(),
+            sum_rms_envelope_dbfs: Vec::new(),
         };
         let track_params = vec![LiveTrackParams::default()];
         let mut graph = PreviewDspGraph::new(

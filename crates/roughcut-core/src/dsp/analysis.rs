@@ -11,6 +11,9 @@ use std::f32::consts::FRAC_1_SQRT_2;
 /// Silence threshold in dBFS (`docs/FEASIBILITY.md` §5.4).
 pub const SILENCE_THRESHOLD_DBFS: f32 = -70.0;
 
+/// Duration (in seconds) of each bin in [`SessionAnalysis::sum_rms_envelope_dbfs`].
+pub const RMS_ENVELOPE_BIN_SEC: f64 = 0.1;
+
 /// Soft-knee entry of `AutoPeakTamer` (`-6.0 dBFS` threshold - `6.0 / 2` knee width).
 pub const TAME_KNEE_ENTRY_DBFS: f32 = -9.0;
 
@@ -40,6 +43,8 @@ pub struct SessionAnalysis {
     pub raw_sum_crest_factor_db: f32,
     /// Up to 3 timestamps (seconds) sorted descending by K-weighted short-term energy.
     pub top_energy_timestamps_sec: Vec<f64>,
+    /// `100 ms` RMS envelope of the summed stereo signal in dBFS (`f32::NEG_INFINITY` for silent bins).
+    pub sum_rms_envelope_dbfs: Vec<f32>,
 }
 
 /// Analyzes a single stem track (`DSP_MATH.md` §1.1 & §1.2).
@@ -229,8 +234,13 @@ pub fn analyze_session_with_mode(
         .max()
         .unwrap_or(session.metadata.num_frames);
 
-    let (raw_sum_lufs, raw_sum_rms_dbfs, raw_sum_peak_dbfs, top_energy_timestamps_sec) =
-        scan_raw_sum_streaming(&session.tracks, n_frames, sr);
+    let (
+        raw_sum_lufs,
+        raw_sum_rms_dbfs,
+        raw_sum_peak_dbfs,
+        top_energy_timestamps_sec,
+        sum_rms_envelope_dbfs,
+    ) = scan_raw_sum_streaming(&session.tracks, n_frames, sr);
 
     let raw_sum_crest_factor_db = if raw_sum_rms_dbfs.is_finite() && raw_sum_peak_dbfs.is_finite() {
         (raw_sum_peak_dbfs - raw_sum_rms_dbfs).max(0.0)
@@ -245,6 +255,7 @@ pub fn analyze_session_with_mode(
         raw_sum_peak_dbfs,
         raw_sum_crest_factor_db,
         top_energy_timestamps_sec,
+        sum_rms_envelope_dbfs,
     }
 }
 
@@ -266,6 +277,9 @@ pub struct StreamingSessionAnalyzer {
     raw_block_count: usize,
     raw_active_sum: f64,
     raw_active_count: usize,
+    env_sq_sum: f64,
+    env_count: usize,
+    sum_rms_envelope_dbfs: Vec<f32>,
     hop_accum: usize,
     total_frames: usize,
     fallback_max_e: f64,
@@ -470,6 +484,9 @@ impl StreamingSessionAnalyzer {
             raw_block_count: 0,
             raw_active_sum: 0.0,
             raw_active_count: 0,
+            env_sq_sum: 0.0,
+            env_count: 0,
+            sum_rms_envelope_dbfs: Vec::new(),
             hop_accum: 0,
             total_frames: 0,
             fallback_max_e: 0.0,
@@ -539,6 +556,8 @@ impl StreamingSessionAnalyzer {
                     self.raw_block_sq = 0.0;
                     self.raw_block_count = 0;
                 }
+                self.env_sq_sum += 0.5 * e_sum;
+                self.env_count += 1;
             }
 
             if let Some(m) = self.raw_meter.as_mut() {
@@ -554,6 +573,12 @@ impl StreamingSessionAnalyzer {
             self.hop_accum += take;
             if self.hop_accum == self.hop_frames {
                 self.hop_accum = 0;
+                if self.env_count > 0 {
+                    let mean_sq = self.env_sq_sum / self.env_count as f64;
+                    self.sum_rms_envelope_dbfs.push(mean_sq_to_dbfs(mean_sq));
+                    self.env_sq_sum = 0.0;
+                    self.env_count = 0;
+                }
                 if self.total_frames >= self.min_window_frames {
                     if let Some(m) = self.raw_meter.as_ref() {
                         if let Ok(momentary) = m.loudness_momentary() {
@@ -578,6 +603,12 @@ impl StreamingSessionAnalyzer {
                 self.raw_active_sum += mean_sq;
                 self.raw_active_count += 1;
             }
+        }
+        if self.env_count > 0 {
+            let mean_sq = self.env_sq_sum / self.env_count as f64;
+            self.sum_rms_envelope_dbfs.push(mean_sq_to_dbfs(mean_sq));
+            self.env_sq_sum = 0.0;
+            self.env_count = 0;
         }
         if self.hop_accum > 0 && self.total_frames >= self.min_window_frames {
             if let Some(m) = self.raw_meter.as_ref() {
@@ -646,7 +677,17 @@ impl StreamingSessionAnalyzer {
             raw_sum_peak_dbfs,
             raw_sum_crest_factor_db,
             top_energy_timestamps_sec,
+            sum_rms_envelope_dbfs: self.sum_rms_envelope_dbfs,
         }
+    }
+}
+
+#[inline]
+fn mean_sq_to_dbfs(mean_sq: f64) -> f32 {
+    if mean_sq <= 0.0 || !mean_sq.is_finite() {
+        f32::NEG_INFINITY
+    } else {
+        (10.0 * mean_sq.log10()) as f32
     }
 }
 
@@ -654,12 +695,13 @@ fn scan_raw_sum_streaming(
     tracks: &[StemTrack],
     n_frames: usize,
     sample_rate: u32,
-) -> (f32, f32, f32, Vec<f64>) {
+) -> (f32, f32, f32, Vec<f64>, Vec<f32>) {
     if n_frames == 0 || sample_rate == 0 {
         return (
             f32::NEG_INFINITY,
             f32::NEG_INFINITY,
             f32::NEG_INFINITY,
+            Vec::new(),
             Vec::new(),
         );
     }
@@ -674,6 +716,7 @@ fn scan_raw_sum_streaming(
 
     let mut meter = EbuR128::new(2, sample_rate, Mode::I | Mode::M).ok();
     let mut trajectory: Vec<(f64, f64)> = Vec::new();
+    let mut sum_rms_envelope_dbfs: Vec<f32> = Vec::with_capacity(n_frames.div_ceil(hop_frames));
 
     let mut raw_sum_peak_lin = 0.0_f32;
     let mut rms_block_sq = 0.0_f64;
@@ -720,6 +763,7 @@ fn scan_raw_sum_streaming(
             }
         }
 
+        let mut bin_sq_sum = 0.0_f64;
         for i in 0..len {
             let sl = chunk_l[i];
             let sr_s = chunk_r[i];
@@ -733,6 +777,7 @@ fn scan_raw_sum_streaming(
                 fallback_max_i = pos + i;
             }
 
+            bin_sq_sum += 0.5 * e_sum;
             rms_block_sq += 0.5 * e_sum;
             rms_block_count += 1;
             if rms_block_count == block_frames {
@@ -745,6 +790,7 @@ fn scan_raw_sum_streaming(
                 rms_block_count = 0;
             }
         }
+        sum_rms_envelope_dbfs.push(mean_sq_to_dbfs(bin_sq_sum / len as f64));
 
         if let Some(m) = meter.as_mut() {
             let planes: [&[f32]; 2] = [&chunk_l[..len], &chunk_r[..len]];
@@ -793,7 +839,13 @@ fn scan_raw_sum_streaming(
         fallback_max_e,
         fallback_max_i,
     );
-    (raw_sum_lufs, raw_sum_rms_dbfs, raw_sum_peak_dbfs, markers)
+    (
+        raw_sum_lufs,
+        raw_sum_rms_dbfs,
+        raw_sum_peak_dbfs,
+        markers,
+        sum_rms_envelope_dbfs,
+    )
 }
 
 /// Computes 50 ms gated RMS (`> -70.0 dBFS` block gate) per `docs/DSP_MATH.md` §1.1.

@@ -3,6 +3,7 @@
 pub mod ab_bypass;
 pub mod analysis;
 pub mod calibrate;
+pub mod cut_detect;
 pub mod flavor;
 pub mod limiter;
 pub mod master_macros;
@@ -18,7 +19,12 @@ pub use ab_bypass::{match_dry_buffer_to_wet_lufs, BypassMode, LoudnessMatchedByp
 pub use analysis::{
     analyze_session, analyze_session_with_mode, analyze_stem, apply_auto_trim_policy,
     compute_independent_auto_trim_db, linked_auto_trim_db_from_rms, should_auto_tame,
-    SessionAnalysis, StemAnalysis, StreamingSessionAnalyzer, TAME_KNEE_ENTRY_DBFS,
+    SessionAnalysis, StemAnalysis, StreamingSessionAnalyzer, RMS_ENVELOPE_BIN_SEC,
+    TAME_KNEE_ENTRY_DBFS,
+};
+pub use cut_detect::{
+    cuts_from_cue_markers, detect_cuts, detect_cuts_from_envelope, CutDetectionOptions,
+    DEFAULT_CUT_PADDING_SEC, DEFAULT_GAP_THRESHOLD_DBFS, DEFAULT_MIN_CUT_SEC, DEFAULT_MIN_GAP_SEC,
 };
 pub use calibrate::{
     calc_auto_calibrate_gain, calc_auto_calibrate_gain_db,

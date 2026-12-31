@@ -1541,3 +1541,215 @@ fn offline_pipeline_measures_auto_calibrate_before_per_channel_flavor() {
         live_cal_db
     );
 }
+
+#[test]
+fn pass1_rms_envelope_matches_between_ram_and_streaming() {
+    use crate::ingest::{AudioChunk, SessionProbe, TrackProbe};
+
+    let sr = 48_000u32;
+    // Include a partial trailing bin (4.35 s = 43 full 100 ms bins + 1 partial 50 ms bin).
+    let total_frames = (sr as usize * 435) / 100;
+    let mut left = vec![0.0_f32; total_frames];
+    let mut right = vec![0.0_f32; total_frames];
+    let mono: Vec<f32> = (0..total_frames)
+        .map(|i| {
+            let t = i as f32 / sr as f32;
+            if (0.5..1.8).contains(&t) || (3.2..4.35).contains(&t) {
+                0.25 * (2.0 * PI * 330.0 * t).sin()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    for i in 0..total_frames {
+        let t = i as f32 / sr as f32;
+        if (0.2..2.0).contains(&t) {
+            let s = 0.4 * (2.0 * PI * 440.0 * t).sin();
+            left[i] = s;
+            right[i] = s * 0.8;
+        }
+    }
+
+    let session = make_session(
+        sr,
+        vec![
+            StemTrack {
+                track_index: 1,
+                source_channels: (0, 1),
+                name: "Stereo".to_owned(),
+                audio: StemChannels::Stereo([left.clone(), right.clone()]),
+                is_silent: false,
+            },
+            StemTrack {
+                track_index: 2,
+                source_channels: (0, 0),
+                name: "Mono".to_owned(),
+                audio: StemChannels::Mono(mono.clone()),
+                is_silent: false,
+            },
+        ],
+    );
+
+    let ram = analyze_session(&session, -18.0, 12.0);
+    assert_eq!(ram.sum_rms_envelope_dbfs.len(), 44);
+
+    let probe = SessionProbe {
+        source_path: session.source_path.clone(),
+        source_kind: session.source_kind,
+        name: session.name.clone(),
+        metadata: session.metadata.clone(),
+        tracks: session
+            .tracks
+            .iter()
+            .map(|t| TrackProbe {
+                track_index: t.track_index,
+                source_channels: t.source_channels,
+                name: t.name.clone(),
+                is_stereo: matches!(t.audio, StemChannels::Stereo(_)),
+                is_silent: None,
+                peak_dbfs: None,
+                rms_dbfs: None,
+            })
+            .collect(),
+    };
+
+    // Feed non-aligned chunk size (1337 frames) to verify bin boundary handling.
+    let mut streaming = StreamingSessionAnalyzer::new(&probe, -18.0, 12.0);
+    let chunk_size = 1337usize;
+    let mut pos = 0usize;
+    while pos < total_frames {
+        let end = (pos + chunk_size).min(total_frames);
+        let chunk = AudioChunk {
+            start_frame: pos,
+            num_frames: end - pos,
+            tracks: vec![
+                StemChannels::Stereo([left[pos..end].to_vec(), right[pos..end].to_vec()]),
+                StemChannels::Mono(mono[pos..end].to_vec()),
+            ],
+        };
+        streaming.push_chunk(&chunk);
+        pos = end;
+    }
+    let streamed = streaming.finish();
+
+    assert_eq!(
+        ram.sum_rms_envelope_dbfs.len(),
+        streamed.sum_rms_envelope_dbfs.len()
+    );
+    for (i, (&a, &b)) in ram
+        .sum_rms_envelope_dbfs
+        .iter()
+        .zip(&streamed.sum_rms_envelope_dbfs)
+        .enumerate()
+    {
+        if a.is_finite() || b.is_finite() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "bin {i} mismatch: ram={a:.6} dBFS vs stream={b:.6} dBFS"
+            );
+        } else {
+            assert_eq!(a, b, "bin {i} non-finite mismatch");
+        }
+    }
+}
+
+#[test]
+fn quiet_gap_cut_detection_handles_splits_padding_and_edge_cases() {
+    let bin = RMS_ENVELOPE_BIN_SEC; // 0.1 s
+    let opts = CutDetectionOptions::default(); // -45 dBFS, min_gap=3.0s, min_cut=15.0s, pad=0.5s
+
+    // 1) All silence -> empty.
+    let silent = vec![f32::NEG_INFINITY; 600];
+    assert!(detect_cuts_from_envelope(&silent, bin, 60.0, &opts).is_empty());
+
+    // 2) Continuous audio with no gaps -> single Cut clamped to [0, duration].
+    let continuous = vec![-18.0_f32; 300];
+    let cuts = detect_cuts_from_envelope(&continuous, bin, 30.0, &opts);
+    assert_eq!(cuts.len(), 1);
+    assert_eq!(cuts[0].title, "Cut 01");
+    assert!((cuts[0].start_sec - 0.0).abs() < 1e-6);
+    assert!((cuts[0].end_sec - 30.0).abs() < 1e-6);
+
+    // 3) Clap (0.5s) + Song 1 (20s with a 1.5s internal pause) + 4.0s gap + Song 2 (18s) + tuning pluck (2s).
+    let mut env = vec![-60.0_f32; 600]; // 60 s total
+    // Clap at 1.0..1.5 s
+    for v in &mut env[10..15] {
+        *v = -10.0;
+    }
+    // Song 1 at 5.0..25.0 s with 1.5 s dip below threshold at 12.0..13.5 s (must NOT split)
+    for v in &mut env[50..250] {
+        *v = -20.0;
+    }
+    for v in &mut env[120..135] {
+        *v = -55.0;
+    }
+    // 4.0 s quiet gap at 25.0..29.0 s (must split)
+    // Song 2 at 29.0..47.0 s
+    for v in &mut env[290..470] {
+        *v = -22.0;
+    }
+    // Tuning pluck at 52.0..54.0 s (filtered out by min_cut = 15.0 s)
+    for v in &mut env[520..540] {
+        *v = -30.0;
+    }
+
+    let detected = detect_cuts_from_envelope(&env, bin, 60.0, &opts);
+    assert_eq!(detected.len(), 2, "got {detected:?}");
+    assert_eq!(detected[0].title, "Cut 01");
+    assert!((detected[0].start_sec - 4.5).abs() < 1e-6);
+    assert!((detected[0].end_sec - 25.5).abs() < 1e-6);
+    assert_eq!(detected[1].title, "Cut 02");
+    assert!((detected[1].start_sec - 28.5).abs() < 1e-6);
+    assert!((detected[1].end_sec - 47.5).abs() < 1e-6);
+}
+
+#[test]
+fn cue_markers_convert_to_sorted_titled_cuts() {
+    use crate::ingest::CueMarker;
+
+    let markers = vec![
+        CueMarker {
+            cue_id: 2,
+            sample_offset: 0,
+            time_seconds: 60.0,
+            label: "  ".to_owned(),
+        },
+        CueMarker {
+            cue_id: 1,
+            sample_offset: 0,
+            time_seconds: 12.5,
+            label: "Intro Jam".to_owned(),
+        },
+        CueMarker {
+            cue_id: 3,
+            sample_offset: 0,
+            time_seconds: 95.0,
+            label: "Finale".to_owned(),
+        },
+        // Duplicate timestamp & beyond-EOF marker should be ignored cleanly.
+        CueMarker {
+            cue_id: 4,
+            sample_offset: 0,
+            time_seconds: 60.0,
+            label: "Dup".to_owned(),
+        },
+        CueMarker {
+            cue_id: 5,
+            sample_offset: 0,
+            time_seconds: 150.0,
+            label: "OutOfBounds".to_owned(),
+        },
+    ];
+
+    let cuts = cuts_from_cue_markers(&markers, 120.0);
+    assert_eq!(cuts.len(), 3, "got {cuts:?}");
+    assert_eq!(cuts[0].title, "Intro Jam");
+    assert!((cuts[0].start_sec - 12.5).abs() < 1e-6);
+    assert!((cuts[0].end_sec - 60.0).abs() < 1e-6);
+    assert_eq!(cuts[1].title, "Cut 02");
+    assert!((cuts[1].start_sec - 60.0).abs() < 1e-6);
+    assert!((cuts[1].end_sec - 95.0).abs() < 1e-6);
+    assert_eq!(cuts[2].title, "Finale");
+    assert!((cuts[2].start_sec - 95.0).abs() < 1e-6);
+    assert!((cuts[2].end_sec - 120.0).abs() < 1e-6);
+}

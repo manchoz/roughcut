@@ -7,8 +7,9 @@ use roughcut_core::config::{
     OutputDirectoryMode, ResolvedTrackConfig, RuntimeOverrides, TrackOverride, WavBitDepth,
 };
 use roughcut_core::dsp::{
-    analyze_session_with_mode, process_session_with_progress, BypassMode, PipelineOptions,
-    PipelineOutput, SessionAnalysis,
+    analyze_session_with_mode, detect_cuts, process_session_with_progress, BypassMode,
+    CutDetectionOptions, PipelineOptions, PipelineOutput, SessionAnalysis,
+    DEFAULT_CUT_PADDING_SEC, DEFAULT_GAP_THRESHOLD_DBFS, DEFAULT_MIN_CUT_SEC, DEFAULT_MIN_GAP_SEC,
 };
 use roughcut_core::export::{
     export_cuts_streaming_with_analysis, export_session_owned, parse_timestamp_sec,
@@ -228,6 +229,22 @@ struct Cli {
     /// Export a specific Cut by 1-based index or case-insensitive title (repeatable)
     #[arg(long = "cut", value_name = "INDEX_OR_TITLE")]
     cut_selectors: Vec<String>,
+
+    /// Auto-detect Cut boundaries from Pass 1 100 ms RMS envelope quiet gaps
+    #[arg(long)]
+    detect_cuts: bool,
+
+    /// Quiet-gap threshold in dBFS for --detect-cuts (default: -45.0)
+    #[arg(long, value_name = "DB", allow_hyphen_values = true)]
+    gap_threshold: Option<f32>,
+
+    /// Minimum quiet-gap duration in seconds for --detect-cuts (default: 3.0)
+    #[arg(long, value_name = "SEC")]
+    min_gap: Option<f64>,
+
+    /// Minimum Cut length in seconds for --detect-cuts (default: 15.0)
+    #[arg(long, value_name = "SEC")]
+    min_cut: Option<f64>,
 }
 
 fn main() -> ExitCode {
@@ -285,6 +302,8 @@ fn main() -> ExitCode {
 fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), String> {
     let has_range_flags = cli.start.is_some() || cli.end.is_some();
     let has_cut_flags = cli.cuts || !cli.cut_selectors.is_empty();
+    let has_detect_param_flags =
+        cli.gap_threshold.is_some() || cli.min_gap.is_some() || cli.min_cut.is_some();
     if has_range_flags && has_cut_flags {
         return Err(
             "--cuts / --cut cannot be combined with --start / --end".to_owned(),
@@ -293,6 +312,24 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
     if cli.cuts && !cli.cut_selectors.is_empty() {
         return Err("--cuts cannot be combined with --cut".to_owned());
     }
+    if has_detect_param_flags && !cli.detect_cuts {
+        return Err("--gap-threshold / --min-gap / --min-cut require --detect-cuts".to_owned());
+    }
+    if cli.detect_cuts && has_range_flags {
+        return Err("--detect-cuts cannot be combined with --start / --end".to_owned());
+    }
+    if cli.detect_cuts && has_cut_flags {
+        return Err("--detect-cuts cannot be combined with --cuts / --cut".to_owned());
+    }
+    let detect_opts = if cli.detect_cuts {
+        Some(parse_cli_detect_options(
+            cli.gap_threshold,
+            cli.min_gap,
+            cli.min_cut,
+        )?)
+    } else {
+        None
+    };
 
     let export_range = parse_cli_export_range(cli.start.as_deref(), cli.end.as_deref())?;
 
@@ -349,7 +386,7 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         cli.hpf.as_deref(),
     );
 
-    if cli.save_session {
+    if cli.save_session && !cli.detect_cuts {
         let mut sidecar = existing_sidecar.clone().unwrap_or_default();
         if let Some(setup) = &cli.setup {
             sidecar.setup = Some(setup.clone());
@@ -396,8 +433,8 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         },
         auto_trim_mode: cli.auto_trim.map(AutoTrimMode::from),
         include_silent_tracks: cli.include_silent.then_some(true),
-        export: export_overrides,
-        tracks: track_overrides,
+        export: export_overrides.clone(),
+        tracks: track_overrides.clone(),
         ..Default::default()
     };
 
@@ -422,7 +459,7 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         ..Default::default()
     };
 
-    if cli.probe && cli.out.is_none() && cli.preview_wav.is_none() {
+    if cli.probe && !cli.detect_cuts && cli.out.is_none() && cli.preview_wav.is_none() {
         let probed = probe_session(input_path, &ingest_opts).map_err(|e| e.to_string())?;
         let available: Vec<usize> = probed.tracks.iter().map(|t| t.track_index).collect();
         warn_missing_track_overrides(&resolved.tracks, &available, None);
@@ -446,6 +483,96 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
 
     let mut flavor = create_flavor(resolved.flavor_engine);
     let progress_cb = progress.callback();
+
+    if let Some(opts) = detect_opts {
+        let sample_rate = session.metadata.sample_rate;
+        let total_frames = session
+            .tracks
+            .iter()
+            .map(|t| t.audio.len())
+            .max()
+            .unwrap_or(session.metadata.num_frames);
+        let analysis = analyze_session_with_mode(
+            &session,
+            resolved.auto_gain_target_dbfs,
+            resolved.tame_crest_threshold_db,
+            resolved.auto_trim_mode,
+        );
+        let detected = detect_cuts(&analysis, sample_rate, total_frames, &opts);
+
+        if cli.save_session {
+            let mut sidecar = existing_sidecar.clone().unwrap_or_default();
+            if let Some(setup) = &cli.setup {
+                sidecar.setup = Some(setup.clone());
+            }
+            if let Some(flavor) = &cli.flavor {
+                sidecar.flavor = Some(flavor.clone());
+            }
+            if cli.drive.is_some() {
+                sidecar.macros.drive = cli.drive;
+            }
+            if cli.glue.is_some() {
+                sidecar.macros.glue = cli.glue;
+            }
+            if cli.tone.is_some() {
+                sidecar.macros.tone = cli.tone;
+            }
+            if cli.width.is_some() {
+                sidecar.macros.width = cli.width;
+            }
+            if cli.include_silent {
+                sidecar.include_silent_tracks = Some(true);
+            }
+            if let Some(mode) = cli.auto_trim {
+                sidecar.auto_trim_mode = Some(AutoTrimMode::from(mode));
+            }
+            apply_export_overrides_to_sidecar(&mut sidecar.export, &export_overrides);
+            merge_track_overrides_into_sidecar(
+                &mut sidecar.tracks,
+                &track_overrides,
+                cli.only.is_some(),
+            );
+            sidecar.cuts = detected.clone();
+            ConfigStore::save_sidecar(&sidecar_path, &sidecar).map_err(|e| e.to_string())?;
+            progress.finish();
+            println!(
+                "Saved session sidecar: {} ({} detected cuts)",
+                sidecar_path.display(),
+                detected.len()
+            );
+        } else {
+            progress.finish();
+        }
+
+        if cli.probe || (cli.out.is_none() && cli.preview_wav.is_none()) {
+            print_detected_cuts(&session, &detected, &opts);
+        }
+
+        if cli.out.is_some() {
+            if detected.is_empty() {
+                return Err("no Cuts detected matching the requested thresholds".to_owned());
+            }
+            let engine = resolved.flavor_engine;
+            let mut make_flavor = move || create_flavor(engine);
+            let bypass = bypass_mode_from_cli(cli.bypass);
+            let report = export_cuts_streaming_with_analysis(
+                &session,
+                Some(&analysis),
+                &mut make_flavor,
+                &resolved,
+                &detected,
+                &ExportOptions {
+                    bypass,
+                    date_override: None,
+                    range: None,
+                    progress: progress_cb.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            print_multi_cut_report(&report, sample_rate);
+        }
+        return Ok(());
+    }
 
     let should_export = selected_cuts.is_some()
         || cli.out.is_some()
@@ -805,6 +932,71 @@ fn print_export_report(report: &ExportReport, sample_rate: u32) {
             format_db(art.finalizer.final_true_peak_dbtp),
             format_timestamp(dur_sec),
             rate_str
+        );
+    }
+}
+
+fn parse_cli_detect_options(
+    gap_threshold: Option<f32>,
+    min_gap: Option<f64>,
+    min_cut: Option<f64>,
+) -> Result<CutDetectionOptions, String> {
+    let silence_threshold_dbfs = gap_threshold.unwrap_or(DEFAULT_GAP_THRESHOLD_DBFS);
+    if !silence_threshold_dbfs.is_finite() {
+        return Err(format!(
+            "invalid --gap-threshold '{silence_threshold_dbfs}': must be finite"
+        ));
+    }
+    let min_gap_sec = min_gap.unwrap_or(DEFAULT_MIN_GAP_SEC);
+    if !min_gap_sec.is_finite() || min_gap_sec < 0.0 {
+        return Err(format!(
+            "invalid --min-gap '{min_gap_sec}': must be finite and >= 0"
+        ));
+    }
+    let min_cut_sec = min_cut.unwrap_or(DEFAULT_MIN_CUT_SEC);
+    if !min_cut_sec.is_finite() || min_cut_sec < 0.0 {
+        return Err(format!(
+            "invalid --min-cut '{min_cut_sec}': must be finite and >= 0"
+        ));
+    }
+    Ok(CutDetectionOptions {
+        silence_threshold_dbfs,
+        min_gap_sec,
+        min_cut_sec,
+        padding_sec: DEFAULT_CUT_PADDING_SEC,
+    })
+}
+
+fn print_detected_cuts(
+    session: &MultitrackSession,
+    cuts: &[CutDefinition],
+    opts: &CutDetectionOptions,
+) {
+    print_session_header(
+        &session.name,
+        &session.source_path,
+        session.source_kind,
+        &session.metadata,
+    );
+    println!(
+        "Detect  : threshold {:.1} dBFS | min gap {:.1} s | min cut {:.1} s | padding {:.1} s",
+        opts.silence_threshold_dbfs, opts.min_gap_sec, opts.min_cut_sec, opts.padding_sec
+    );
+    if cuts.is_empty() {
+        println!("Cuts    : 0 detected");
+        return;
+    }
+    println!();
+    println!("{:<4} {:<16} {:>10} {:>10} {:>10}", "#", "TITLE", "START", "END", "DURATION");
+    println!("{}", "-".repeat(54));
+    for (idx, cut) in cuts.iter().enumerate() {
+        println!(
+            "{:<4} {:<16} {:>10} {:>10} {:>10}",
+            idx + 1,
+            truncate_label(&cut.title, 16),
+            format_timestamp(cut.start_sec),
+            format_timestamp(cut.end_sec),
+            format_timestamp(cut.end_sec - cut.start_sec),
         );
     }
 }
@@ -2065,5 +2257,141 @@ mod tests {
         assert_eq!(sel_names.len(), 2);
         assert!(sel_names[0].starts_with("01_Opener_["));
         assert!(sel_names[1].starts_with("02_Closer_["));
+    }
+
+    #[test]
+    fn cli_detect_cuts_conflicts_probe_save_session_and_export() {
+        let dir = TempDirGuard::new("detect_cuts_cli");
+        let cfg_dir = dir.path().join("cfg");
+        let out_dir = dir.path().join("out");
+        let in_wav = dir.path().join("jam_detect.wav");
+        let sr = 48_000u32;
+
+        // Build a 10 s session: [0..0.5s silence] [0.5..3.0s tone] [3.0..6.0s silence] [6.0..9.0s tone] [9.0..10.0s silence]
+        let total = sr as usize * 10;
+        let s1_start = sr as usize / 2;
+        let s1_end = sr as usize * 3;
+        let s2_start = sr as usize * 6;
+        let s2_end = sr as usize * 9;
+        let samples: Vec<f32> = (0..total)
+            .map(|i| {
+                let active = (i >= s1_start && i < s1_end) || (i >= s2_start && i < s2_end);
+                if active {
+                    0.25 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        write_preview_wav_24bit(&in_wav, &samples, &samples, sr).expect("write wav");
+
+        let store = ConfigStore::resolve(Some(&cfg_dir)).expect("config store");
+
+        // 1) Mutual exclusivity with --start / --end and --cuts / --cut.
+        for bad_args in [
+            vec!["--detect-cuts", "--start", "0", "--end", "2"],
+            vec!["--detect-cuts", "--cuts"],
+            vec!["--detect-cuts", "--cut", "1"],
+            vec!["--gap-threshold", "-40"],
+        ] {
+            let mut argv = vec!["roughcut", "--config-dir", cfg_dir.to_str().unwrap()];
+            argv.extend(bad_args);
+            argv.push("--no-progress");
+            argv.push(in_wav.to_str().unwrap());
+            let cli = Cli::try_parse_from(argv).expect("parse conflict args");
+            let err = run_session(&store, &in_wav, &cli).expect_err("expected conflict error");
+            assert!(!err.is_empty());
+        }
+        assert!(!out_dir.exists());
+
+        // 2) --detect-cuts --probe prints table without rendering or writing sidecar.
+        let probe_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--detect-cuts",
+            "--gap-threshold",
+            "-40",
+            "--min-gap",
+            "2.0",
+            "--min-cut",
+            "1.5",
+            "--probe",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --detect-cuts --probe");
+        run_session(&store, &in_wav, &probe_cli).expect("run --detect-cuts --probe");
+        let sidecar_path = ConfigStore::sidecar_path_for_source(&in_wav);
+        assert!(!sidecar_path.exists(), "--probe must not create sidecar");
+        assert!(!out_dir.exists(), "--probe must not create output dir");
+
+        // 3) --detect-cuts --save-session writes detected cuts to <session>.roughcut.toml without rendering.
+        let save_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--detect-cuts",
+            "--gap-threshold",
+            "-40",
+            "--min-gap",
+            "2.0",
+            "--min-cut",
+            "1.5",
+            "--save-session",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --detect-cuts --save-session");
+        run_session(&store, &in_wav, &save_cli).expect("run --detect-cuts --save-session");
+        let saved = ConfigStore::load_sidecar(&sidecar_path)
+            .expect("load saved sidecar")
+            .expect("sidecar should exist");
+        assert_eq!(saved.cuts.len(), 2, "expected 2 detected cuts: {:?}", saved.cuts);
+        assert_eq!(saved.cuts[0].title, "Cut 01");
+        assert_eq!(saved.cuts[1].title, "Cut 02");
+        assert!((saved.cuts[0].start_sec - 0.0).abs() < 0.15);
+        assert!((saved.cuts[0].end_sec - 3.5).abs() < 0.15);
+        assert!((saved.cuts[1].start_sec - 5.5).abs() < 0.15);
+        assert!((saved.cuts[1].end_sec - 9.5).abs() < 0.15);
+
+        // 4) --detect-cuts --out wav renders all detected Cuts directly.
+        let export_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--detect-cuts",
+            "--gap-threshold",
+            "-40",
+            "--min-gap",
+            "2.0",
+            "--min-cut",
+            "1.5",
+            "--out",
+            "wav",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--no-cover",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --detect-cuts --out wav");
+        run_session(&store, &in_wav, &export_cli).expect("run --detect-cuts --out wav");
+
+        let subdirs: Vec<PathBuf> = fs::read_dir(&out_dir)
+            .expect("read out dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(subdirs.len(), 1);
+        let mut names: Vec<String> = fs::read_dir(&subdirs[0])
+            .expect("read cuts subdir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 2, "expected 2 rendered cuts, got {names:?}");
+        assert!(names[0].starts_with("01_Cut 01_["), "got {}", names[0]);
+        assert!(names[1].starts_with("02_Cut 02_["), "got {}", names[1]);
     }
 }

@@ -765,6 +765,7 @@ fn bypass_changes_clear_stale_exports_and_preserve_active_renders() {
             raw_sum_peak_dbfs: -1.0,
             raw_sum_crest_factor_db: 13.0,
             top_energy_timestamps_sec: Vec::new(),
+            sum_rms_envelope_dbfs: Vec::new(),
         },
         sum_metrics: StereoSumMetrics {
             integrated_lufs: -14.0,
