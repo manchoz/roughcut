@@ -282,44 +282,40 @@ impl RoughCutApp {
             ExportUiState::Idle | ExportUiState::Failed(_) => {
                 let can_render = has_session && analysis_ready;
                 let effective_scope = self.state.effective_export_scope();
-                let loop_tag = self.state.session.as_ref().and_then(|s| {
-                    let (start, end) = s.loop_range?;
-                    if end <= start {
-                        return None;
-                    }
-                    let sr = f64::from(s.sample_rate());
-                    Some(roughcut_core::export::format_range_tag(
-                        start as f64 / sr,
-                        end as f64 / sr,
-                    ))
-                });
-                let has_loop = loop_tag.is_some();
+                let loop_tag = self
+                    .state
+                    .valid_loop_range_secs()
+                    .map(|(start_sec, end_sec)| {
+                        roughcut_core::export::format_range_tag(start_sec, end_sec)
+                    });
                 let mut scope_change = None;
 
-                let (btn_label, highlight, btn_tip) = match &self.state.export_state {
-                    ExportUiState::Idle => {
-                        let label = if has_session && !analysis_ready {
-                            "Analyzing…"
-                        } else {
-                            "RENDER"
-                        };
-                        let tip = if has_session && !analysis_ready {
-                            "Waiting for background Pass 1 analysis to finish".to_owned()
-                        } else if let (ExportScope::Loop, Some(tag)) = (effective_scope, &loop_tag)
-                        {
-                            format!("Render [A, B] loop ({tag}) (⌘E)")
-                        } else {
-                            "Render full session in selected formats (⌘E)".to_owned()
-                        };
-                        (label, None, tip)
-                    }
-                    ExportUiState::Failed(err) => (
-                        "RETRY RENDER",
-                        Some(CLIP_RED),
-                        format!("Last export failed: {err}\nClick to retry (⌘E)"),
-                    ),
-                    _ => unreachable!(),
-                };
+                let (btn_label, highlight, btn_tip) =
+                    if let ExportUiState::Failed(err) = &self.state.export_state {
+                        (
+                            "RETRY RENDER",
+                            Some(CLIP_RED),
+                            format!("Last export failed: {err}\nClick to retry (⌘E)"),
+                        )
+                    } else if has_session && !analysis_ready {
+                        (
+                            "Analyzing…",
+                            None,
+                            "Waiting for background Pass 1 analysis to finish".to_owned(),
+                        )
+                    } else if let (ExportScope::Loop, Some(tag)) = (effective_scope, &loop_tag) {
+                        (
+                            "RENDER",
+                            None,
+                            format!("Render [A, B] loop ({tag}) (⌘E)"),
+                        )
+                    } else {
+                        (
+                            "RENDER",
+                            None,
+                            "Render full session in selected formats (⌘E)".to_owned(),
+                        )
+                    };
 
                 // Exact `224 px` row: `74 px` scope bank + `4 px` gap + `146 px` RENDER plate.
                 ui.allocate_ui_with_layout(
@@ -330,11 +326,8 @@ impl RoughCutApp {
                         scope_change = draw_export_scope_bank(
                             ui,
                             effective_scope,
-                            has_loop,
                             loop_tag.as_deref(),
                             accent,
-                            74.0,
-                            40.0,
                         );
                         ui.allocate_ui(egui::vec2(146.0, 40.0), |ui| {
                             let resp =
@@ -496,14 +489,12 @@ impl RoughCutApp {
 fn draw_export_scope_bank(
     ui: &mut egui::Ui,
     scope: ExportScope,
-    has_loop: bool,
     loop_tag: Option<&str>,
     accent: egui::Color32,
-    width: f32,
-    height: f32,
 ) -> Option<ExportScope> {
+    let has_loop = loop_tag.is_some();
     let (bank_rect, _) =
-        ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(74.0, 40.0), egui::Sense::hover());
     if !ui.is_rect_visible(bank_rect) {
         return None;
     }

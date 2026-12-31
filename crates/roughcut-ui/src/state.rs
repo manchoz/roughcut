@@ -349,15 +349,22 @@ impl AppState {
         self.export_scope = ExportScope::Full;
     }
 
+    /// Returns the active `[A, B]` loop range in seconds when a non-empty loop range exists.
+    #[must_use]
+    pub fn valid_loop_range_secs(&self) -> Option<(f64, f64)> {
+        let sess = self.session.as_ref()?;
+        let (start_frame, end_frame) = sess.loop_range?;
+        if end_frame <= start_frame {
+            return None;
+        }
+        let sr = f64::from(sess.sample_rate());
+        Some((start_frame as f64 / sr, end_frame as f64 / sr))
+    }
+
     /// Returns the active export scope, falling back to `Full` if no loop range is set.
     #[must_use]
     pub fn effective_export_scope(&self) -> ExportScope {
-        let has_valid_loop = self
-            .session
-            .as_ref()
-            .and_then(|s| s.loop_range)
-            .is_some_and(|(start, end)| end > start);
-        if self.export_scope == ExportScope::Loop && has_valid_loop {
+        if self.export_scope == ExportScope::Loop && self.valid_loop_range_secs().is_some() {
             ExportScope::Loop
         } else {
             ExportScope::Full
@@ -367,13 +374,8 @@ impl AppState {
     /// Sets the export scope, clamping `Loop` to `Full` when no valid loop range exists.
     /// Returns `true` if the stored scope changed.
     pub fn set_export_scope(&mut self, scope: ExportScope) -> bool {
-        let has_valid_loop = self
-            .session
-            .as_ref()
-            .and_then(|s| s.loop_range)
-            .is_some_and(|(start, end)| end > start);
         let next = match scope {
-            ExportScope::Loop if has_valid_loop => ExportScope::Loop,
+            ExportScope::Loop if self.valid_loop_range_secs().is_some() => ExportScope::Loop,
             _ => ExportScope::Full,
         };
         if self.export_scope == next {
@@ -390,16 +392,8 @@ impl AppState {
         if self.effective_export_scope() != ExportScope::Loop {
             return None;
         }
-        let sess = self.session.as_ref()?;
-        let (start_frame, end_frame) = sess.loop_range?;
-        if end_frame <= start_frame {
-            return None;
-        }
-        let sr = f64::from(sess.sample_rate());
-        Some(ExportRange::new(
-            start_frame as f64 / sr,
-            Some(end_frame as f64 / sr),
-        ))
+        let (start_sec, end_sec) = self.valid_loop_range_secs()?;
+        Some(ExportRange::new(start_sec, Some(end_sec)))
     }
 
     /// Persists the current `global_config` (including `ui.mode`) cleanly to disk.

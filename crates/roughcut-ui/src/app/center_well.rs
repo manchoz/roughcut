@@ -691,14 +691,7 @@ impl RoughCutApp {
                     self.seek_clamped(frame);
                 }
                 WaveformAction::SetLoop(range_opt) => {
-                    if let Some(sess) = &mut self.state.session {
-                        sess.loop_range = range_opt;
-                        sess.loop_enabled = range_opt.is_some();
-                    }
-                    self.audio_engine.set_loop(range_opt);
-                    if range_opt.is_none() && self.state.set_export_scope(ExportScope::Full) {
-                        self.reset_done_export_state();
-                    }
+                    self.set_loop_range(range_opt);
                 }
             }
         }

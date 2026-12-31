@@ -1484,7 +1484,30 @@ fn loop_scope_start_export_renders_range_wav_and_done_state() {
     assert_eq!(artifact.trimmed_leading_frames, 0);
 
     // Rendering the Done state shows DONE — REVEAL and COPY without panicking.
-    let _ = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+    let done_out = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+    fn collect_done_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_done_text(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut labels = Vec::new();
+    for s in &done_out.shapes {
+        collect_done_text(&s.shape, &mut labels);
+    }
+    assert!(
+        labels.iter().any(|t| t == "DONE — REVEAL"),
+        "expected DONE — REVEAL after loop export completion (got: {labels:?})"
+    );
+    assert!(
+        labels.iter().any(|t| t == "COPY"),
+        "expected COPY after loop export completion (got: {labels:?})"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
