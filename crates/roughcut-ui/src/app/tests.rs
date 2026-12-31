@@ -1,0 +1,1280 @@
+//! Unit and headless UI layout tests for `RoughCutApp`.
+
+use super::*;
+use crate::state::TrackUiState;
+use roughcut_core::config::{MacroSettings, MetadataOverrides};
+use roughcut_core::dsp::{WaveformBin, WaveformOverview};
+use roughcut_core::ingest::{
+    MultitrackSession, SessionMetadata, SessionProbe, SourceKind, StemChannels, StemTrack,
+    TrackProbe,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_config_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "roughcut_ui_app_test_{tag}_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn attach_dummy_session(app: &mut RoughCutApp) {
+    let sr = 48_000_u32;
+    let frames = 48_000 * 20;
+    let session = Arc::new(MultitrackSession {
+        source_path: PathBuf::from("/tmp/app_test.wav"),
+        source_kind: SourceKind::WavFile,
+        name: "app_test".to_owned(),
+        metadata: SessionMetadata {
+            sample_rate: sr,
+            bit_depth: 24,
+            num_frames: frames,
+            bpm_acid: None,
+            bpm_detected: None,
+            bwf: None,
+            cue_markers: Vec::new(),
+            raw_riff_chunks: Vec::new(),
+        },
+        tracks: vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 1),
+            name: "Bass".to_owned(),
+            audio: StemChannels::Mono(vec![0.1; frames]),
+            is_silent: false,
+        }],
+    });
+    let probe = SessionProbe {
+        source_path: session.source_path.clone(),
+        source_kind: session.source_kind,
+        name: session.name.clone(),
+        metadata: session.metadata.clone(),
+        tracks: session
+            .tracks
+            .iter()
+            .map(|t| TrackProbe {
+                track_index: t.track_index,
+                source_channels: t.source_channels,
+                name: t.name.clone(),
+                is_stereo: matches!(t.audio, StemChannels::Stereo(_)),
+                is_silent: Some(t.is_silent),
+                peak_dbfs: None,
+                rms_dbfs: None,
+            })
+            .collect(),
+    };
+    let analysis = roughcut_core::dsp::analyze_session(&session, -18.0, 16.0);
+    let resolved = app.state.build_resolved_config(false).expect("resolved");
+    let raw_wf = WaveformOverview {
+        bins: vec![WaveformBin::default(); 16],
+        left_bins: vec![WaveformBin::default(); 16],
+        right_bins: vec![WaveformBin::default(); 16],
+        total_frames: frames,
+        sample_rate: sr,
+    };
+    let n_tracks = probe.tracks.len();
+    app.state.apply_probed_session(
+        probe,
+        1024 * 1024,
+        PathBuf::from("/tmp/app_test.roughcut.toml"),
+        false,
+        MetadataOverrides::default(),
+        &vec![0.0; n_tracks],
+        &vec![false; n_tracks],
+        resolved,
+        true,
+        &vec![false; n_tracks],
+    );
+    if let Some(s) = &mut app.state.session {
+        s.session = Some(session);
+        s.analysis = Some(analysis);
+        s.raw_waveform = raw_wf;
+        s.is_ram_promoted = true;
+    }
+}
+
+#[test]
+fn app_flavor_switch_and_loop_toggle_semantics() {
+    let dir = temp_config_dir("flavor_loop");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    app.state.macros = MacroSettings {
+        drive: 0.85,
+        glue: 0.65,
+        tone: -0.20,
+        width: 1.30,
+    };
+    app.select_flavor_engine(FlavorEngine::VcaBus);
+    assert_eq!(app.state.flavor_engine, FlavorEngine::VcaBus);
+    assert!((app.state.macros.drive - 0.85).abs() < 1e-6);
+
+    attach_dummy_session(&mut app);
+    app.toggle_loop(48_000 * 10);
+    let sess = app.state.session.as_ref().expect("session");
+    assert!(sess.loop_enabled);
+    let (ls, le) = sess.loop_range.expect("12s loop created");
+    assert_eq!(le - ls, 48_000 * 12);
+
+    app.toggle_loop(48_000 * 10);
+    assert!(!app.state.session.as_ref().expect("session").loop_enabled);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn app_headless_update_renders_empty_and_loaded_frames() {
+    let dir = temp_config_dir("headless_frame");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1360.0, 760.0),
+        )),
+        ..Default::default()
+    };
+
+    // Render empty state frame without panicking.
+    let _ = ctx.run(raw_input.clone(), |ctx| {
+        app.update_ui(ctx);
+    });
+
+    // Attach a loaded session with an active solo track and render ConfirmSolo + loaded + INFO UI.
+    attach_dummy_session(&mut app);
+    if let Some(sess) = &mut app.state.session {
+        sess.tracks[0] = TrackUiState {
+            solo: true,
+            ..sess.tracks[0].clone()
+        };
+    }
+    assert!(app.state.any_solo_active());
+    app.state.export_state = ExportUiState::ConfirmSolo;
+    app.info_overlay_open = true;
+
+    let _ = ctx.run(raw_input.clone(), |ctx| {
+        app.update_ui(ctx);
+    });
+
+    // Also exercise the live loading readout overlay with probe + analysis populated.
+    app.info_overlay_open = false;
+    app.state.loading_path = Some(PathBuf::from("/tmp/jam.tp7"));
+    app.state.loading_progress = Some(ProgressEvent::determinate(
+        ProgressStage::Analysis,
+        0.75,
+        "Analyzing stems",
+    ));
+    let _ = ctx.run(raw_input, |ctx| {
+        app.update_ui(ctx);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn app_peak_hold_decay_and_min_viewport_states() {
+    let dir = temp_config_dir("peak_hold_min");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    attach_dummy_session(&mut app);
+
+    let mut tel = TelemetrySnapshot::default();
+    tel.stem_peaks_l[0] = 0.8;
+    tel.stem_peaks_r[0] = 0.6;
+    app.update_stem_peak_holds(&tel);
+    assert_eq!(app.stem_peak_holds.len(), 1);
+    assert!((app.stem_peak_holds[0].0 - 0.8).abs() < 1e-6);
+    assert!((app.stem_peak_holds[0].1 - 0.6).abs() < 1e-6);
+
+    // Within hold window (< 450 ms), peak-hold stays latched when input drops.
+    tel.stem_peaks_l[0] = 0.0;
+    tel.stem_peaks_r[0] = 0.0;
+    app.last_frame_instant = Instant::now() - Duration::from_millis(100);
+    app.update_stem_peak_holds(&tel);
+    assert!((app.stem_peak_holds[0].0 - 0.8).abs() < 1e-6);
+
+    // Exhaust hold timer and decay over several steps.
+    for _ in 0..8 {
+        app.last_frame_instant = Instant::now() - Duration::from_millis(100);
+        app.update_stem_peak_holds(&tel);
+    }
+    assert!(app.stem_peak_holds[0].0 < 0.8);
+
+    // Verify min viewport (1020 x 640) renders Rendering state and collapsed drawer cleanly.
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+    let min_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1020.0, 640.0),
+        )),
+        ..Default::default()
+    };
+    app.state.export_state = ExportUiState::Rendering(ProgressEvent::determinate(
+        ProgressStage::Precondition,
+        0.5,
+        "Encoding WAV",
+    ));
+    let _ = ctx.run(min_input.clone(), |ctx| {
+        app.update_ui(ctx);
+    });
+    app.state.stems_drawer_open = false;
+    let _ = ctx.run(min_input, |ctx| {
+        app.update_ui(ctx);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn app_polish_pass_full_width_bottom_bar_and_rack_geometry() {
+    let dir = temp_config_dir("polish_geometry");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    attach_dummy_session(&mut app);
+    app.state.stems_drawer_open = true;
+
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1360.0, 760.0),
+        )),
+        ..Default::default()
+    };
+
+    // Run 2 frames so egui panel sizes settle.
+    let mut last_output = None;
+    let mut center_rect = egui::Rect::NOTHING;
+    for _ in 0..2 {
+        last_output = Some(ctx.run(input.clone(), |ctx| {
+            app.update_ui(ctx);
+            center_rect = ctx.available_rect();
+        }));
+    }
+    let output = last_output.expect("frame output");
+
+    let bottom_bar_rect = output.shapes.iter().find_map(|clipped| {
+        if let egui::epaint::Shape::Rect(r) = &clipped.shape {
+            if r.fill == BG_PANEL
+                && (r.rect.width() - 1360.0).abs() < 1.0
+                && r.rect.bottom() >= 759.0
+            {
+                return Some(r.rect);
+            }
+        }
+        None
+    });
+    let bottom_rect = bottom_bar_rect.expect("full-width bottom_bar BG_PANEL rect");
+    assert!(
+        bottom_rect.height() >= 152.0,
+        "bottom_bar height expected >= 152.0, got {bottom_rect:?}"
+    );
+    assert!(
+        (center_rect.left() - STEMS_DEFAULT_WIDTH).abs() < 1.0,
+        "stems_drawer width expected {STEMS_DEFAULT_WIDTH}, got {}",
+        center_rect.left()
+    );
+    assert!(
+        (center_rect.top() - 62.0).abs() < 1.0,
+        "top_bar height expected 62.0, got {}",
+        center_rect.top()
+    );
+    assert!(
+        (center_rect.bottom() - bottom_rect.top()).abs() < 1.0,
+        "center bottom {} should meet bottom_bar top {}",
+        center_rect.bottom(),
+        bottom_rect.top()
+    );
+
+    // Verify 6-track STEMS drawer never clips/paints past `bottom_bar.top()`.
+    if let Some(sess) = &mut app.state.session {
+        while sess.tracks.len() < 6 {
+            let mut cloned = sess.tracks[0].clone();
+            cloned.track_index = sess.tracks.len() + 1;
+            sess.tracks.push(cloned);
+        }
+    }
+    let multi_output = ctx.run(input.clone(), |ctx| {
+        app.update_ui(ctx);
+    });
+    for clipped in &multi_output.shapes {
+        if clipped.clip_rect.left() < center_rect.left() - 1.0
+            && clipped.clip_rect.top() >= center_rect.top() - 1.0
+            && clipped.clip_rect.right() <= center_rect.left() + 1.0
+        {
+            assert!(
+                clipped.clip_rect.bottom() <= bottom_rect.top() + 0.5,
+                "stems_drawer clip_rect {:?} overflowed bottom_bar top {}",
+                clipped.clip_rect,
+                bottom_rect.top()
+            );
+        }
+    }
+
+    // Exercise minimum 1020x640 viewport for clean layout without overflow.
+    let min_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1020.0, 640.0),
+        )),
+        ..Default::default()
+    };
+    let min_output = ctx.run(min_input, |ctx| {
+        app.update_ui(ctx);
+    });
+    assert!(!min_output.shapes.is_empty());
+
+    // Exercise bypassed and looped Option 1 waveform frames.
+    app.state.bypass = BypassMode::Matched;
+    app.toggle_loop(48_000 * 10);
+    let _ = ctx.run(input, |ctx| {
+        app.update_ui(ctx);
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn top_bar_never_overlaps_flavor_pills_and_presets_at_min_width() {
+    let dir = temp_config_dir("top_bar_overlap");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    attach_dummy_session(&mut app);
+    app.state.stems_drawer_open = true;
+
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+
+    for (w, h, stems_w) in [
+        (1020.0_f32, 640.0_f32, STEMS_DEFAULT_WIDTH),
+        (1020.0_f32, 640.0_f32, STEMS_MAX_WIDTH),
+        (1060.0_f32, 680.0_f32, STEMS_DEFAULT_WIDTH),
+        (1120.0_f32, 700.0_f32, STEMS_DEFAULT_WIDTH),
+        (1180.0_f32, 720.0_f32, STEMS_DEFAULT_WIDTH),
+    ] {
+        app.stems_panel_width = stems_w;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, h),
+            )),
+            ..Default::default()
+        };
+
+        let mut last_output = None;
+        for _ in 0..2 {
+            last_output = Some(ctx.run(input.clone(), |ctx| {
+                app.update_ui(ctx);
+            }));
+        }
+        let output = last_output.expect("frame output");
+
+        let mut vca_max_x: Option<f32> = None;
+        let mut presets_min_x: Option<f32> = None;
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(text_shape) = &clipped.shape {
+                if text_shape.pos.y < 62.0 {
+                    let txt = text_shape.galley.text();
+                    let bounds = text_shape.galley.rect.translate(text_shape.pos.to_vec2());
+                    if txt == "VCA BUS" {
+                        vca_max_x = Some(bounds.max.x);
+                    } else if txt == "PRESETS" {
+                        presets_min_x = Some(bounds.min.x);
+                    }
+                }
+            }
+        }
+
+        let vca_x = vca_max_x.expect("VCA BUS text in top_bar");
+        let pre_x = presets_min_x.expect("PRESETS text in top_bar");
+        assert!(
+            vca_x + 4.0 <= pre_x,
+            "VCA BUS ({vca_x}) overlapped PRESETS ({pre_x}) at {w}x{h} (stems_w={stems_w})"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn track_strip_layout_centers_mid_controls_and_aligns_trk_with_ms() {
+    // 1. Pure geometry check across min/default/max drawer widths:
+    //    visual gap (VU right -> M left) matches visual gap (S right -> TRIM dial left).
+    const TRIM_DIAL_LEFT_INSET: f32 = 33.0 - 38.0 * 0.45; // 15.9 px inside 66 px right_col
+    for drawer_w in [STEMS_MIN_WIDTH, STEMS_DEFAULT_WIDTH, STEMS_MAX_WIDTH] {
+        let content_w = drawer_w - 28.0;
+        let layout = TrackStripLayout::compute(egui::vec2(content_w, 84.0));
+        let visual_left_gap = layout.gap_left;
+        let visual_right_gap = layout.gap_right + TRIM_DIAL_LEFT_INSET;
+        assert!(
+            (visual_left_gap - visual_right_gap).abs() < 0.5,
+            "mid column not centered at drawer_w={drawer_w}: left={visual_left_gap}, right={visual_right_gap}"
+        );
+        assert_eq!(layout.mid_col_w, 52.0);
+        assert_eq!(layout.top_row_h, 20.0);
+    }
+    assert_eq!(
+        TrackStripLayout::left_stack_height(),
+        TrackStripLayout::MID_STACK_H,
+        "left column stack (header + meter + quick info) must match middle column height without inflating strip"
+    );
+
+    // Quick info formatting tiers: silent, narrow, default, wide.
+    let mut sample_track = TrackUiState {
+        track_index: 1,
+        name: "TRK 01".to_owned(),
+        is_stereo: true,
+        is_silent: false,
+        auto_trim_db: 2.4,
+        crest_factor_db: 12.1,
+        gated_rms_dbfs: -18.4,
+        auto_tame_recommended: false,
+        trim_db: 0.0,
+        pan: 0.0,
+        tame: false,
+        mute: false,
+        solo: false,
+        polarity_invert: false,
+        rumble_cut: false,
+        user_touched: false,
+    };
+    assert_eq!(format_track_quick_info(&sample_track, 120.0), "ST · -18 dB · CF 12");
+    assert_eq!(format_track_quick_info(&sample_track, 150.0), "ST · -18.4 dB · CF 12.1");
+    assert_eq!(
+        format_track_quick_info(&sample_track, 220.0),
+        "ST · -18.4 dB · CF 12.1 · AUTO +2.4"
+    );
+    sample_track.is_stereo = false;
+    sample_track.is_silent = true;
+    assert_eq!(format_track_quick_info(&sample_track, 150.0), "MONO · SILENT");
+
+    // 2. Headless rendered frame check: `TRK 01` and `M`/`S` share the exact vertical center.
+    let dir = temp_config_dir("track_strip_align");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    attach_dummy_session(&mut app);
+    app.state.stems_drawer_open = true;
+
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 820.0),
+        )),
+        ..Default::default()
+    };
+    let mut last_output = None;
+    for _ in 0..2 {
+        last_output = Some(ctx.run(input.clone(), |ctx| {
+            app.update_ui(ctx);
+        }));
+    }
+    let output = last_output.expect("frame output");
+
+    // Embossed `TRK 01` emits 3 text passes (-0.5, +1.0, 0.0); take the middle (primary) y.
+    let mut trk_ys = Vec::new();
+    let mut m_y: Option<f32> = None;
+    let mut s_y: Option<f32> = None;
+    for clipped in &output.shapes {
+        if let egui::epaint::Shape::Text(text_shape) = &clipped.shape {
+            if text_shape.pos.x < STEMS_DEFAULT_WIDTH && text_shape.pos.y > 60.0 {
+                let txt = text_shape.galley.text();
+                let bounds = text_shape.galley.rect.translate(text_shape.pos.to_vec2());
+                if txt == "TRK 01" {
+                    trk_ys.push(bounds.center().y);
+                } else if txt == "M" && m_y.is_none() {
+                    m_y = Some(bounds.center().y);
+                } else if txt == "S" && s_y.is_none() {
+                    s_y = Some(bounds.center().y);
+                }
+            }
+        }
+    }
+
+    assert_eq!(trk_ys.len(), 3, "expected 3 recessed passes for TRK 01");
+    trk_ys.sort_by(f32::total_cmp);
+    let trk_center_y = trk_ys[1];
+    let m_center_y = m_y.expect("M button text in stems drawer");
+    let s_center_y = s_y.expect("S button text in stems drawer");
+    assert!(
+        (trk_center_y - m_center_y).abs() < 1.0,
+        "TRK 01 center_y ({trk_center_y}) should align with M ({m_center_y})"
+    );
+    assert!(
+        (trk_center_y - s_center_y).abs() < 1.0,
+        "TRK 01 center_y ({trk_center_y}) should align with S ({s_center_y})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn footer_vu_meter_symmetry_and_face_markings() {
+    let dir = temp_config_dir("footer_vu_symmetry");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    attach_dummy_session(&mut app);
+
+    let screen_h = 820.0_f32;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, screen_h),
+        )),
+        ..Default::default()
+    };
+
+    let mut last_output = None;
+    for _ in 0..2 {
+        last_output = Some(ctx.run(input.clone(), |ctx| {
+            app.update_ui(ctx);
+        }));
+    }
+    let output = last_output.expect("frame output");
+
+    let footer_top = screen_h - 156.0;
+    let bezel_fill = egui::Color32::from_rgb(0x13, 0x15, 0x19);
+    let mut bezel_rect_found: Option<egui::Rect> = None;
+    let mut saw_gain_reduction_caption = false;
+    let mut saw_db = false;
+    let mut saw_gr = false;
+    let mut saw_300ms = false;
+    let mut saw_lim = false;
+    let mut saw_ceil = false;
+    let mut saw_out = false;
+
+    for clipped in &output.shapes {
+        match &clipped.shape {
+            egui::epaint::Shape::Rect(rect_shape)
+                if rect_shape.rect.top() > footer_top
+                    && (rect_shape.rect.width() - 260.0).abs() < 0.5
+                    && (rect_shape.rect.height() - 136.0).abs() < 0.5
+                    && rect_shape.fill == bezel_fill =>
+            {
+                bezel_rect_found = Some(rect_shape.rect);
+            }
+            egui::epaint::Shape::Text(text_shape) if text_shape.pos.y > footer_top => {
+                let txt = text_shape.galley.text();
+                if txt == "GAIN REDUCTION" {
+                    saw_gain_reduction_caption = true;
+                } else if txt == "dB" {
+                    saw_db = true;
+                } else if txt == "GR" {
+                    saw_gr = true;
+                } else if txt == "300 ms" {
+                    saw_300ms = true;
+                } else if txt == "LIM" {
+                    saw_lim = true;
+                } else if txt.starts_with("CEIL ") {
+                    saw_ceil = true;
+                } else if txt.starts_with("OUT ") {
+                    saw_out = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let bezel_rect = bezel_rect_found.expect("full-height 260x136 VU bezel rect in footer");
+    let top_margin = bezel_rect.top() - footer_top;
+    let bottom_margin = screen_h - bezel_rect.bottom();
+    assert!(
+        (top_margin - 10.0).abs() <= 1.0 && (bottom_margin - 10.0).abs() <= 1.0,
+        "VU bezel should have symmetric ~10 px footer margins (top={top_margin}, bottom={bottom_margin})"
+    );
+
+    assert!(
+        !saw_gain_reduction_caption,
+        "did not expect external 'GAIN REDUCTION' caption beneath VU meter"
+    );
+    assert!(saw_db, "expected 'dB' unit in footer VU meter");
+    assert!(saw_gr, "expected internal 'GR' label in footer VU meter");
+    assert!(saw_300ms, "expected '300 ms' marking in footer VU meter");
+    assert!(saw_lim, "expected 'LIM' marking in footer VU meter");
+    assert!(saw_ceil, "expected 'CEIL ...' marking in footer VU meter");
+    assert!(saw_out, "expected 'OUT ...' marking in footer VU meter");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn player_layout_renders_at_min_viewport_and_master_gates_render_while_analyzing() {
+    use roughcut_core::config::UiMode;
+    use roughcut_core::ingest::{SessionMetadata, SessionProbe, SourceKind, TrackProbe};
+
+    let dir = std::env::temp_dir().join(format!(
+        "roughcut_player_layout_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = ConfigStore::resolve(Some(&dir)).expect("config store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+    let mut app = RoughCutApp::new_for_test(store, hub);
+
+    let probe = SessionProbe {
+        source_path: dir.join("jam.wav"),
+        source_kind: SourceKind::WavFile,
+        name: "jam".to_owned(),
+        metadata: SessionMetadata {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            num_frames: 48_000 * 10,
+            bpm_acid: None,
+            bpm_detected: None,
+            bwf: None,
+            cue_markers: Vec::new(),
+            raw_riff_chunks: Vec::new(),
+        },
+        tracks: vec![
+            TrackProbe {
+                track_index: 1,
+                source_channels: (1, 1),
+                name: "Kick".to_owned(),
+                is_stereo: false,
+                is_silent: Some(false),
+                peak_dbfs: Some(-6.0),
+                rms_dbfs: Some(-18.0),
+            },
+            TrackProbe {
+                track_index: 2,
+                source_channels: (2, 3),
+                name: "Keys".to_owned(),
+                is_stereo: true,
+                is_silent: Some(false),
+                peak_dbfs: Some(-4.0),
+                rms_dbfs: Some(-16.0),
+            },
+        ],
+    };
+    let resolved = app.state.build_resolved_config(false).expect("resolved");
+    app.state.apply_probed_session(
+        probe,
+        1024,
+        dir.join("jam.roughcut.toml"),
+        false,
+        roughcut_core::config::MetadataOverrides::default(),
+        &[0.0, 0.0],
+        &[false, false],
+        resolved,
+        false,
+        &[false, false],
+    );
+
+    let ctx = egui::Context::default();
+    // 1. `PLAYER` mode at 640x480 renders cleanly with PLAYER/MASTER toggle and STEMS mixer.
+    app.set_ui_mode(&ctx, UiMode::Player);
+    assert_eq!(app.state.ui_mode, UiMode::Player);
+    let raw_player = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(640.0, 480.0),
+        )),
+        ..Default::default()
+    };
+    let out_player = ctx.run(raw_player, |ctx| app.update_ui(ctx));
+    let mut texts = Vec::new();
+    fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(ts) => out.push(ts.galley.text().to_owned()),
+            egui::Shape::Vec(children) => {
+                for ch in children {
+                    collect_texts(ch, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for clipped in &out_player.shapes {
+        collect_texts(&clipped.shape, &mut texts);
+    }
+    assert!(texts.iter().any(|t| t.contains("PLAYER")), "expected PLAYER toggle");
+    assert!(texts.iter().any(|t| t.contains("MASTER")), "expected MASTER toggle");
+    assert!(texts.iter().any(|t| t.contains("Kick")), "expected Kick track row in PLAYER stacked mixer");
+
+    // 2. `MASTER` mode while `analysis` is `None` shows `Analyzing…` on the disabled render button.
+    app.set_ui_mode(&ctx, UiMode::Master);
+    let mk_master_input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1280.0, 720.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(mk_master_input(), |ctx| app.update_ui(ctx));
+    let out_master = ctx.run(mk_master_input(), |ctx| app.update_ui(ctx));
+    let mut master_texts = Vec::new();
+    for clipped in &out_master.shapes {
+        collect_texts(&clipped.shape, &mut master_texts);
+    }
+    assert!(
+        master_texts
+            .iter()
+            .any(|t| t.to_ascii_uppercase().contains("ANALYZING")),
+        "expected MASTER [ RENDER ] button to show Analyzing… while analysis is pending (got: {master_texts:?})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bypass_changes_clear_stale_exports_and_preserve_active_renders() {
+    use roughcut_core::dsp::{SessionAnalysis, StereoSumMetrics};
+    use roughcut_core::export::ExportReport;
+
+    let dir = std::env::temp_dir().join(format!("roughcut_bypass_test_{}", std::process::id()));
+    let store = ConfigStore::resolve(Some(&dir)).expect("config store");
+    let mut app = RoughCutApp::new_for_test(store, FileOpenHub::new_with_cli_arg(None));
+    let report = ExportReport {
+        output_dir: dir.clone(),
+        artifacts: Vec::new(),
+        analysis: SessionAnalysis {
+            stems: Vec::new(),
+            raw_sum_lufs: -14.0,
+            raw_sum_rms_dbfs: -14.0,
+            raw_sum_peak_dbfs: -1.0,
+            raw_sum_crest_factor_db: 13.0,
+            top_energy_timestamps_sec: Vec::new(),
+        },
+        sum_metrics: StereoSumMetrics {
+            integrated_lufs: -14.0,
+            gated_rms_dbfs: -14.0,
+            peak_dbfs: -1.0,
+            crest_factor_db: 13.0,
+        },
+        auto_calibrate_gain_db: 0.0,
+        max_flavor_gr_db: 0.0,
+        avg_flavor_gr_db: 0.0,
+    };
+    app.finish_export(BypassMode::Off, Ok(report.clone()));
+    app.set_bypass_mode(BypassMode::Off);
+    assert!(matches!(app.state.export_state, ExportUiState::Done(_)));
+    app.set_bypass_mode(BypassMode::Raw);
+    assert!(matches!(app.state.export_state, ExportUiState::Idle));
+
+    app.state.export_state = ExportUiState::Failed("stale error".to_owned());
+    app.set_bypass_mode(BypassMode::Matched);
+    assert!(matches!(app.state.export_state, ExportUiState::Idle));
+
+    app.state.export_state = ExportUiState::Rendering(ProgressEvent::indeterminate(
+        ProgressStage::Precondition,
+        "Rendering",
+    ));
+    app.set_bypass_mode(BypassMode::Off);
+    assert!(matches!(app.state.export_state, ExportUiState::Rendering(_)));
+    app.finish_export(BypassMode::Matched, Ok(report.clone()));
+    assert!(matches!(app.state.export_state, ExportUiState::Idle));
+    assert_eq!(app.state.status_toast, Some(("MATCH export complete".to_owned(), false)));
+
+    app.state.export_state = ExportUiState::Rendering(ProgressEvent::indeterminate(
+        ProgressStage::Precondition,
+        "Rendering",
+    ));
+    app.set_bypass_mode(BypassMode::Raw);
+    app.set_bypass_mode(BypassMode::Off);
+    app.finish_export(BypassMode::Off, Ok(report));
+    assert!(matches!(app.state.export_state, ExportUiState::Done(_)));
+
+    app.finish_export(BypassMode::Raw, Err("disk full".to_owned()));
+    assert!(matches!(app.state.export_state, ExportUiState::Idle));
+    assert_eq!(app.state.status_toast, Some(("RAW export failed: disk full".to_owned(), true)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mode_scoped_shortcuts_isolate_player_and_master() {
+    use roughcut_core::config::UiMode;
+    use roughcut_core::ingest::{SessionMetadata, SessionProbe, SourceKind, TrackProbe};
+
+    let dir = std::env::temp_dir().join(format!(
+        "roughcut_shortcuts_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = ConfigStore::resolve(Some(&dir)).expect("config store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    let probe = SessionProbe {
+        source_path: dir.join("s.wav"),
+        source_kind: SourceKind::WavFile,
+        name: "s".to_owned(),
+        metadata: SessionMetadata {
+            sample_rate: 48_000,
+            bit_depth: 24,
+            num_frames: 48_000 * 30,
+            bpm_acid: None,
+            bpm_detected: None,
+            bwf: None,
+            cue_markers: Vec::new(),
+            raw_riff_chunks: Vec::new(),
+        },
+        tracks: vec![TrackProbe {
+            track_index: 1,
+            source_channels: (1, 1),
+            name: "Vox".to_owned(),
+            is_stereo: false,
+            is_silent: Some(false),
+            peak_dbfs: None,
+            rms_dbfs: None,
+        }],
+    };
+    let resolved = app.state.build_resolved_config(false).expect("resolved");
+    app.state.apply_probed_session(
+        probe,
+        100,
+        dir.join("s.roughcut.toml"),
+        false,
+        roughcut_core::config::MetadataOverrides::default(),
+        &[0.0],
+        &[false],
+        resolved,
+        true,
+        &[false],
+    );
+
+    let key_event = |key: egui::Key, shift: bool| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            shift,
+            ..Default::default()
+        },
+    };
+
+    let ctx = egui::Context::default();
+    app.set_ui_mode(&ctx, UiMode::Player);
+
+    // In PLAYER: `Num1` mutes track 1 (scheduling calibration & resetting Done badge),
+    // `Shift+Num1` solos track 1, `B` is ignored.
+    app.state.export_state = ExportUiState::Failed("stale error".to_owned());
+    let mut inp = egui::RawInput::default();
+    inp.events.push(key_event(egui::Key::Num1, false));
+    inp.events.push(key_event(egui::Key::B, false));
+    let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+    assert!(app.state.session.as_ref().unwrap().tracks[0].mute);
+    assert_eq!(
+        app.state.bypass,
+        BypassMode::Off,
+        "`B` must be ignored in PLAYER mode"
+    );
+    assert!(app.workers.is_calibration_pending(), "PLAYER mute must schedule calibration");
+    assert!(matches!(app.state.export_state, ExportUiState::Idle), "PLAYER mute must reset Done export badge");
+
+    let mut inp = egui::RawInput::default();
+    inp.modifiers.shift = true;
+    inp.events.push(egui::Event::Key {
+        key: egui::Key::Num1,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    });
+    inp.events.push(key_event(egui::Key::Num1, true));
+    inp.events.push(key_event(egui::Key::B, true));
+    let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+    assert!(app.state.session.as_ref().unwrap().tracks[0].solo);
+    assert_eq!(
+        app.state.bypass,
+        BypassMode::Off,
+        "`Shift+B` must be ignored in PLAYER mode"
+    );
+
+    // In MASTER: `Num2` selects Tube60 and `B` toggles Off <-> Matched without muting track 1.
+    app.set_ui_mode(&ctx, UiMode::Master);
+    let mut inp = egui::RawInput::default();
+    inp.events.push(key_event(egui::Key::Num2, false));
+    inp.events.push(key_event(egui::Key::B, false));
+    let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+    assert_eq!(app.state.flavor_engine, FlavorEngine::Tube60);
+    assert_eq!(app.state.bypass, BypassMode::Matched);
+
+    // `Shift+B` switches Matched -> Raw.
+    let mut tracks = std::array::from_fn(|_| Default::default());
+    app.state.export_state = ExportUiState::Failed("stale error".to_owned());
+    let mut inp = egui::RawInput::default();
+    inp.modifiers.shift = true;
+    inp.events.push(key_event(egui::Key::B, true));
+    let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+    assert_eq!(app.state.bypass, BypassMode::Raw);
+    assert_eq!(app.audio_engine.shared().read_into(&mut tracks).bypass, BypassMode::Raw);
+    assert!(matches!(app.state.export_state, ExportUiState::Idle));
+
+    // `B` switches Raw -> Matched.
+    let mut inp = egui::RawInput::default();
+    inp.events.push(key_event(egui::Key::B, false));
+    let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+    assert_eq!(app.state.bypass, BypassMode::Matched);
+    assert_eq!(app.audio_engine.shared().read_into(&mut tracks).bypass, BypassMode::Matched);
+
+    // `B` again toggles Matched -> Off.
+    let mut inp = egui::RawInput::default();
+    inp.events.push(key_event(egui::Key::B, false));
+    let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+    assert_eq!(app.state.bypass, BypassMode::Off);
+
+    // `Shift+B` toggles Off -> Raw -> Off.
+    let mut inp = egui::RawInput::default();
+    inp.modifiers.shift = true;
+    inp.events.push(key_event(egui::Key::B, true));
+    let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+    assert_eq!(app.state.bypass, BypassMode::Raw);
+
+    let mut inp = egui::RawInput::default();
+    inp.modifiers.shift = true;
+    inp.events.push(key_event(egui::Key::B, true));
+    let _ = ctx.run(inp, |ctx| app.update_ui(ctx));
+    assert_eq!(app.state.bypass, BypassMode::Off);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audio_menu_refreshes_devices_on_first_open() {
+    fn collect_text_entries(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+        match shape {
+            egui::Shape::Text(ts) => {
+                out.push((
+                    egui::Rect::from_min_size(ts.pos, ts.galley.size()),
+                    ts.galley.text().to_owned(),
+                ));
+            }
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_text_entries(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn click_at(pos: egui::Pos2) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1360.0, 820.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn frame_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1360.0, 820.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "roughcut_audio_menu_refresh_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = ConfigStore::resolve(Some(&dir)).expect("config store");
+    let mut app = RoughCutApp::new_for_test(store, FileOpenHub::new_with_cli_arg(None));
+
+    // Simulate hot-plugging DX3 Pro+ after app startup.
+    app.audio_engine.set_test_output_devices(vec![
+        AudioOutputDeviceInfo {
+            id: "coreaudio:builtin".to_owned(),
+            name: "Built-in Output".to_owned(),
+            is_default: true,
+        },
+        AudioOutputDeviceInfo {
+            id: "coreaudio:dx3".to_owned(),
+            name: "DX3 Pro+".to_owned(),
+            is_default: false,
+        },
+    ]);
+    assert_eq!(
+        app.audio_engine.test_list_output_devices_calls(),
+        0,
+        "startup must not enumerate output devices before AUDIO opens"
+    );
+
+    let ctx = egui::Context::default();
+    // Settle layout and locate the AUDIO menu button.
+    let mut audio_pos = None;
+    for _ in 0..2 {
+        let out = ctx.run(frame_input(), |ctx| app.update_ui(ctx));
+        let mut entries = Vec::new();
+        for s in &out.shapes {
+            collect_text_entries(&s.shape, &mut entries);
+        }
+        if let Some((rect, _)) = entries.into_iter().find(|(_, text)| text == "AUDIO") {
+            audio_pos = Some(rect.center());
+        }
+    }
+    let audio_pos = audio_pos.expect("AUDIO menu button must be visible");
+
+    // Open AUDIO menu: DX3 Pro+ must appear on the first open frame, calling list_output_devices once.
+    let out_open = ctx.run(click_at(audio_pos), |ctx| app.update_ui(ctx));
+    let mut entries = Vec::new();
+    for s in &out_open.shapes {
+        collect_text_entries(&s.shape, &mut entries);
+    }
+    // In egui bar menus, clicking opens the popup on the next immediate repaint frame.
+    let out_open = if entries.iter().any(|(_, t)| t == "DX3 Pro+") {
+        out_open
+    } else {
+        ctx.run(frame_input(), |ctx| app.update_ui(ctx))
+    };
+    let mut entries = Vec::new();
+    for s in &out_open.shapes {
+        collect_text_entries(&s.shape, &mut entries);
+    }
+    let dx3_pos = entries
+        .iter()
+        .find(|(_, t)| t == "DX3 Pro+")
+        .map(|(rect, _)| rect.center())
+        .unwrap_or_else(|| {
+            panic!(
+                "DX3 Pro+ must appear on first AUDIO menu open; got: {:?}",
+                entries.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(
+        app.audio_engine.test_list_output_devices_calls(),
+        1,
+        "list_output_devices must be called exactly once when AUDIO opens"
+    );
+
+    // Staying open across subsequent frames must not re-query devices.
+    let _ = ctx.run(frame_input(), |ctx| app.update_ui(ctx));
+    assert_eq!(
+        app.audio_engine.test_list_output_devices_calls(),
+        1,
+        "list_output_devices must not be re-called while AUDIO remains open"
+    );
+
+    // Click DX3 Pro+ row: must pass dev.id (not dev.name) and close the menu.
+    let _ = ctx.run(click_at(dx3_pos), |ctx| app.update_ui(ctx));
+    let _ = ctx.run(frame_input(), |ctx| app.update_ui(ctx));
+    assert_eq!(app.audio_engine.selected_device_id(), Some("coreaudio:dx3"));
+
+    // Hot-plug a second DAC and reopen AUDIO.
+    app.audio_engine.set_test_output_devices(vec![
+        AudioOutputDeviceInfo {
+            id: "coreaudio:builtin".to_owned(),
+            name: "Built-in Output".to_owned(),
+            is_default: true,
+        },
+        AudioOutputDeviceInfo {
+            id: "coreaudio:dx3".to_owned(),
+            name: "DX3 Pro+".to_owned(),
+            is_default: false,
+        },
+        AudioOutputDeviceInfo {
+            id: "coreaudio:dac2".to_owned(),
+            name: "Studio Monitor DAC".to_owned(),
+            is_default: false,
+        },
+    ]);
+
+    let out_reopen = ctx.run(click_at(audio_pos), |ctx| app.update_ui(ctx));
+    let mut entries = Vec::new();
+    for s in &out_reopen.shapes {
+        collect_text_entries(&s.shape, &mut entries);
+    }
+    let out_reopen = if entries.iter().any(|(_, t)| t == "Studio Monitor DAC") {
+        out_reopen
+    } else {
+        ctx.run(frame_input(), |ctx| app.update_ui(ctx))
+    };
+    let mut entries = Vec::new();
+    for s in &out_reopen.shapes {
+        collect_text_entries(&s.shape, &mut entries);
+    }
+    assert!(
+        entries.iter().any(|(_, t)| t == "Studio Monitor DAC"),
+        "newly connected DAC must appear on first AUDIO reopen frame"
+    );
+    assert_eq!(
+        app.audio_engine.test_list_output_devices_calls(),
+        2,
+        "list_output_devices must be called once more on reopen"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn first_flavor_switch_during_streaming_load_never_restarts_waveform_progress() {
+    let dir = temp_config_dir("first_flavor_switch_progress");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+
+    // Attach a probed streaming-only session (`sess.session = None`, `sess.analysis = None`),
+    // simulating the window immediately after opening a > 15 min session while Pass 1 runs.
+    attach_dummy_session(&mut app);
+    let analysis = {
+        let sess = app.state.session.as_mut().expect("session");
+        let an = sess.analysis.take().expect("analysis");
+        sess.session = None;
+        sess.is_ram_promoted = false;
+        sess.processed_waveform = None;
+        sess.processed_waveform_ready_bins = 0;
+        an
+    };
+
+    // User switches Flavor the first time while Pass 1 is still running (or while calibration runs).
+    app.select_flavor_engine(FlavorEngine::Tube60);
+    // Wait past the 300 ms waveform debounce window before Pass 1 completes.
+    std::thread::sleep(Duration::from_millis(320));
+
+    // Now Pass 1 finishes (`AnalysisReady`) on the streaming-only session (`!has_ram`).
+    let load_gen = app.workers.test_load_generation();
+    let total_frames = app.state.session.as_ref().unwrap().total_frames();
+    app.workers
+        .test_tx()
+        .send(WorkerEvent::AnalysisReady {
+            generation: load_gen,
+            analysis,
+            total_frames,
+        })
+        .expect("send AnalysisReady");
+
+    let frame_input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 760.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(frame_input(), |ctx| app.update_ui(ctx));
+
+    // While streaming calibration is still pending (`is_calibration_pending() == true`),
+    // processed waveform MUST NOT launch prematurely (otherwise it reaches ~45% and restarts
+    // from 0% when CalibrationReady arrives!).
+    assert!(
+        app.workers.is_calibration_active(false),
+        "streaming calibration should be active immediately after AnalysisReady"
+    );
+    assert!(
+        !app.workers.test_waveform_in_flight(),
+        "processed waveform launched prematurely while calibration was still pending — will hit ~45% and restart on CalibrationReady!"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn master_stem_strip_labels_never_overlap_vertically() {
+    let dir = temp_config_dir("stem_strip_no_overlap");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    app.state.ui_mode = roughcut_core::config::UiMode::Master;
+    app.state.stems_drawer_open = true;
+    attach_dummy_session(&mut app);
+    if let Some(sess) = &mut app.state.session {
+        let mut trk2 = sess.tracks[0].clone();
+        trk2.track_index = 2;
+        trk2.name = "Bass".to_owned();
+        sess.tracks.push(trk2);
+    }
+
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1020.0, 640.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let out = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.text().to_owned())),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_text(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut entries = Vec::new();
+    for s in &out.shapes {
+        collect_text(&s.shape, &mut entries);
+    }
+    let trk_y = |code: &str| {
+        entries
+            .iter()
+            .filter(|(r, t)| r.left() < STEMS_MAX_WIDTH && t == code)
+            .map(|(r, _)| r.top())
+            .next()
+    };
+    if let (Some(y1), Some(y2)) = (trk_y("TRK 01"), trk_y("TRK 02")) {
+        assert!(
+            y2 - y1 >= 100.0,
+            "adjacent stem strips must stay separated without vertical overlap: y1={y1}, y2={y2}"
+        );
+    } else {
+        panic!("expected TRK 01 and TRK 02 in MASTER stems drawer");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

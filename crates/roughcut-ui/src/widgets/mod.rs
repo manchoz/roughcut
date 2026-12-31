@@ -1,11 +1,16 @@
 //! Custom hardware-styled UI widgets (switches, rotary knobs, GR VU meter, stem meters, oscilloscope).
 
 pub mod knob;
+pub mod spectrum;
 pub mod switches;
 pub mod vu_meter;
 pub mod waveform;
 
 pub use knob::{format_pan_readout, format_trim_readout, RotaryKnob};
+pub use spectrum::{
+    draw_spectrum_analyzer, draw_spectrum_toggle_button, SpectrumAction, SpectrumAnalyzer,
+    SpectrumViewProps,
+};
 pub use switches::{
     draw_ab_bypass_switch, draw_flavor_toggle_pill, draw_hardware_fader,
     draw_hardware_menu_button, draw_metallic_render_button, HardwareFader, AB_SWITCH_HEIGHT,

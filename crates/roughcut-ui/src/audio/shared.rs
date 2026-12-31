@@ -7,7 +7,8 @@ use roughcut_core::dsp::limiter::LOSSLESS_CEILING_DBTP;
 use roughcut_core::dsp::BypassMode;
 use roughcut_core::dsp::preview::{
     flavor_engine_from_index, flavor_engine_index, LiveCalibrationTable, LivePreviewFrameParams,
-    LiveTrackParams, PreviewDspGraph, PreviewTelemetrySnapshot, StereoCubicResampler,
+    LiveTrackParams, PreviewDspGraph, PreviewSpectrumTap, PreviewTelemetrySnapshot,
+    StereoCubicResampler,
 };
 use roughcut_core::ingest::MultitrackSession;
 use rtrb::{Consumer, Producer, PushError};
@@ -16,6 +17,9 @@ use std::sync::Arc;
 
 /// Maximum number of stems supported in the lock-free real-time mixer table.
 pub const MAX_LIVE_TRACKS: usize = 128;
+
+/// Lock-free SPSC ring buffer capacity for Master RTA stereo sample taps.
+pub const SPECTRUM_RING_CAPACITY: usize = 16_384;
 
 const RETIRE_OVERFLOW_CAP: usize = 8;
 
@@ -93,6 +97,7 @@ pub struct AudioSharedParams {
     ceiling_dbtp: AtomicF32,
     monitor_gain_db: AtomicF32,
     monitor_mono: AtomicBool,
+    spectrum_enabled: AtomicBool,
     bypass: AtomicU8,
     track_count: AtomicUsize,
     tracks: [AtomicTrackParams; MAX_LIVE_TRACKS],
@@ -113,6 +118,7 @@ impl AudioSharedParams {
             ceiling_dbtp: AtomicF32::new(LOSSLESS_CEILING_DBTP),
             monitor_gain_db: AtomicF32::new(0.0),
             monitor_mono: AtomicBool::new(false),
+            spectrum_enabled: AtomicBool::new(false),
             bypass: AtomicU8::new(BypassMode::Off as u8),
             track_count: AtomicUsize::new(0),
             tracks: std::array::from_fn(|_| AtomicTrackParams::default()),
@@ -179,6 +185,19 @@ impl AudioSharedParams {
     #[inline]
     pub fn set_monitor_mono(&self, monitor_mono: bool) {
         self.monitor_mono.store(monitor_mono, Ordering::Relaxed);
+    }
+
+    /// Enables or disables pushing stereo tap samples to the Master RTA ring buffer.
+    #[inline]
+    pub fn set_spectrum_enabled(&self, enabled: bool) {
+        self.spectrum_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether the Master RTA ring buffer tap is active.
+    #[inline]
+    #[must_use]
+    pub fn spectrum_enabled(&self) -> bool {
+        self.spectrum_enabled.load(Ordering::Relaxed)
     }
 
     /// Replaces the entire live track list (up to [`MAX_LIVE_TRACKS`]).
@@ -565,6 +584,7 @@ pub(crate) struct AudioCallbackProcessor {
     telemetry: Arc<AudioTelemetry>,
     cmd_rx: Consumer<AudioCommand>,
     retired_tx: Producer<RetiredAudioResource>,
+    spectrum_tx: Producer<PreviewSpectrumTap>,
     active: Option<Box<LoadedAudioSlot>>,
     overflow_retire: [Option<RetiredAudioResource>; RETIRE_OVERFLOW_CAP],
     track_buf: [LiveTrackParams; MAX_LIVE_TRACKS],
@@ -576,12 +596,14 @@ impl AudioCallbackProcessor {
         telemetry: Arc<AudioTelemetry>,
         cmd_rx: Consumer<AudioCommand>,
         retired_tx: Producer<RetiredAudioResource>,
+        spectrum_tx: Producer<PreviewSpectrumTap>,
     ) -> Self {
         Self {
             shared,
             telemetry,
             cmd_rx,
             retired_tx,
+            spectrum_tx,
             active: None,
             overflow_retire: std::array::from_fn(|_| None),
             track_buf: [LiveTrackParams::default(); MAX_LIVE_TRACKS],
@@ -752,11 +774,18 @@ impl AudioCallbackProcessor {
             let graph = &mut *slot.graph;
             let resampler = &mut slot.resampler;
 
+            let push_spectrum = self.shared.spectrum_enabled();
+            let spectrum_tx = &mut self.spectrum_tx;
             match source {
                 PlaybackAudioSource::Ram(session) => {
                     for frame_idx in 0..frame_count {
-                        let (l_raw, r_raw) = resampler
-                            .next_frame(|| graph.process_session_frame(session, &frame_params));
+                        let (l_raw, r_raw) = resampler.next_frame(|| {
+                            let out = graph.process_session_frame(session, &frame_params);
+                            if push_spectrum && graph.is_playing() {
+                                let _ = spectrum_tx.push(graph.last_spectrum_tap());
+                            }
+                            out
+                        });
                         write_frame(
                             frame_idx,
                             sanitize_output_sample(l_raw),
@@ -791,6 +820,9 @@ impl AudioCallbackProcessor {
                                     },
                                     &frame_params,
                                 );
+                                if push_spectrum {
+                                    let _ = spectrum_tx.push(graph.last_spectrum_tap());
+                                }
                                 // If loop wraparound jumped playhead backward, resync the Disk Streamer thread.
                                 let new_frame = graph.playhead_frame();
                                 if new_frame < prev_frame {
@@ -1079,12 +1111,14 @@ mod tests {
         let telemetry = Arc::new(AudioTelemetry::new());
         let (mut cmd_tx, cmd_rx) = RingBuffer::new(16);
         let (retired_tx, mut retired_rx) = RingBuffer::new(16);
+        let (spectrum_tx, _spectrum_rx) = RingBuffer::new(64);
 
         let mut processor = AudioCallbackProcessor::new(
             Arc::clone(&shared),
             Arc::clone(&telemetry),
             cmd_rx,
             retired_tx,
+            spectrum_tx,
         );
 
         let session1 = make_test_session(48_000, 3);
@@ -1214,8 +1248,14 @@ mod tests {
         let telemetry = Arc::new(AudioTelemetry::new());
         let (mut cmd_tx, cmd_rx) = rtrb::RingBuffer::new(16);
         let (retired_tx, mut retired_rx) = rtrb::RingBuffer::new(16);
-        let mut processor =
-            AudioCallbackProcessor::new(Arc::clone(&shared), Arc::clone(&telemetry), cmd_rx, retired_tx);
+        let (spectrum_tx, _spectrum_rx) = rtrb::RingBuffer::new(64);
+        let mut processor = AudioCallbackProcessor::new(
+            Arc::clone(&shared),
+            Arc::clone(&telemetry),
+            cmd_rx,
+            retired_tx,
+            spectrum_tx,
+        );
 
         let sr = 48_000_u32;
         let session = make_test_session(sr, 2);

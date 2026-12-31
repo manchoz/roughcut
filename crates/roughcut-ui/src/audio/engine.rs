@@ -3,6 +3,7 @@
 use crate::audio::shared::{
     AudioCallbackProcessor, AudioCommand, AudioSharedParams, AudioTelemetry, LoadedAudioSlot,
     PlaybackAudioSource, RetiredAudioResource, StreamingAudioSource, MAX_LIVE_TRACKS,
+    SPECTRUM_RING_CAPACITY,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -12,7 +13,8 @@ use cpal::{
 use roughcut_core::config::{ResolvedConfig, UiMode};
 use roughcut_core::dsp::analysis::SessionAnalysis;
 use roughcut_core::dsp::preview::{
-    LiveCalibrationTable, LiveTrackParams, PreviewDspGraph, StereoCubicResampler,
+    LiveCalibrationTable, LiveTrackParams, PreviewDspGraph, PreviewSpectrumTap,
+    StereoCubicResampler,
 };
 use roughcut_core::ingest::{MultitrackSession, SessionProbe};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -23,7 +25,12 @@ const RETIRE_RING_CAPACITY: usize = 64;
 const DEFAULT_FALLBACK_SR: u32 = 48_000;
 const PREFERRED_BUFFER_FRAMES: u32 = 256;
 
-type OpenedAudioStream = (Stream, Producer<AudioCommand>, Consumer<RetiredAudioResource>);
+struct OpenedAudioStream {
+    stream: Stream,
+    cmd_tx: Producer<AudioCommand>,
+    retired_rx: Consumer<RetiredAudioResource>,
+    spectrum_rx: Consumer<PreviewSpectrumTap>,
+}
 
 /// Enumerated audio output device descriptor for UI device selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +52,7 @@ pub struct AudioEngine {
     telemetry: Arc<AudioTelemetry>,
     cmd_tx: Producer<AudioCommand>,
     retired_rx: Consumer<RetiredAudioResource>,
+    spectrum_rx: Consumer<PreviewSpectrumTap>,
     last_error: Option<String>,
     last_loop: Option<(usize, usize)>,
     #[cfg(test)]
@@ -64,6 +72,7 @@ impl AudioEngine {
         let telemetry = Arc::new(AudioTelemetry::new());
         let (cmd_tx, _cmd_rx) = RingBuffer::new(CMD_RING_CAPACITY);
         let (_retired_tx, retired_rx) = RingBuffer::new(RETIRE_RING_CAPACITY);
+        let (_spectrum_tx, spectrum_rx) = RingBuffer::new(SPECTRUM_RING_CAPACITY);
 
         let mut engine = Self {
             host,
@@ -76,6 +85,7 @@ impl AudioEngine {
             telemetry,
             cmd_tx,
             retired_rx,
+            spectrum_rx,
             last_error: None,
             last_loop: None,
             #[cfg(test)]
@@ -99,6 +109,7 @@ impl AudioEngine {
         let telemetry = Arc::new(AudioTelemetry::new());
         let (cmd_tx, _cmd_rx) = RingBuffer::new(CMD_RING_CAPACITY);
         let (_retired_tx, retired_rx) = RingBuffer::new(RETIRE_RING_CAPACITY);
+        let (_spectrum_tx, spectrum_rx) = RingBuffer::new(SPECTRUM_RING_CAPACITY);
 
         Self {
             host: None,
@@ -111,6 +122,7 @@ impl AudioEngine {
             telemetry,
             cmd_tx,
             retired_rx,
+            spectrum_rx,
             last_error: Some("headless test audio engine".to_owned()),
             last_loop: None,
             #[cfg(test)]
@@ -118,6 +130,24 @@ impl AudioEngine {
             #[cfg(test)]
             test_list_calls: std::cell::Cell::new(0),
         }
+    }
+
+    /// Enables or disables the lock-free Master RTA stereo tap in the audio callback.
+    #[inline]
+    pub fn set_spectrum_enabled(&self, enabled: bool) {
+        self.shared.set_spectrum_enabled(enabled);
+    }
+
+    /// Drains all pending Master RTA stereo tap samples without blocking.
+    pub fn drain_spectrum_samples(&mut self, mut on_sample: impl FnMut(PreviewSpectrumTap)) {
+        while let Ok(sample) = self.spectrum_rx.pop() {
+            on_sample(sample);
+        }
+    }
+
+    /// Discards any queued Master RTA stereo tap samples (e.g. on seek or session switch).
+    pub fn clear_spectrum_samples(&mut self) {
+        while self.spectrum_rx.pop().is_ok() {}
     }
 
     #[cfg(test)]
@@ -545,7 +575,7 @@ impl AudioEngine {
                 .unwrap_or_else(|_| device_id.clone())
         };
 
-        let (stream, cmd_tx, retired_rx) =
+        let opened =
             match self.try_open_with_config(&device, selection.preferred_config, selection.format) {
                 Ok(opened) => opened,
                 Err(first_err)
@@ -569,9 +599,10 @@ impl AudioEngine {
                 }
             };
 
-        self.stream = Some(stream);
-        self.cmd_tx = cmd_tx;
-        self.retired_rx = retired_rx;
+        self.stream = Some(opened.stream);
+        self.cmd_tx = opened.cmd_tx;
+        self.retired_rx = opened.retired_rx;
+        self.spectrum_rx = opened.spectrum_rx;
         self.active_device_id = Some(device_id);
         self.device_sr = selection.actual_sr;
         self.last_error = None;
@@ -592,11 +623,13 @@ impl AudioEngine {
     ) -> Result<OpenedAudioStream, String> {
         let (cmd_tx, cmd_rx) = RingBuffer::new(CMD_RING_CAPACITY);
         let (retired_tx, retired_rx) = RingBuffer::new(RETIRE_RING_CAPACITY);
+        let (spectrum_tx, spectrum_rx) = RingBuffer::new(SPECTRUM_RING_CAPACITY);
         let processor = AudioCallbackProcessor::new(
             Arc::clone(&self.shared),
             Arc::clone(&self.telemetry),
             cmd_rx,
             retired_tx,
+            spectrum_tx,
         );
         let telemetry_err = Arc::clone(&self.telemetry);
 
@@ -620,7 +653,12 @@ impl AudioEngine {
         .map_err(|e| e.to_string())?;
 
         stream.play().map_err(|e| format!("stream play failed: {e}"))?;
-        Ok((stream, cmd_tx, retired_rx))
+        Ok(OpenedAudioStream {
+            stream,
+            cmd_tx,
+            retired_rx,
+            spectrum_rx,
+        })
     }
 }
 

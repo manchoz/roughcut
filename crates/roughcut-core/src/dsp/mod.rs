@@ -52,7 +52,7 @@ pub use preview::{
     compute_processed_waveform_overview_streaming, compute_raw_waveform_overview,
     find_stem_analysis, flavor_engine_from_index, flavor_engine_index,
     live_track_params_from_resolved, AutoTrimState, LiveCalibrationTable, LiveChannelStrip,
-    LivePreviewFrameParams, LiveTrackParams, ModeCrossfader, PreviewDspGraph,
+    LivePreviewFrameParams, LiveTrackParams, ModeCrossfader, PreviewDspGraph, PreviewSpectrumTap,
     PreviewTelemetrySnapshot, ProgressiveWaveformBuilder, StereoCubicResampler, WaveformBin,
     WaveformOverview,
 };

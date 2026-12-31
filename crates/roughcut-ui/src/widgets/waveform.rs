@@ -7,8 +7,19 @@ use crate::theme::{
 use roughcut_core::dsp::{WaveformBin, WaveformOverview};
 use roughcut_core::ingest::CueMarker;
 
-const RIGHT_AXIS_W: f32 = 32.0;
+pub(crate) const RIGHT_AXIS_W: f32 = 32.0;
+pub(crate) const AXIS_LABEL_RIGHT_PAD: f32 = 3.0;
 const TOP_MARKER_BAR_H: f32 = 14.0;
+
+/// Returns `(plot_left, plot_right, axis_right)` matching the oscilloscope bezel datum
+/// so stacked meters (waveform + Master RTA) share identical horizontal edges and dB ticks.
+pub(crate) fn scope_horizontal_bounds(outer_rect: egui::Rect) -> (f32, f32, f32) {
+    let inner_rect = outer_rect.shrink(2.0);
+    let plot_left = inner_rect.left() + 2.0;
+    let plot_right = (inner_rect.right() - RIGHT_AXIS_W).max(inner_rect.left() + 40.0);
+    let axis_right = inner_rect.right() - 2.0;
+    (plot_left, plot_right, axis_right)
+}
 
 /// User interaction events emitted by [`draw_waveform_overview`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -492,16 +503,14 @@ fn compute_scope_rects(outer_rect: egui::Rect) -> (egui::Rect, egui::Rect, egui:
         ),
     );
     let plot_top = (marker_bar_rect.bottom() + 1.0).min(inner_rect.bottom() - 2.0);
+    let (plot_left, plot_right, axis_right) = scope_horizontal_bounds(outer_rect);
     let plot_rect = egui::Rect::from_min_max(
-        egui::pos2(inner_rect.left() + 2.0, plot_top),
-        egui::pos2(
-            (inner_rect.right() - RIGHT_AXIS_W).max(inner_rect.left() + 40.0),
-            inner_rect.bottom() - 2.0,
-        ),
+        egui::pos2(plot_left, plot_top),
+        egui::pos2(plot_right, inner_rect.bottom() - 2.0),
     );
     let axis_rect = egui::Rect::from_min_max(
         egui::pos2(plot_rect.right(), plot_top),
-        egui::pos2(inner_rect.right() - 2.0, inner_rect.bottom() - 2.0),
+        egui::pos2(axis_right, inner_rect.bottom() - 2.0),
     );
     (marker_bar_rect, plot_rect, axis_rect)
 }
@@ -628,7 +637,7 @@ fn draw_stereo_scope_grid(painter: &egui::Painter, plot_rect: egui::Rect, axis_r
     let r_cy = r_rect.center().y;
     let r_half = (r_rect.height() * 0.42).max(1.0);
     let axis_col = with_alpha(TEXT_MUTED, 170);
-    let x_lbl = axis_rect.right() - 3.0;
+    let x_lbl = axis_rect.right() - AXIS_LABEL_RIGHT_PAD;
 
     let mut ticks: Vec<(f32, &str)> = Vec::with_capacity(10);
     ticks.push((l_cy - l_half, "0 dB"));

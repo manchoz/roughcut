@@ -13,11 +13,8 @@ elif [[ "${1:-}" == "--unit" ]]; then
     UNIT_ONLY=1
 fi
 
-echo "==> Checking workspace compilation"
-cargo check --workspace --message-format=short --quiet
-
 echo "==> Checking clippy (all targets, -D warnings)"
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --message-format=short --quiet -- -D warnings
 
 if [[ "$FAST" -eq 0 ]]; then
     if [[ "$UNIT_ONLY" -eq 1 ]]; then
@@ -40,14 +37,46 @@ if rg -i '\b(nagra|neve|ssl|api)\b' crates/; then
 fi
 
 echo "==> Checking UI frame callbacks avoid synchronous modal dialogs"
-if rg -n '\b(runModal|rfd::FileDialog|pick_session_path\s*\(|pick_folder_path\s*\()' crates/roughcut-ui/src/app.rs crates/roughcut-ui/src/widgets/; then
+if rg -n '\b(runModal|rfd::FileDialog|pick_session_path\s*\(|pick_folder_path\s*\()' crates/roughcut-ui/src/app/ crates/roughcut-ui/src/widgets/; then
     echo "error: route file/folder dialogs through FileOpenHub instead of calling modal APIs synchronously inside UI callbacks" >&2
     exit 1
 fi
 
-echo "==> Checking for newly added #[allow(dead_code)] / #[allow(clippy::too_many_arguments)]"
-if git diff HEAD -- crates/ | rg -n '^\+.*#\[allow\((dead_code|clippy::too_many_arguments)\)\]'; then
-    echo "error: avoid adding new #[allow(dead_code)] or #[allow(clippy::too_many_arguments)] suppressions; remove dead code or bundle params into a struct" >&2
+echo "==> Checking roughcut-core isolation & MPL-2.0 / mp3 feature invariants"
+if cargo tree -p roughcut-core --all-features --depth 1 | rg -q '\b(egui|eframe|wgpu|cpal|rfd)\b'; then
+    echo "error: roughcut-core must not depend on GUI, windowing, or OS audio crates" >&2
+    exit 1
+fi
+for manifest in crates/*/Cargo.toml; do
+    if ! rg -q '^license\.workspace = true$' "$manifest"; then
+        echo "error: $manifest must inherit license.workspace = true" >&2
+        exit 1
+    fi
+done
+for dep in mp3lame-encoder id3; do
+    if ! rg -q "^${dep} = .*optional = true" crates/roughcut-core/Cargo.toml; then
+        echo "error: $dep must remain optional behind the mp3 feature in crates/roughcut-core/Cargo.toml" >&2
+        exit 1
+    fi
+done
+
+echo "==> Checking glossary banned phrases"
+if rg -in '\b(spectrum view|eq analyzer|stem spectrum|master spectrum|ghost curve|dry curve|raw spectrum|phase invert|phase flip|low cut|bass cut|master mono|mono bus|mono export|sweet point|operating point)\b' crates/; then
+    echo "error: avoided GLOSSARY.md phrase found in crates/; use canonical domain terms" >&2
+    exit 1
+fi
+
+echo "==> Checking #[allow(dead_code)] / #[allow(clippy::too_many_arguments)] ratchet"
+MAX_ALLOW_DEAD_CODE=1
+MAX_ALLOW_TOO_MANY_ARGS=31
+dead_code_count=$( (rg -n '#\[allow\(dead_code\)\]' crates/ || true) | wc -l | tr -d ' ')
+too_many_args_count=$( (rg -n '#\[allow\(clippy::too_many_arguments\)\]' crates/ || true) | wc -l | tr -d ' ')
+if [[ "$dead_code_count" -gt "$MAX_ALLOW_DEAD_CODE" ]]; then
+    echo "error: #[allow(dead_code)] count ($dead_code_count) exceeds ratchet ($MAX_ALLOW_DEAD_CODE); remove dead code instead of suppressing" >&2
+    exit 1
+fi
+if [[ "$too_many_args_count" -gt "$MAX_ALLOW_TOO_MANY_ARGS" ]]; then
+    echo "error: #[allow(clippy::too_many_arguments)] count ($too_many_args_count) exceeds ratchet ($MAX_ALLOW_TOO_MANY_ARGS); bundle params into a struct instead of suppressing" >&2
     exit 1
 fi
 

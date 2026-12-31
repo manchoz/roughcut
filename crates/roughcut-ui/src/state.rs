@@ -159,6 +159,7 @@ pub struct AppState {
     // UI chrome state
     pub ui_mode: UiMode,
     pub stems_drawer_open: bool,
+    pub rta_open: bool,
     pub session: Option<LoadedSessionState>,
     pub loading_path: Option<PathBuf>,
     pub loading_progress: Option<ProgressEvent>,
@@ -200,6 +201,7 @@ impl AppState {
             export_config: global_config.export.clone(),
             ui_mode: global_config.ui.mode,
             stems_drawer_open: global_config.ui.stems_drawer_open,
+            rta_open: global_config.ui.rta_open,
             available_setups: Vec::new(),
             available_flavors: Vec::new(),
             global_config,
@@ -767,9 +769,10 @@ impl AppState {
         let _ = self.store.save_global(&self.global_config);
     }
 
-    /// Persists `stems_drawer_open` and window dimensions into `config.toml`.
+    /// Persists `stems_drawer_open`, `rta_open`, and window dimensions into `config.toml`.
     pub fn persist_ui_prefs(&mut self, width: f32, height: f32) {
         self.global_config.ui.stems_drawer_open = self.stems_drawer_open;
+        self.global_config.ui.rta_open = self.rta_open;
         if width.is_finite() && width > 0.0 {
             self.global_config.ui.window_width = Some(width);
         }

@@ -220,6 +220,15 @@ fn snap_zero_smoother(smoother: &mut OnePoleSmoother, target: f64) -> f64 {
     }
 }
 
+#[inline]
+fn mix_stereo_to_mono(left: f32, right: f32, mono_mix: f32) -> (f32, f32) {
+    let mono_sum = 0.5 * (left + right);
+    (
+        left + mono_mix * (mono_sum - left),
+        right + mono_mix * (mono_sum - right),
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 struct StripTargets {
     trim_lin: f64,
@@ -911,6 +920,19 @@ impl<'a> PreviewTelemetrySnapshot<'a> {
 /// `ToneTiltEq` -> `WidthBassMono` -> static `preview_makeup` ->
 /// `LoudnessMatchedBypass(dry, wet, bypass)` -> `TruePeakLimiter(ceiling_dbtp)` ->
 /// post-limiter `monitor_gain` -> `8 ms` anti-click transport fade.
+/// Per-frame stereo audio tap exposed by [`PreviewDspGraph`] for the monitor-only Master RTA.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PreviewSpectrumTap {
+    /// Post-limiter, post-Mono-Check, pre-monitor-gain left output sample.
+    pub out_l: f32,
+    /// Post-limiter, post-Mono-Check, pre-monitor-gain right output sample.
+    pub out_r: f32,
+    /// Pre-limiter loudness-matched dry left sample (with Mono Check applied).
+    pub match_l: f32,
+    /// Pre-limiter loudness-matched dry right sample (with Mono Check applied).
+    pub match_r: f32,
+}
+
 pub struct PreviewDspGraph {
     sample_rate: u32,
     strips: Vec<LiveChannelStrip>,
@@ -941,6 +963,7 @@ pub struct PreviewDspGraph {
     out_peak_l: f64,
     out_peak_r: f64,
     out_peak_release_alpha: f64,
+    last_spectrum_tap: PreviewSpectrumTap,
     total_frames: usize,
     total_frames_known: bool,
     playhead_frame: usize,
@@ -1185,6 +1208,7 @@ impl PreviewDspGraph {
             out_peak_l: 0.0,
             out_peak_r: 0.0,
             out_peak_release_alpha: one_pole_coeff(METER_RELEASE_SEC, sr_f),
+            last_spectrum_tap: PreviewSpectrumTap::default(),
             total_frames,
             total_frames_known: total_frames > 0,
             playhead_frame: if total_frames > 0 {
@@ -1442,6 +1466,13 @@ impl PreviewDspGraph {
         }
     }
 
+    /// Returns the most recent per-frame stereo tap for the monitor-only Master RTA.
+    #[inline]
+    #[must_use]
+    pub fn last_spectrum_tap(&self) -> PreviewSpectrumTap {
+        self.last_spectrum_tap
+    }
+
     fn reset_transient_tails(&mut self) {
         self.flavors[self.active_flavor].reset();
         if let Some(prev) = self.prev_flavor.take() {
@@ -1452,6 +1483,7 @@ impl PreviewDspGraph {
         self.width_ms.reset();
         self.limiter.reset();
         self.vu.reset();
+        self.last_spectrum_tap = PreviewSpectrumTap::default();
     }
 
     #[inline]
@@ -1563,6 +1595,7 @@ impl PreviewDspGraph {
                 self.reset_transient_tails();
             }
             self.decay_meters_idle();
+            self.last_spectrum_tap = PreviewSpectrumTap::default();
             return (0.0, 0.0);
         }
 
@@ -1792,7 +1825,7 @@ impl PreviewDspGraph {
             self.stem_peaks[i] = pl.max(pr);
         }
 
-        let (pre_lim_l, pre_lim_r) = if run_master {
+        let (pre_lim_l, pre_lim_r, raw_match_l, raw_match_r) = if run_master {
             // Auto-calibrate + active flavor bus (with 20 ms equal-power crossfade when switching).
             let auto_cal = self.auto_cal_smoother.step() as f32;
             let (cur_bus_l, cur_bus_r) = self.flavors[cur_idx].process_bus_sample(
@@ -1850,9 +1883,12 @@ impl PreviewDspGraph {
             let (bl, br) = self
                 .ab_bypass
                 .process_stereo(dry_l, dry_r, wet_l, wet_r, params.bypass);
+            let match_gain = self.ab_bypass.current_match_gain();
+            let raw_match_l = dry_l * match_gain;
+            let raw_match_r = dry_r * match_gain;
 
             let mix = self.mode_xfade.step_toward(params.mode);
-            let mixed = self.mode_xfade.mix_with_raw(
+            let (mixed_l, mixed_r) = self.mode_xfade.mix_with_raw(
                 (dry_l, dry_r),
                 (bl, br),
                 self.ab_bypass.raw_mix(),
@@ -1861,10 +1897,10 @@ impl PreviewDspGraph {
                 self.master_branch_active = false;
                 self.vu.reset();
             }
-            mixed
+            (mixed_l, mixed_r, raw_match_l, raw_match_r)
         } else {
             let _ = self.vu.process(0.0);
-            (dry_l, dry_r)
+            (dry_l, dry_r, dry_l, dry_r)
         };
 
         let target_ceiling = if params.mode == UiMode::Player && !self.master_branch_active {
@@ -1884,9 +1920,14 @@ impl PreviewDspGraph {
 
         let mono_target = if params.monitor_mono { 1.0 } else { 0.0 };
         let mono_mix = snap_zero_smoother(&mut self.mono_mix_smoother, mono_target) as f32;
-        let mono_sum = 0.5 * (lim_l + lim_r);
-        let mon_l = lim_l + mono_mix * (mono_sum - lim_l);
-        let mon_r = lim_r + mono_mix * (mono_sum - lim_r);
+        let (mon_l, mon_r) = mix_stereo_to_mono(lim_l, lim_r, mono_mix);
+        let (match_mon_l, match_mon_r) = mix_stereo_to_mono(raw_match_l, raw_match_r, mono_mix);
+        self.last_spectrum_tap = PreviewSpectrumTap {
+            out_l: mon_l * transport_gain,
+            out_r: mon_r * transport_gain,
+            match_l: match_mon_l * transport_gain,
+            match_r: match_mon_r * transport_gain,
+        };
 
         let out_l = mon_l * mon_lin * transport_gain;
         let out_r = mon_r * mon_lin * transport_gain;

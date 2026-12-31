@@ -43,3 +43,11 @@ _Avoid_: Low cut, bass cut
 **Mono Check**:
 An ephemeral, monitor-only post-limiter stereo-to-mono sum (`MONO`) for auditioning mono compatibility without affecting exported audio.
 _Avoid_: Master mono, mono bus, mono export
+
+**Master RTA**:
+A monitor-only, 31-band real-time spectrum analyzer in `MASTER` mode reflecting the post-limiter, post-**Mono Check** master output (including active `Solo` and `Mute` state) without affecting exported audio.
+_Avoid_: Spectrum view, EQ analyzer, stem spectrum
+
+**Match Reference**:
+An optional loudness-matched dry spectral overlay (`MATCH REF`) drawn over the **Master RTA** when a **Flavor** is active, isolating tonal balance changes from level differences.
+_Avoid_: Ghost curve, dry curve, raw spectrum
