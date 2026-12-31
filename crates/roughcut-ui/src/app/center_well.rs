@@ -375,13 +375,7 @@ impl RoughCutApp {
                         accent,
                         bypassed: self.state.bypass.is_bypassed(),
                         show_raw_outline: self.show_raw_outline,
-                        snap_loop_duration_sec: (self
-                            .state
-                            .export_config
-                            .formats
-                            .contains(&ExportFormat::Mp4)
-                            && !self.state.export_config.video.allow_long_video)
-                            .then_some(roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC),
+                        snap_loop_duration_sec: self.state.active_mp4_duration_limit_sec(),
                     };
                     wave_actions = draw_waveform_overview(ui, props);
                 }
@@ -438,13 +432,7 @@ impl RoughCutApp {
                 let sr = sess.sample_rate();
                 let loop_enabled = sess.loop_enabled;
                 let loop_range = sess.loop_range;
-                let mp4_limit_sec = (self
-                    .state
-                    .export_config
-                    .formats
-                    .contains(&ExportFormat::Mp4)
-                    && !self.state.export_config.video.allow_long_video)
-                    .then_some(roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC);
+                let mp4_limit_sec = self.state.active_mp4_duration_limit_sec();
                 let footer_w = footer_rect.width();
                 let peaks: Vec<f64> = sess
                     .analysis
@@ -539,7 +527,10 @@ impl RoughCutApp {
                     };
                     let tip = if mp4_over {
                         format!(
-                            "Loop {start_txt}–{end_txt} ({dur_txt}) exceeds 1:30 MP4 limit — click to jump to start"
+                            "Loop {start_txt}–{end_txt} ({dur_txt}) exceeds {} MP4 limit — click to jump to start",
+                            format_duration_mmss(
+                                roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC
+                            )
                         )
                     } else {
                         format!(

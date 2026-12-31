@@ -1784,11 +1784,17 @@ fn show_drag_time_tip(ui: &egui::Ui, id: egui::Id, label: String) {
     });
 }
 
-fn format_ruler_time(secs: f64) -> String {
+/// Formats a duration in seconds as compact `m:ss` (e.g. `1:30`, `15:30`).
+#[must_use]
+pub fn format_duration_mmss(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
     let mins = total / 60;
     let rem = total % 60;
     format!("{mins}:{rem:02}")
+}
+
+fn format_ruler_time(secs: f64) -> String {
+    format_duration_mmss(secs)
 }
 
 fn pick_time_ruler_step_sec(duration_sec: f64, width_px: f32) -> f64 {
@@ -1832,12 +1838,12 @@ fn draw_time_ruler(
             egui::Stroke::new(1.0_f32, tick_col),
         );
         if x < plot_rect.right() - 28.0 {
-            let align = if t == 0.0 {
+            let align = if safety == 0 {
                 egui::Align2::LEFT_BOTTOM
             } else {
                 egui::Align2::CENTER_BOTTOM
             };
-            let label_x = if t == 0.0 { x + 3.0 } else { x };
+            let label_x = if safety == 0 { x + 3.0 } else { x };
             painter.text(
                 egui::pos2(label_x, plot_rect.bottom() - 4.5),
                 align,

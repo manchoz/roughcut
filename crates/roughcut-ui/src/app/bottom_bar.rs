@@ -1061,13 +1061,11 @@ impl RoughCutApp {
                                     );
                                 }
                                 ui.horizontal(|ui| {
+                                    let limit_fmt = format_duration_mmss(
+                                        roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC,
+                                    );
                                     if duration_over.is_some() {
-                                        let btn_label = format!(
-                                            "Set {} Loop",
-                                            format_duration_mmss(
-                                                roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC
-                                            )
-                                        );
+                                        let btn_label = format!("Set {limit_fmt} Loop");
                                         let loop_btn = egui::Button::new(
                                             egui::RichText::new(btn_label)
                                                 .size(9.5)
@@ -1079,9 +1077,9 @@ impl RoughCutApp {
                                         .rounding(egui::Rounding::same(2.5));
                                         if ui
                                             .add(loop_btn)
-                                            .on_hover_text(
-                                                "Place a movable 1:30 loop bracket and switch export scope to LOOP",
-                                            )
+                                            .on_hover_text(format!(
+                                                "Place a movable {limit_fmt} loop bracket and switch export scope to LOOP"
+                                            ))
                                             .clicked()
                                         {
                                             self.set_mp4_default_loop();
@@ -1097,9 +1095,9 @@ impl RoughCutApp {
                                                 .size(9.5)
                                                 .color(TEXT_MUTED),
                                         )
-                                        .on_hover_text(
-                                            "Permit MP4 renders longer than 1:30 (may take several minutes)",
-                                        )
+                                        .on_hover_text(format!(
+                                            "Permit MP4 renders longer than {limit_fmt} (may take several minutes)"
+                                        ))
                                         .changed()
                                     {
                                         self.state.export_config.video.allow_long_video =

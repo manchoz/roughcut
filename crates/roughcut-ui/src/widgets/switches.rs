@@ -8,6 +8,27 @@ use roughcut_core::dsp::BypassMode;
 
 /// Renders a recessed hardware Flavor selector pill with a mechanical horizontal toggle-switch
 /// glyph on the left and clean uppercase faceplate lettering on the right.
+/// Computes the exact pixel width of [`draw_flavor_toggle_pill`] using the same layout constants.
+#[must_use]
+pub fn flavor_toggle_pill_width(painter: &egui::Painter, label: &str, compact: bool) -> f32 {
+    let upper = label.to_ascii_uppercase();
+    let font = egui::FontId::new(
+        if compact { 9.0 } else { 10.5 },
+        egui::FontFamily::Proportional,
+    );
+    let galley = painter.layout_no_wrap(upper, font, TEXT_PRIMARY);
+    let (track_w, pad_left, gap, pad_right, min_w) = flavor_pill_metrics(compact);
+    (pad_left + track_w + gap + galley.size().x + pad_right).max(min_w)
+}
+
+const fn flavor_pill_metrics(compact: bool) -> (f32, f32, f32, f32, f32) {
+    if compact {
+        (18.0, 5.0, 4.5, 6.0, 58.0)
+    } else {
+        (22.0, 9.0, 7.0, 10.0, 88.0)
+    }
+}
+
 pub fn draw_flavor_toggle_pill(
     ui: &mut egui::Ui,
     label: &str,
@@ -22,12 +43,8 @@ pub fn draw_flavor_toggle_pill(
     );
     let galley = ui.painter().layout_no_wrap(upper, font, TEXT_PRIMARY);
 
-    let track_w = if compact { 18.0 } else { 22.0 };
+    let (track_w, pad_left, gap, pad_right, min_w) = flavor_pill_metrics(compact);
     let track_h = if compact { 10.0 } else { 12.0 };
-    let pad_left = if compact { 5.0 } else { 9.0 };
-    let gap = if compact { 4.5 } else { 7.0 };
-    let pad_right = if compact { 6.0 } else { 10.0 };
-    let min_w = if compact { 58.0 } else { 88.0 };
     let pill_w = (pad_left + track_w + gap + galley.size().x + pad_right).max(min_w);
     let pill_h = 28.0;
 

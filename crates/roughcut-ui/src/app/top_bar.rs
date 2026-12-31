@@ -580,24 +580,14 @@ impl RoughCutApp {
                     let span_end = (right_util_left - base_spacing.max(8.0)).max(span_start);
                     let span_w = span_end - span_start;
                     let measure_flavor_w = |compact: bool, gap: f32| -> f32 {
-                        let font = egui::FontId::new(
-                            if compact { 9.0 } else { 10.5 },
-                            egui::FontFamily::Proportional,
-                        );
-                        let (track_w, pad_left, gap_inner, pad_right, min_w) = if compact {
-                            (18.0, 5.0, 4.5, 6.0, 58.0)
-                        } else {
-                            (22.0, 9.0, 7.0, 10.0, 88.0)
-                        };
                         let sum: f32 = FlavorEngine::all()
                             .iter()
                             .map(|e| {
-                                let g = right_ui.painter().layout_no_wrap(
-                                    e.display_name().to_ascii_uppercase(),
-                                    font.clone(),
-                                    TEXT_PRIMARY,
-                                );
-                                (pad_left + track_w + gap_inner + g.size().x + pad_right).max(min_w)
+                                crate::widgets::flavor_toggle_pill_width(
+                                    right_ui.painter(),
+                                    e.display_name(),
+                                    compact,
+                                )
                             })
                             .sum();
                         sum + 4.0 * gap

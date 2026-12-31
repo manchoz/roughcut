@@ -677,15 +677,20 @@ impl AppState {
         self.save_global_config();
     }
 
+    /// Returns the active default MP4 clip duration limit when `Mp4` is selected and
+    /// `allow_long_video` is disabled.
+    #[must_use]
+    pub fn active_mp4_duration_limit_sec(&self) -> Option<f64> {
+        (self.export_config.formats.contains(&ExportFormat::Mp4)
+            && !self.export_config.video.allow_long_video)
+            .then_some(roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC)
+    }
+
     /// Returns `Some(duration_sec)` when `ExportFormat::Mp4` is selected, long video is not
     /// explicitly allowed, and the active export scope exceeds `MAX_DEFAULT_VIDEO_DURATION_SEC`.
     #[must_use]
     pub fn mp4_scope_duration_exceeds_limit(&self) -> Option<f64> {
-        if !self.export_config.formats.contains(&ExportFormat::Mp4)
-            || self.export_config.video.allow_long_video
-        {
-            return None;
-        }
+        let limit_sec = self.active_mp4_duration_limit_sec()?;
         let sess = self.session.as_ref()?;
         let max_dur = match self.effective_export_scope() {
             ExportScope::Full => sess.duration_sec(),
@@ -699,7 +704,7 @@ impl AppState {
                 .map(|c| c.end_sec - c.start_sec)
                 .fold(0.0_f64, f64::max),
         };
-        (max_dur > roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC).then_some(max_dur)
+        (max_dur > limit_sec).then_some(max_dur)
     }
 
     /// Format-aware preview True-Peak ceiling (`-1.5 dBTP` when lossy-only, else `-1.0 dBTP`).

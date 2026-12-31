@@ -13,14 +13,16 @@ pub use spectrum::{
 };
 pub use switches::{
     draw_ab_bypass_switch, draw_flavor_toggle_pill, draw_hardware_fader,
-    draw_hardware_menu_button, draw_metallic_render_button, HardwareFader, AB_SWITCH_HEIGHT,
+    draw_hardware_menu_button, draw_metallic_render_button, flavor_toggle_pill_width,
+    HardwareFader, AB_SWITCH_HEIGHT,
 };
 pub use vu_meter::{
     draw_gr_vu_meter, draw_horizontal_meter_trough, draw_stem_horizontal_stereo_meter,
     VuMeterInput, STEM_METER_SLOT_HEIGHT,
 };
 pub use waveform::{
-    draw_empty_oscilloscope_grid, draw_waveform_overview, WaveformAction, WaveformViewProps,
+    draw_empty_oscilloscope_grid, draw_waveform_overview, format_duration_mmss, WaveformAction,
+    WaveformViewProps,
 };
 
 /// Locks arrow keys to a focused custom control and applies normalized arrow stepping

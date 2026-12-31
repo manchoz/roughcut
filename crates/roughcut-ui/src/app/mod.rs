@@ -44,10 +44,10 @@ use crate::widgets::{
     draw_ab_bypass_switch, draw_empty_oscilloscope_grid, draw_flavor_toggle_pill,
     draw_gr_vu_meter, draw_hardware_fader, draw_hardware_menu_button, draw_horizontal_meter_trough,
     draw_metallic_render_button, draw_spectrum_analyzer, draw_spectrum_toggle_button,
-    draw_stem_horizontal_stereo_meter,
-    draw_waveform_overview, format_pan_readout, format_trim_readout, HardwareFader, RotaryKnob,
-    SpectrumAction, SpectrumAnalyzer, SpectrumViewProps, VuMeterInput, WaveformAction,
-    WaveformViewProps, AB_SWITCH_HEIGHT,
+    draw_stem_horizontal_stereo_meter, draw_waveform_overview, format_duration_mmss,
+    format_pan_readout, format_trim_readout, HardwareFader, RotaryKnob, SpectrumAction,
+    SpectrumAnalyzer, SpectrumViewProps, VuMeterInput, WaveformAction, WaveformViewProps,
+    AB_SWITCH_HEIGHT,
 };
 use crate::workers::{WorkerEvent, WorkerManager, CALIBRATION_DEBOUNCE_MS};
 use roughcut_core::config::{ConfigStore, ExportFormat, FlavorEngine};
@@ -2106,13 +2106,6 @@ fn draw_stem_ms_button(
 
 const MP4_MISSING_FFMPEG_MSG: &str =
     "ffmpeg is required for MP4 export. Install ffmpeg (macOS: brew install ffmpeg, Linux: apt install ffmpeg, Windows: winget install Gyan.FFmpeg).";
-
-fn format_duration_mmss(secs: f64) -> String {
-    let total = secs.max(0.0).round() as u64;
-    let mins = total / 60;
-    let rem = total % 60;
-    format!("{mins}:{rem:02}")
-}
 
 fn mp4_duration_limit_msg(dur: f64) -> String {
     let limit = roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC;
