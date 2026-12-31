@@ -2542,6 +2542,27 @@ allow_long_video = false
         assert_eq!(resolved.export.video.style, VideoStyle::Crt);
         assert_eq!(resolved.export.video.fps, VideoFps::Fps30);
         assert!(resolved.export.video.allow_long_video);
+
+        // Runtime CLI overrides beat both config.toml and sidecar values.
+        let runtime = RuntimeOverrides {
+            export: ExportOverrides {
+                video: VideoExportOverrides {
+                    aspect: Some(VideoAspect::Vertical9x16),
+                    style: Some(VideoStyle::Mirror),
+                    fps: Some(VideoFps::Fps24),
+                    allow_long_video: Some(false),
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resolved_cli = store
+            .resolve_effective(Some(&sidecar), &runtime)
+            .expect("resolve effective with runtime CLI overrides");
+        assert_eq!(resolved_cli.export.video.aspect, VideoAspect::Vertical9x16);
+        assert_eq!(resolved_cli.export.video.style, VideoStyle::Mirror);
+        assert_eq!(resolved_cli.export.video.fps, VideoFps::Fps24);
+        assert!(!resolved_cli.export.video.allow_long_video);
     }
 
     #[test]
