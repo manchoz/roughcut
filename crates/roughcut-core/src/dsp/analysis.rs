@@ -573,12 +573,7 @@ impl StreamingSessionAnalyzer {
             self.hop_accum += take;
             if self.hop_accum == self.hop_frames {
                 self.hop_accum = 0;
-                if self.env_count > 0 {
-                    let mean_sq = self.env_sq_sum / self.env_count as f64;
-                    self.sum_rms_envelope_dbfs.push(mean_sq_to_dbfs(mean_sq));
-                    self.env_sq_sum = 0.0;
-                    self.env_count = 0;
-                }
+                self.flush_env_bin();
                 if self.total_frames >= self.min_window_frames {
                     if let Some(m) = self.raw_meter.as_ref() {
                         if let Ok(momentary) = m.loudness_momentary() {
@@ -604,12 +599,7 @@ impl StreamingSessionAnalyzer {
                 self.raw_active_count += 1;
             }
         }
-        if self.env_count > 0 {
-            let mean_sq = self.env_sq_sum / self.env_count as f64;
-            self.sum_rms_envelope_dbfs.push(mean_sq_to_dbfs(mean_sq));
-            self.env_sq_sum = 0.0;
-            self.env_count = 0;
-        }
+        self.flush_env_bin();
         if self.hop_accum > 0 && self.total_frames >= self.min_window_frames {
             if let Some(m) = self.raw_meter.as_ref() {
                 if let Ok(momentary) = m.loudness_momentary() {
@@ -678,6 +668,15 @@ impl StreamingSessionAnalyzer {
             raw_sum_crest_factor_db,
             top_energy_timestamps_sec,
             sum_rms_envelope_dbfs: self.sum_rms_envelope_dbfs,
+        }
+    }
+
+    fn flush_env_bin(&mut self) {
+        if self.env_count > 0 {
+            let mean_sq = self.env_sq_sum / self.env_count as f64;
+            self.sum_rms_envelope_dbfs.push(mean_sq_to_dbfs(mean_sq));
+            self.env_sq_sum = 0.0;
+            self.env_count = 0;
         }
     }
 }

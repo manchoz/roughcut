@@ -1701,6 +1701,25 @@ fn quiet_gap_cut_detection_handles_splits_padding_and_edge_cases() {
     assert_eq!(detected[1].title, "Cut 02");
     assert!((detected[1].start_sec - 28.5).abs() < 1e-6);
     assert!((detected[1].end_sec - 47.5).abs() < 1e-6);
+
+    // 4) When min_gap < 2 * padding_sec, padded edges clamp at the midpoint (no overlap).
+    let tight_opts = CutDetectionOptions {
+        silence_threshold_dbfs: -45.0,
+        min_gap_sec: 0.4,
+        min_cut_sec: 1.0,
+        padding_sec: 0.5,
+    };
+    let mut tight_env = vec![-60.0_f32; 50]; // 5.0 s
+    for v in &mut tight_env[0..20] {
+        *v = -20.0;
+    }
+    for v in &mut tight_env[24..44] {
+        *v = -20.0;
+    }
+    let tight = detect_cuts_from_envelope(&tight_env, bin, 5.0, &tight_opts);
+    assert_eq!(tight.len(), 2);
+    assert!((tight[0].end_sec - 2.2).abs() < 1e-6);
+    assert!((tight[1].start_sec - 2.2).abs() < 1e-6);
 }
 
 #[test]

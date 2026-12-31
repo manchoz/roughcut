@@ -1,7 +1,7 @@
 //! Pass 1 quiet-gap Cut detection and native Cue Marker conversion.
 
 use crate::config::CutDefinition;
-use crate::dsp::analysis::{SessionAnalysis, RMS_ENVELOPE_BIN_SEC};
+use crate::dsp::analysis::SessionAnalysis;
 use crate::ingest::CueMarker;
 
 /// Default quiet-gap threshold in dBFS.
@@ -51,10 +51,12 @@ pub fn detect_cuts(
     if sample_rate == 0 || total_frames == 0 {
         return Vec::new();
     }
+    let hop_frames = (sample_rate as usize / 10).max(1);
+    let bin_duration_sec = hop_frames as f64 / f64::from(sample_rate);
     let total_duration_sec = total_frames as f64 / f64::from(sample_rate);
     detect_cuts_from_envelope(
         &analysis.sum_rms_envelope_dbfs,
-        RMS_ENVELOPE_BIN_SEC,
+        bin_duration_sec,
         total_duration_sec,
         options,
     )
@@ -92,7 +94,7 @@ pub fn detect_cuts_from_envelope(
     let min_cut_sec = options.min_cut_sec.max(0.0);
     let padding_sec = options.padding_sec.max(0.0);
 
-    let mut segments: Vec<(usize, usize)> = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut seg_start = first_active;
     let mut i = first_active;
     while i <= last_active {
@@ -104,14 +106,14 @@ pub fn detect_cuts_from_envelope(
                 i += 1;
             }
             if i - quiet_start >= min_gap_bins {
-                segments.push((seg_start, quiet_start));
+                ranges.push((seg_start, quiet_start));
                 seg_start = i;
             }
         }
     }
-    segments.push((seg_start, last_active + 1));
+    ranges.push((seg_start, last_active + 1));
 
-    let kept: Vec<(f64, f64)> = segments
+    let mut kept: Vec<(f64, f64)> = ranges
         .into_iter()
         .filter_map(|(start_bin, end_bin)| {
             let raw_start = (start_bin as f64 * bin_duration_sec).clamp(0.0, total_duration_sec);
@@ -124,6 +126,15 @@ pub fn detect_cuts_from_envelope(
             (end_sec > start_sec).then_some((start_sec, end_sec))
         })
         .collect();
+
+    // Clamp padded edges at midpoints when `min_gap_sec < 2 * padding_sec` so Cuts never overlap.
+    for pair_idx in 0..kept.len().saturating_sub(1) {
+        if kept[pair_idx].1 > kept[pair_idx + 1].0 {
+            let midpoint = 0.5 * (kept[pair_idx].1 + kept[pair_idx + 1].0);
+            kept[pair_idx].1 = midpoint;
+            kept[pair_idx + 1].0 = midpoint;
+        }
+    }
 
     let width = kept.len().to_string().len().max(2);
     kept.into_iter()

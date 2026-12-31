@@ -321,6 +321,9 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
     if cli.detect_cuts && has_cut_flags {
         return Err("--detect-cuts cannot be combined with --cuts / --cut".to_owned());
     }
+    if cli.detect_cuts && cli.preview_wav.is_some() {
+        return Err("--detect-cuts cannot be combined with --preview-wav".to_owned());
+    }
     let detect_opts = if cli.detect_cuts {
         Some(parse_cli_detect_options(
             cli.gap_threshold,
@@ -387,38 +390,14 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
     );
 
     if cli.save_session && !cli.detect_cuts {
-        let mut sidecar = existing_sidecar.clone().unwrap_or_default();
-        if let Some(setup) = &cli.setup {
-            sidecar.setup = Some(setup.clone());
-        }
-        if let Some(flavor) = &cli.flavor {
-            sidecar.flavor = Some(flavor.clone());
-        }
-        if cli.drive.is_some() {
-            sidecar.macros.drive = cli.drive;
-        }
-        if cli.glue.is_some() {
-            sidecar.macros.glue = cli.glue;
-        }
-        if cli.tone.is_some() {
-            sidecar.macros.tone = cli.tone;
-        }
-        if cli.width.is_some() {
-            sidecar.macros.width = cli.width;
-        }
-        if cli.include_silent {
-            sidecar.include_silent_tracks = Some(true);
-        }
-        if let Some(mode) = cli.auto_trim {
-            sidecar.auto_trim_mode = Some(AutoTrimMode::from(mode));
-        }
-        apply_export_overrides_to_sidecar(&mut sidecar.export, &export_overrides);
-        merge_track_overrides_into_sidecar(
-            &mut sidecar.tracks,
+        save_cli_sidecar(
+            &sidecar_path,
+            existing_sidecar.as_ref(),
+            cli,
+            &export_overrides,
             &track_overrides,
-            cli.only.is_some(),
-        );
-        ConfigStore::save_sidecar(&sidecar_path, &sidecar).map_err(|e| e.to_string())?;
+            None,
+        )?;
         println!("Saved session sidecar: {}", sidecar_path.display());
     }
 
@@ -501,55 +480,24 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         let detected = detect_cuts(&analysis, sample_rate, total_frames, &opts);
 
         if cli.save_session {
-            let mut sidecar = existing_sidecar.clone().unwrap_or_default();
-            if let Some(setup) = &cli.setup {
-                sidecar.setup = Some(setup.clone());
-            }
-            if let Some(flavor) = &cli.flavor {
-                sidecar.flavor = Some(flavor.clone());
-            }
-            if cli.drive.is_some() {
-                sidecar.macros.drive = cli.drive;
-            }
-            if cli.glue.is_some() {
-                sidecar.macros.glue = cli.glue;
-            }
-            if cli.tone.is_some() {
-                sidecar.macros.tone = cli.tone;
-            }
-            if cli.width.is_some() {
-                sidecar.macros.width = cli.width;
-            }
-            if cli.include_silent {
-                sidecar.include_silent_tracks = Some(true);
-            }
-            if let Some(mode) = cli.auto_trim {
-                sidecar.auto_trim_mode = Some(AutoTrimMode::from(mode));
-            }
-            apply_export_overrides_to_sidecar(&mut sidecar.export, &export_overrides);
-            merge_track_overrides_into_sidecar(
-                &mut sidecar.tracks,
+            save_cli_sidecar(
+                &sidecar_path,
+                existing_sidecar.as_ref(),
+                cli,
+                &export_overrides,
                 &track_overrides,
-                cli.only.is_some(),
-            );
-            sidecar.cuts = detected.clone();
-            ConfigStore::save_sidecar(&sidecar_path, &sidecar).map_err(|e| e.to_string())?;
-            progress.finish();
-            println!(
+                Some(&detected),
+            )?;
+            progress.println_stderr(&format!(
                 "Saved session sidecar: {} ({} detected cuts)",
                 sidecar_path.display(),
                 detected.len()
-            );
-        } else {
-            progress.finish();
-        }
-
-        if cli.probe || (cli.out.is_none() && cli.preview_wav.is_none()) {
-            print_detected_cuts(&session, &detected, &opts);
+            ));
         }
 
         if cli.out.is_some() {
             if detected.is_empty() {
+                progress.finish();
                 return Err("no Cuts detected matching the requested thresholds".to_owned());
             }
             let engine = resolved.flavor_engine;
@@ -569,7 +517,14 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
                 },
             )
             .map_err(|e| e.to_string())?;
+            progress.finish();
+            if cli.probe {
+                print_detected_cuts(&session, &detected, &opts);
+            }
             print_multi_cut_report(&report, sample_rate);
+        } else {
+            progress.finish();
+            print_detected_cuts(&session, &detected, &opts);
         }
         return Ok(());
     }
@@ -934,6 +889,51 @@ fn print_export_report(report: &ExportReport, sample_rate: u32) {
             rate_str
         );
     }
+}
+
+fn save_cli_sidecar(
+    sidecar_path: &Path,
+    existing_sidecar: Option<&roughcut_core::config::SessionSidecar>,
+    cli: &Cli,
+    export_overrides: &ExportOverrides,
+    track_overrides: &[TrackOverride],
+    cuts: Option<&[CutDefinition]>,
+) -> Result<(), String> {
+    let mut sidecar = existing_sidecar.cloned().unwrap_or_default();
+    if let Some(setup) = &cli.setup {
+        sidecar.setup = Some(setup.clone());
+    }
+    if let Some(flavor) = &cli.flavor {
+        sidecar.flavor = Some(flavor.clone());
+    }
+    if cli.drive.is_some() {
+        sidecar.macros.drive = cli.drive;
+    }
+    if cli.glue.is_some() {
+        sidecar.macros.glue = cli.glue;
+    }
+    if cli.tone.is_some() {
+        sidecar.macros.tone = cli.tone;
+    }
+    if cli.width.is_some() {
+        sidecar.macros.width = cli.width;
+    }
+    if cli.include_silent {
+        sidecar.include_silent_tracks = Some(true);
+    }
+    if let Some(mode) = cli.auto_trim {
+        sidecar.auto_trim_mode = Some(AutoTrimMode::from(mode));
+    }
+    apply_export_overrides_to_sidecar(&mut sidecar.export, export_overrides);
+    merge_track_overrides_into_sidecar(
+        &mut sidecar.tracks,
+        track_overrides,
+        cli.only.is_some(),
+    );
+    if let Some(detected) = cuts {
+        sidecar.cuts = detected.to_vec();
+    }
+    ConfigStore::save_sidecar(sidecar_path, &sidecar).map_err(|e| e.to_string())
 }
 
 fn parse_cli_detect_options(
@@ -2292,6 +2292,7 @@ mod tests {
             vec!["--detect-cuts", "--start", "0", "--end", "2"],
             vec!["--detect-cuts", "--cuts"],
             vec!["--detect-cuts", "--cut", "1"],
+            vec!["--detect-cuts", "--preview-wav", "out.wav"],
             vec!["--gap-threshold", "-40"],
         ] {
             let mut argv = vec!["roughcut", "--config-dir", cfg_dir.to_str().unwrap()];
