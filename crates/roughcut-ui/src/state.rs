@@ -854,6 +854,32 @@ impl AppState {
         Ok(resolved)
     }
 
+    /// Serializes the loaded session's Cuts in canonical order as standalone `[[cuts]]` TOML
+    /// without modifying `<session>.roughcut.toml`.
+    pub fn cuts_to_toml(&self) -> Result<String, String> {
+        let sess = self
+            .session
+            .as_ref()
+            .ok_or_else(|| "no session loaded".to_owned())?;
+        if sess.cuts.is_empty() {
+            return Err("no Cuts to export".to_owned());
+        }
+        roughcut_core::config::format_cuts_toml(&sess.cuts).map_err(|e| e.to_string())
+    }
+
+    /// Default filename suggested when exporting standalone Cuts TOML (`<session>.cuts.toml`).
+    #[must_use]
+    pub fn cuts_toml_default_filename(&self) -> String {
+        let stem = self
+            .session
+            .as_ref()
+            .and_then(|s| s.source_path().file_stem())
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("session");
+        format!("{stem}.cuts.toml")
+    }
+
     /// Saves the current session controls into `<session>.roughcut.toml`.
     pub fn save_sidecar(&mut self) -> Result<PathBuf, String> {
         let sess = self

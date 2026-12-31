@@ -325,7 +325,7 @@ impl RoughCutApp {
                     };
 
                 // Exact `224 px` row: scope bank + `4 px` gap + RENDER plate.
-                let bank_w = if enabled_cuts_count > 0 { 96.0 } else { 74.0 };
+                let bank_w = if enabled_cuts_count > 0 { 88.0 } else { 74.0 };
                 let render_w = ACTION_STACK_W - bank_w - 4.0;
                 ui.allocate_ui_with_layout(
                     egui::vec2(ACTION_STACK_W, 40.0),
@@ -498,7 +498,7 @@ impl RoughCutApp {
     }
 }
 
-/// Recessed `FULL / LOOP` (or `FULL | LOOP` + `Cuts (N)`) selector bank alongside `RENDER`.
+/// Recessed `FULL / LOOP` (or `FULL | LOOP` + `CUTS (N)`) selector bank alongside `RENDER`.
 /// Returns `Some(new_scope)` when the user clicks an enabled segment.
 fn draw_export_scope_bank(
     ui: &mut egui::Ui,
@@ -509,7 +509,7 @@ fn draw_export_scope_bank(
 ) -> Option<ExportScope> {
     let has_loop = loop_tag.is_some();
     let has_cuts = enabled_cuts_count > 0;
-    let bank_w = if has_cuts { 96.0 } else { 74.0 };
+    let bank_w = if has_cuts { 88.0 } else { 74.0 };
     let font_size = if has_cuts { 9.0 } else { 9.5 };
     let (bank_rect, _) =
         ui.allocate_exact_size(egui::vec2(bank_w, 40.0), egui::Sense::hover());
@@ -644,7 +644,7 @@ fn draw_export_scope_bank(
             egui::pos2(bank_rect.left(), bank_rect.top() + row_h),
             egui::vec2(bank_rect.width(), row_h),
         );
-        let cuts_label = format!("Cuts ({enabled_cuts_count})");
+        let cuts_label = format!("CUTS ({enabled_cuts_count})");
         let cuts_tip = format!("Batch-render {enabled_cuts_count} enabled Cut(s) in a single pass");
         if draw_segment(
             ui,

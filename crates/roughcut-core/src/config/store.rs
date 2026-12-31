@@ -1,7 +1,8 @@
 //! Directory resolution and TOML persistence for `config.toml`, profiles, and sidecars.
 
 use crate::config::types::{
-    validate_profile_name, ConfigError, FlavorProfile, GlobalConfig, SessionSidecar, SetupProfile,
+    validate_cuts, validate_profile_name, ConfigError, CutDefinition, FlavorProfile, GlobalConfig,
+    SessionSidecar, SetupProfile,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -287,6 +288,19 @@ fn read_toml_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, Con
         source: Box::new(source),
     })?;
     Ok(Some(parsed))
+}
+
+/// Formats `cuts` in canonical chronological order as standalone `[[cuts]]` TOML.
+pub fn format_cuts_toml(cuts: &[CutDefinition]) -> Result<String, ConfigError> {
+    #[derive(Serialize)]
+    struct CutsTomlDoc<'a> {
+        cuts: &'a [CutDefinition],
+    }
+
+    let mut ordered = cuts.to_vec();
+    CutDefinition::sort_canonical(&mut ordered);
+    validate_cuts(&ordered)?;
+    toml::to_string_pretty(&CutsTomlDoc { cuts: &ordered }).map_err(ConfigError::from)
 }
 
 fn write_toml_file<T: Serialize>(path: &Path, value: &T) -> Result<(), ConfigError> {

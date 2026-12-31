@@ -1638,19 +1638,15 @@ fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
         collect_text(&s.shape, &mut texts);
     }
     assert!(
-        texts.iter().any(|(_, t)| t == "CUTS (2)"),
-        "expected CUTS (2) header/pill"
+        texts.iter().any(|(r, t)| t == "CUTS (2)" && r.top() < 120.0),
+        "expected CUTS (2) in drawer header"
     );
     assert!(
         texts.iter().any(|(_, t)| t == "+ From Loop"),
         "expected + From Loop button"
     );
-    assert!(
-        texts.iter().any(|(_, t)| t == "Cuts (2)"),
-        "expected Cuts (2) in RENDER scope bank"
-    );
 
-    // Check FULL, LOOP, Cuts (2), and RENDER labels do not overlap at 1020x640.
+    // Check FULL, LOOP, CUTS (2), and RENDER labels do not overlap at 1020x640.
     let find_rect = |needle: &str| {
         texts
             .iter()
@@ -1660,12 +1656,21 @@ fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
     };
     let full_r = find_rect("FULL");
     let loop_r = find_rect("LOOP");
-    let cuts_r = find_rect("Cuts (2)");
+    let cuts_r = texts
+        .iter()
+        .find(|(r, t)| t == "CUTS (2)" && r.top() > 500.0)
+        .map(|(r, _)| *r)
+        .expect("missing bottom-bar CUTS (2) scope label");
     let render_r = find_rect("RENDER");
+    let aac_r = find_rect("AAC");
     assert!(!full_r.intersects(loop_r), "FULL overlaps LOOP");
-    assert!(!full_r.intersects(cuts_r), "FULL overlaps Cuts (2)");
-    assert!(!loop_r.intersects(cuts_r), "LOOP overlaps Cuts (2)");
-    assert!(!cuts_r.intersects(render_r), "Cuts (2) overlaps RENDER");
+    assert!(!full_r.intersects(cuts_r), "FULL overlaps CUTS (2)");
+    assert!(!loop_r.intersects(cuts_r), "LOOP overlaps CUTS (2)");
+    assert!(!cuts_r.intersects(render_r), "CUTS (2) overlaps RENDER");
+    assert!(
+        render_r.right() <= aac_r.right() + 4.0,
+        "RENDER ({render_r:?}) pushed past AAC ({aac_r:?})"
+    );
 
     // Verify per-Cut progress display format during export.
     app.state.export_state = ExportUiState::Rendering(
@@ -1675,7 +1680,7 @@ fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
             "Cut 2/6 — Encoding…",
         ),
     );
-    let prog_out = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+    let prog_out = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
     let mut prog_texts = Vec::new();
     for s in &prog_out.shapes {
         collect_text(&s.shape, &mut prog_texts);
@@ -1693,6 +1698,115 @@ fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
     assert_eq!(
         app.state.session.as_ref().expect("session").cuts[0].title,
         "Finale"
+    );
+
+    // Fresh egui::Context test opening CUTS drawer with 0 Cuts first (exact real user flow),
+    // then adding 1st and 2nd Cut across multiple frames: drawer width must stay fixed.
+    let fresh_ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&fresh_ctx);
+    app.state.set_session_cuts(Vec::new());
+    app.state.cuts_drawer_open = true;
+    let _ = fresh_ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let empty_out = fresh_ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let mut empty_texts = Vec::new();
+    for s in &empty_out.shapes {
+        collect_text(&s.shape, &mut empty_texts);
+    }
+    let header_left_empty = empty_texts
+        .iter()
+        .find(|(r, t)| t == "CUTS (0)" && r.top() < 120.0)
+        .map(|(r, _)| r.left())
+        .expect("missing CUTS (0) header");
+
+    app.state
+        .set_session_cuts(vec![CutDefinition::new("Cut 1", 1.0, 4.0)]);
+    let _ = fresh_ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let one_out = fresh_ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let mut one_texts = Vec::new();
+    for s in &one_out.shapes {
+        collect_text(&s.shape, &mut one_texts);
+    }
+    let header_left_one = one_texts
+        .iter()
+        .find(|(r, t)| t == "CUTS (1)" && r.top() < 120.0)
+        .map(|(r, _)| r.left())
+        .expect("missing CUTS (1) header");
+    assert!(
+        (header_left_one - header_left_empty).abs() < 0.1,
+        "CUTS drawer resized when first Cut was added: empty left={header_left_empty}, one left={header_left_one}"
+    );
+    assert!(
+        (header_left_empty - (1020.0 - 296.0)).abs() < 20.0,
+        "CUTS drawer did not stay near exact 296 px width: header_left={header_left_empty}"
+    );
+
+    // Check multiple Cuts do not staircase/overflow horizontally across frames.
+    app.state.set_session_cuts(vec![
+        CutDefinition::new("Cut 1", 1.0, 4.0),
+        CutDefinition::new("Cut 2", 5.0, 9.0),
+        CutDefinition::new("Cut 3", 10.0, 15.0),
+    ]);
+    let mut multi_out = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    for _ in 0..3 {
+        multi_out = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    }
+    let mut multi_texts = Vec::new();
+    for s in &multi_out.shapes {
+        collect_text(&s.shape, &mut multi_texts);
+    }
+    let play_rects: Vec<egui::Rect> = multi_texts
+        .iter()
+        .filter(|(r, t)| t == "▶" && r.left() > 700.0)
+        .map(|(r, _)| *r)
+        .collect();
+    assert_eq!(play_rects.len(), 3, "expected 3 Cut play buttons");
+    let first_x = play_rects[0].center().x;
+    for r in &play_rects {
+        assert!(
+            (r.center().x - first_x).abs() < 1.0,
+            "Cut row play button drifted horizontally: {play_rects:?}"
+        );
+        assert!(
+            r.right() <= 1020.0,
+            "Cut row play button overflowed viewport: {r:?}"
+        );
+    }
+    let del_rects: Vec<egui::Rect> = multi_texts
+        .iter()
+        .filter(|(r, t)| t == "×" && r.left() > 700.0 && r.top() > 100.0)
+        .map(|(r, _)| *r)
+        .collect();
+    assert_eq!(del_rects.len(), 3, "expected 3 Cut delete buttons");
+    let first_del_x = del_rects[0].center().x;
+    for r in &del_rects {
+        assert!(
+            (r.center().x - first_del_x).abs() < 1.0,
+            "Cut row delete button drifted horizontally: {del_rects:?}"
+        );
+        assert!(
+            r.right() <= 1020.0,
+            "Cut row delete button overflowed viewport: {r:?}"
+        );
+    }
+
+    // Standalone Cuts TOML serialization sorts canonically and does not touch sidecar.
+    let toml_out = app.state.cuts_to_toml().expect("cuts_to_toml");
+    let standalone_path = dir.join("standalone.cuts.toml");
+    std::fs::write(&standalone_path, &toml_out).expect("write standalone TOML");
+    let parsed = ConfigStore::load_sidecar(&standalone_path)
+        .expect("load standalone TOML")
+        .expect("standalone TOML exists");
+    assert_eq!(parsed.cuts.len(), 3);
+    assert_eq!(parsed.cuts[0].title, "Cut 1");
+    assert_eq!(parsed.cuts[2].title, "Cut 3");
+    assert!(toml_out.contains("[[cuts]]"), "expected [[cuts]] tables");
+    assert!(
+        multi_texts.iter().any(|(_, t)| t == "Copy TOML"),
+        "expected Copy TOML button in CUTS drawer footer"
+    );
+    assert!(
+        multi_texts.iter().any(|(_, t)| t == "Export TOML…"),
+        "expected Export TOML… button in CUTS drawer footer"
     );
 
     // Out-of-range Cut audition returns None instead of clamping to EOF.

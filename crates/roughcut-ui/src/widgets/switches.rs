@@ -655,7 +655,7 @@ pub fn draw_metallic_render_button(
     highlight: Option<egui::Color32>,
     enabled: bool,
 ) -> egui::Response {
-    let width = ui.available_width().clamp(140.0, 240.0);
+    let width = ui.available_width().clamp(120.0, 240.0);
     let height = 40.0;
     let sense = if enabled {
         egui::Sense::click()

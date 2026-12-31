@@ -189,6 +189,61 @@ pub fn pick_folder_path() -> Option<PathBuf> {
         .map(normalize_session_open_path)
 }
 
+/// Opens a native save dialog on a background thread and writes `toml` to the chosen path.
+/// Sends `None` if cancelled, `Some(Ok(path))` on write success, or `Some(Err(msg))` on failure.
+pub fn request_save_cuts_toml_async(
+    default_name: String,
+    toml: String,
+    ctx: egui::Context,
+) -> mpsc::Receiver<Option<Result<PathBuf, String>>> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("rc-save-cuts-toml".to_owned())
+        .spawn(move || {
+            let chosen = pick_save_cuts_toml_path(&default_name);
+            let outcome = chosen.map(|path| {
+                std::fs::write(&path, toml.as_bytes())
+                    .map(|()| path)
+                    .map_err(|e| format!("failed to write TOML: {e}"))
+            });
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+    rx
+}
+
+fn pick_save_cuts_toml_path(default_name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let escaped = default_name.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "POSIX path of (choose file name with prompt \"Export Cuts TOML\" default name \"{escaped}\")"
+        );
+        let output = Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(raw))
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        rfd::FileDialog::new()
+            .add_filter("TOML", &["toml"])
+            .set_file_name(default_name)
+            .save_file()
+    }
+}
+
 /// Reveals `paths` in the native OS file manager, falling back to `fallback_dir` if empty.
 pub fn reveal_in_file_manager(paths: &[PathBuf], fallback_dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]

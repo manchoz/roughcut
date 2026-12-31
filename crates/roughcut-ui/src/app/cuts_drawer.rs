@@ -2,6 +2,8 @@
 
 use super::*;
 
+const CUTS_DRAWER_WIDTH: f32 = 296.0;
+
 impl RoughCutApp {
     pub(super) fn draw_cuts_drawer(&mut self, ctx: &egui::Context) {
         if !self.state.cuts_drawer_open || self.state.session.is_none() {
@@ -20,227 +22,400 @@ impl RoughCutApp {
         let mut rename_cut: Option<(usize, String)> = None;
         let mut audition_idx: Option<usize> = None;
         let mut delete_idx: Option<usize> = None;
+        let mut copy_toml = false;
+        let mut export_toml = false;
 
         egui::SidePanel::right("cuts_drawer")
-            .resizable(true)
-            .default_width(296.0)
-            .min_width(248.0)
-            .max_width(420.0)
+            .resizable(false)
+            .exact_width(CUTS_DRAWER_WIDTH)
             .frame(
                 egui::Frame::none()
                     .fill(BG_CHASSIS)
                     .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
-                let panel_rect = ui.max_rect();
+                ui.set_width(CUTS_DRAWER_WIDTH);
+                ui.set_max_width(CUTS_DRAWER_WIDTH);
+                let panel_rect = egui::Rect::from_min_size(
+                    ui.max_rect().min,
+                    egui::vec2(CUTS_DRAWER_WIDTH, ui.max_rect().height()),
+                );
                 ui.spacing_mut().item_spacing.y = 0.0;
 
+                let header_inner_w = CUTS_DRAWER_WIDTH - 22.0;
                 // Header bar: `CUTS (N)`, `+ From Loop`, close button.
                 egui::Frame::none()
                     .fill(BG_RECESS)
                     .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                     .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            embossed_label(
-                                ui,
-                                format!("CUTS ({total_cuts})"),
-                                egui::FontId::new(10.5, egui::FontFamily::Proportional),
-                                TEXT_PRIMARY,
-                            );
-                            if total_cuts > 0 {
-                                ui.label(
-                                    egui::RichText::new(format!("{enabled_cuts} on"))
-                                        .size(9.5)
-                                        .family(egui::FontFamily::Monospace)
-                                        .color(TEXT_MUTED),
+                        ui.set_width(header_inner_w);
+                        ui.set_max_width(header_inner_w);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(header_inner_w, 20.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                embossed_label(
+                                    ui,
+                                    format!("CUTS ({total_cuts})"),
+                                    egui::FontId::new(10.5, egui::FontFamily::Proportional),
+                                    TEXT_PRIMARY,
                                 );
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let close_btn = small_icon_btn("×", TEXT_MUTED, BORDER_DARK);
-                                    if ui
-                                        .add(close_btn)
-                                        .on_hover_text("Collapse CUTS drawer")
-                                        .clicked()
-                                    {
-                                        close_drawer = true;
-                                    }
-
-                                    let add_btn = egui::Button::new(
-                                        egui::RichText::new("+ From Loop")
-                                            .size(10.0)
-                                            .strong()
-                                            .color(if has_loop {
-                                                text_accent
-                                            } else {
-                                                TEXT_ENGRAVED
-                                            }),
-                                    )
-                                    .min_size(egui::vec2(76.0, 20.0))
-                                    .fill(if has_loop {
-                                        with_alpha(accent, 30)
-                                    } else {
-                                        BG_PANEL
-                                    })
-                                    .stroke(egui::Stroke::new(
-                                        1.0_f32,
-                                        if has_loop {
-                                            with_alpha(accent, 140)
-                                        } else {
-                                            BORDER_DARK
-                                        },
-                                    ))
-                                    .rounding(egui::Rounding::same(3.0));
-                                    let add_tip = if has_loop {
-                                        "Promote the active [A, B] loop into a saved Cut"
-                                    } else {
-                                        "Set an [A]/[B] loop on the waveform (L) first"
-                                    };
-                                    if ui
-                                        .add_enabled(has_loop, add_btn)
-                                        .on_hover_text(add_tip)
-                                        .clicked()
-                                    {
-                                        add_from_loop = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
-
-                // Scrollable Cut rows in canonical chronological order.
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let Some(sess) = &self.state.session else {
-                            return;
-                        };
-                        if sess.cuts.is_empty() {
-                            ui.add_space(18.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("No Cuts yet")
-                                        .size(11.5)
-                                        .color(TEXT_MUTED),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Set an [A]/[B] loop on the waveform,\nthen click + From Loop.",
-                                    )
-                                    .size(10.0)
-                                    .color(TEXT_ENGRAVED),
-                                );
-                            });
-                            return;
-                        }
-
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        let cuts_snapshot = sess.cuts.clone();
-                        for (idx, cut) in cuts_snapshot.iter().enumerate() {
-                            let row_bg = if cut.enabled {
-                                BG_PANEL
-                            } else {
-                                blend_color(BG_CHASSIS, BG_PANEL, 0.35)
-                            };
-                            egui::Frame::none()
-                                .fill(row_bg)
-                                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                                .stroke(egui::Stroke::new(0.5_f32, BORDER_DARK))
-                                .show(ui, |ui| {
-                                    // Row 1: enable checkbox, inline editable title, audition, delete.
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        let mut enabled = cut.enabled;
-                                        if ui
-                                            .checkbox(&mut enabled, "")
-                                            .on_hover_text("Include this Cut in multi-Cut export")
-                                            .changed()
-                                        {
-                                            toggle_enabled = Some((idx, enabled));
-                                        }
-
-                                        let mut title = cut.title.clone();
-                                        let title_w = (ui.available_width() - 52.0).max(80.0);
-                                        let resp = ui.add_sized(
-                                            egui::vec2(title_w, 20.0),
-                                            egui::TextEdit::singleline(&mut title)
-                                                .id(ui.id().with((
-                                                    "cut_title_edit",
-                                                    cut.start_sec.to_bits(),
-                                                    cut.end_sec.to_bits(),
-                                                )))
-                                                .font(egui::FontId::new(
-                                                    11.0,
-                                                    egui::FontFamily::Proportional,
-                                                ))
-                                                .text_color(if cut.enabled {
-                                                    TEXT_PRIMARY
-                                                } else {
-                                                    TEXT_MUTED
-                                                }),
-                                        );
-                                        if resp.changed() {
-                                            rename_cut = Some((idx, title));
-                                        }
-
-                                        let play_btn = egui::Button::new(
-                                            egui::RichText::new("▶")
-                                                .size(10.0)
-                                                .color(text_accent),
-                                        )
-                                        .min_size(egui::vec2(22.0, 20.0))
-                                        .fill(BG_RECESS)
-                                        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .rounding(egui::Rounding::same(3.0));
-                                        if ui
-                                            .add(play_btn)
-                                            .on_hover_text("Audition Cut in player loop")
-                                            .clicked()
-                                        {
-                                            audition_idx = Some(idx);
-                                        }
-
-                                        let del_btn = small_icon_btn("×", TEXT_MUTED, BORDER_DARK);
-                                        if ui
-                                            .add(del_btn)
-                                            .on_hover_text("Delete Cut")
-                                            .clicked()
-                                        {
-                                            delete_idx = Some(idx);
-                                        }
-                                    });
-
-                                    // Row 2: Cut index, start–end timestamps, and duration.
-                                    ui.add_space(2.0);
-                                    let dur = (cut.end_sec - cut.start_sec).max(0.0);
-                                    let meta_line = format!(
-                                        "{:02}  {} – {}  ({})",
-                                        idx + 1,
-                                        format_cut_timestamp(cut.start_sec),
-                                        format_cut_timestamp(cut.end_sec),
-                                        format_cut_timestamp(dur),
+                                if total_cuts > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!("{enabled_cuts} on"))
+                                            .size(9.5)
+                                            .family(egui::FontFamily::Monospace)
+                                            .color(TEXT_MUTED),
                                     );
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(24.0);
-                                        ui.label(
-                                            egui::RichText::new(meta_line)
-                                                .size(9.5)
-                                                .family(egui::FontFamily::Monospace)
-                                                .color(if cut.enabled {
-                                                    TEXT_MUTED
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let close_btn =
+                                            small_icon_btn("×", TEXT_MUTED, BORDER_DARK);
+                                        if ui
+                                            .add(close_btn)
+                                            .on_hover_text("Collapse CUTS drawer")
+                                            .clicked()
+                                        {
+                                            close_drawer = true;
+                                        }
+
+                                        let add_btn = egui::Button::new(
+                                            egui::RichText::new("+ From Loop")
+                                                .size(10.0)
+                                                .strong()
+                                                .color(if has_loop {
+                                                    text_accent
                                                 } else {
                                                     TEXT_ENGRAVED
                                                 }),
+                                        )
+                                        .min_size(egui::vec2(76.0, 20.0))
+                                        .fill(if has_loop {
+                                            with_alpha(accent, 30)
+                                        } else {
+                                            BG_PANEL
+                                        })
+                                        .stroke(egui::Stroke::new(
+                                            1.0_f32,
+                                            if has_loop {
+                                                with_alpha(accent, 140)
+                                            } else {
+                                                BORDER_DARK
+                                            },
+                                        ))
+                                        .rounding(egui::Rounding::same(3.0));
+                                        let add_tip = if has_loop {
+                                            "Promote the active [A, B] loop into a saved Cut"
+                                        } else {
+                                            "Set an [A]/[B] loop on the waveform (L) first"
+                                        };
+                                        if ui
+                                            .add_enabled(has_loop, add_btn)
+                                            .on_hover_text(add_tip)
+                                            .clicked()
+                                        {
+                                            add_from_loop = true;
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    });
+
+                let row_margin_x = 8.0_f32;
+                let row_margin_y = 6.0_f32;
+                let row_inner_w = CUTS_DRAWER_WIDTH - row_margin_x * 2.0 - 2.0;
+                const CHECK_W: f32 = 20.0;
+                const PLAY_W: f32 = 24.0;
+                const DEL_W: f32 = 22.0;
+                const ROW_H: f32 = 22.0;
+                const BTN_H: f32 = 20.0;
+                const GAP: f32 = 6.0;
+                const FOOTER_H: f32 = 38.0;
+
+                let scroll_h = (ui.available_height() - FOOTER_H).max(48.0);
+
+                // Scrollable Cut rows in canonical chronological order.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(CUTS_DRAWER_WIDTH, scroll_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .max_width(CUTS_DRAWER_WIDTH)
+                            .max_height(scroll_h)
+                            .show(ui, |ui| {
+                                ui.set_width(CUTS_DRAWER_WIDTH);
+                                ui.set_max_width(CUTS_DRAWER_WIDTH);
+                                let Some(sess) = &self.state.session else {
+                                    return;
+                                };
+                                if sess.cuts.is_empty() {
+                                    ui.add_space(18.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("No Cuts yet")
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Set an [A]/[B] loop on the waveform,\nthen click + From Loop.",
+                                            )
+                                            .size(10.0)
+                                            .color(TEXT_ENGRAVED),
                                         );
                                     });
-                                });
-                        }
+                                    return;
+                                }
+
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let cuts_snapshot = sess.cuts.clone();
+                                for (idx, cut) in cuts_snapshot.iter().enumerate() {
+                                    let row_bg = if cut.enabled {
+                                        BG_PANEL
+                                    } else {
+                                        blend_color(BG_CHASSIS, BG_PANEL, 0.35)
+                                    };
+                                    egui::Frame::none()
+                                        .fill(row_bg)
+                                        .inner_margin(egui::Margin::symmetric(
+                                            row_margin_x,
+                                            row_margin_y,
+                                        ))
+                                        .stroke(egui::Stroke::new(0.5_f32, BORDER_DARK))
+                                        .show(ui, |ui| {
+                                            ui.set_width(row_inner_w);
+                                            ui.set_max_width(row_inner_w);
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+
+                                            // Row 1: fixed-width columns on a shared vertical centerline.
+                                            let title_w = (row_inner_w
+                                                - CHECK_W
+                                                - PLAY_W
+                                                - DEL_W
+                                                - GAP * 3.0)
+                                                .max(60.0);
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(row_inner_w, ROW_H),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = GAP;
+
+                                                    let mut enabled = cut.enabled;
+                                                    if ui
+                                                        .add_sized(
+                                                            egui::vec2(CHECK_W, BTN_H),
+                                                            egui::Checkbox::without_text(
+                                                                &mut enabled,
+                                                            ),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Include this Cut in multi-Cut export",
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        toggle_enabled = Some((idx, enabled));
+                                                    }
+
+                                                    let mut title = cut.title.clone();
+                                                    let resp = ui.add_sized(
+                                                        egui::vec2(title_w, BTN_H),
+                                                        egui::TextEdit::singleline(&mut title)
+                                                            .id(ui.id().with((
+                                                                "cut_title_edit",
+                                                                cut.start_sec.to_bits(),
+                                                                cut.end_sec.to_bits(),
+                                                            )))
+                                                            .vertical_align(egui::Align::Center)
+                                                            .font(egui::FontId::new(
+                                                                11.0,
+                                                                egui::FontFamily::Proportional,
+                                                            ))
+                                                            .text_color(if cut.enabled {
+                                                                TEXT_PRIMARY
+                                                            } else {
+                                                                TEXT_MUTED
+                                                            }),
+                                                    );
+                                                    if resp.changed() {
+                                                        rename_cut = Some((idx, title));
+                                                    }
+
+                                                    let play_btn = egui::Button::new(
+                                                        egui::RichText::new("▶")
+                                                            .size(10.0)
+                                                            .color(text_accent),
+                                                    )
+                                                    .min_size(egui::vec2(PLAY_W, BTN_H))
+                                                    .fill(BG_RECESS)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        BORDER_SUBTLE,
+                                                    ))
+                                                    .rounding(egui::Rounding::same(3.0));
+                                                    if ui
+                                                        .add_sized(
+                                                            egui::vec2(PLAY_W, BTN_H),
+                                                            play_btn,
+                                                        )
+                                                        .on_hover_text(
+                                                            "Audition Cut in player loop",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        audition_idx = Some(idx);
+                                                    }
+
+                                                    let del_btn = small_icon_btn(
+                                                        "×",
+                                                        TEXT_MUTED,
+                                                        BORDER_DARK,
+                                                    );
+                                                    if ui
+                                                        .add_sized(
+                                                            egui::vec2(DEL_W, BTN_H),
+                                                            del_btn,
+                                                        )
+                                                        .on_hover_text("Delete Cut")
+                                                        .clicked()
+                                                    {
+                                                        delete_idx = Some(idx);
+                                                    }
+                                                },
+                                            );
+
+                                            // Row 2: Cut index, start–end timestamps, and duration.
+                                            let dur = (cut.end_sec - cut.start_sec).max(0.0);
+                                            let meta_line = format!(
+                                                "{:02}  {} – {}  ({})",
+                                                idx + 1,
+                                                format_cut_timestamp(cut.start_sec),
+                                                format_cut_timestamp(cut.end_sec),
+                                                format_cut_timestamp(dur),
+                                            );
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(row_inner_w, 14.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                                    ui.add_space(CHECK_W + GAP);
+                                                    ui.label(
+                                                        egui::RichText::new(meta_line)
+                                                            .size(9.5)
+                                                            .family(egui::FontFamily::Monospace)
+                                                            .color(if cut.enabled {
+                                                                TEXT_MUTED
+                                                            } else {
+                                                                TEXT_ENGRAVED
+                                                            }),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                }
+                            });
+                    },
+                );
+
+                // Fixed footer bar (always rendered so 0 -> 1 Cut produces zero layout shift).
+                let has_cuts = total_cuts > 0;
+                egui::Frame::none()
+                    .fill(BG_RECESS)
+                    .inner_margin(egui::Margin::symmetric(8.0, 7.0))
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .show(ui, |ui| {
+                        ui.set_width(row_inner_w);
+                        ui.set_max_width(row_inner_w);
+                        let btn_gap = 6.0_f32;
+                        let btn_w = (row_inner_w - btn_gap) * 0.5;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(row_inner_w, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = btn_gap;
+                                let copy_btn = egui::Button::new(
+                                    egui::RichText::new("Copy TOML")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(if has_cuts {
+                                            TEXT_PRIMARY
+                                        } else {
+                                            TEXT_ENGRAVED
+                                        }),
+                                )
+                                .min_size(egui::vec2(btn_w, 22.0))
+                                .fill(BG_PANEL)
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if has_cuts { BORDER_SUBTLE } else { BORDER_DARK },
+                                ))
+                                .rounding(egui::Rounding::same(3.0));
+                                if ui
+                                    .add_enabled_ui(has_cuts, |ui| {
+                                        ui.add_sized(egui::vec2(btn_w, 22.0), copy_btn)
+                                    })
+                                    .inner
+                                    .on_hover_text("Copy standalone [[cuts]] TOML to clipboard")
+                                    .clicked()
+                                {
+                                    copy_toml = true;
+                                }
+
+                                let export_busy = self.cuts_toml_save_rx.is_some();
+                                let can_export = has_cuts && !export_busy;
+                                let export_btn = egui::Button::new(
+                                    egui::RichText::new(if export_busy {
+                                        "Saving…"
+                                    } else {
+                                        "Export TOML…"
+                                    })
+                                    .size(10.0)
+                                    .strong()
+                                    .color(if can_export {
+                                        text_accent
+                                    } else {
+                                        TEXT_ENGRAVED
+                                    }),
+                                )
+                                .min_size(egui::vec2(btn_w, 22.0))
+                                .fill(if can_export {
+                                    with_alpha(accent, 26)
+                                } else {
+                                    BG_PANEL
+                                })
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if can_export {
+                                        with_alpha(accent, 140)
+                                    } else {
+                                        BORDER_DARK
+                                    },
+                                ))
+                                .rounding(egui::Rounding::same(3.0));
+                                if ui
+                                    .add_enabled_ui(can_export, |ui| {
+                                        ui.add_sized(egui::vec2(btn_w, 22.0), export_btn)
+                                    })
+                                    .inner
+                                    .on_hover_text(
+                                        "Save standalone [[cuts]] TOML without modifying the session sidecar",
+                                    )
+                                    .clicked()
+                                {
+                                    export_toml = true;
+                                }
+                            },
+                        );
                     });
+
+                // Recessed left seam dividing drawer from center well.
 
                 // Recessed left seam dividing drawer from center well.
                 paint_recessed_groove_v(
@@ -276,6 +451,30 @@ impl RoughCutApp {
         if let Some(idx) = delete_idx {
             if self.state.delete_cut(idx) {
                 self.reset_done_export_state();
+            }
+        }
+        if copy_toml {
+            match self.state.cuts_to_toml() {
+                Ok(toml) => {
+                    ctx.copy_text(toml);
+                    self.state.status_toast =
+                        Some(("Copied Cuts TOML to clipboard".to_owned(), false));
+                }
+                Err(err) => {
+                    self.state.status_toast = Some((format!("Copy TOML failed: {err}"), true));
+                }
+            }
+        }
+        if export_toml && self.cuts_toml_save_rx.is_none() {
+            match self.state.cuts_to_toml() {
+                Ok(toml) => {
+                    let default_name = self.state.cuts_toml_default_filename();
+                    self.cuts_toml_save_rx =
+                        Some(request_save_cuts_toml_async(default_name, toml, ctx.clone()));
+                }
+                Err(err) => {
+                    self.state.status_toast = Some((format!("Export TOML failed: {err}"), true));
+                }
             }
         }
     }

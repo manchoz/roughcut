@@ -22,8 +22,8 @@ mod tests;
 
 use crate::audio::{AudioEngine, AudioOutputDeviceInfo, TelemetrySnapshot};
 use crate::platform::{
-    copy_files_to_clipboard, normalize_session_open_path, reveal_in_file_manager,
-    supports_unified_session_picker, FileOpenHub,
+    copy_files_to_clipboard, normalize_session_open_path, request_save_cuts_toml_async,
+    reveal_in_file_manager, supports_unified_session_picker, FileOpenHub,
 };
 use crate::readout::{
     draw_pill_badge, draw_session_readout_card, format_khz, format_recent_dropdown_meta,
@@ -183,6 +183,7 @@ pub struct RoughCutApp {
         Vec<f32>,
         roughcut_core::config::ResolvedConfig,
     )>,
+    cuts_toml_save_rx: Option<std::sync::mpsc::Receiver<Option<Result<PathBuf, String>>>>,
 }
 
 impl RoughCutApp {
@@ -244,6 +245,7 @@ impl RoughCutApp {
             spectrum: SpectrumAnalyzer::default(),
             rta_show_match_ref: true,
             pending_stream_init: None,
+            cuts_toml_save_rx: None,
         }
     }
 
@@ -763,6 +765,26 @@ impl RoughCutApp {
     }
 
     fn process_worker_events(&mut self) {
+        if let Some(rx) = &self.cuts_toml_save_rx {
+            match rx.try_recv() {
+                Ok(Some(Ok(path))) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("cuts.toml");
+                    self.state.status_toast = Some((format!("Exported {name}"), false));
+                    self.cuts_toml_save_rx = None;
+                }
+                Ok(Some(Err(err))) => {
+                    self.state.status_toast = Some((format!("Export TOML failed: {err}"), true));
+                    self.cuts_toml_save_rx = None;
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cuts_toml_save_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let events = self.workers.poll_events();
         for ev in events {
             match ev {
