@@ -225,8 +225,8 @@ impl RoughCutApp {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 let avail_right = right_ui.available_width();
-                let compact_header = avail_right < 880.0;
-                let short_brand = avail_right < 760.0;
+                let compact_header = avail_right < 840.0;
+                let short_brand = avail_right < 700.0;
                 let base_spacing = if avail_right >= 980.0 {
                     7.0
                 } else if !compact_header {
@@ -331,65 +331,17 @@ impl RoughCutApp {
                             }
                         },
                     );
-                } else {
-                    right_ui.add_space(div_pad);
-
-                    let pill_gap = if avail_right >= 880.0 {
-                        5.0
-                    } else if !compact_header {
-                        4.0
-                    } else {
-                        3.0
-                    };
-                    let flavor_group_id = egui::Id::new("top_bar_flavor_group_w");
-                    let right_util_id = egui::Id::new("top_bar_right_util_w");
-                    let est_flavor_w = if compact_header {
-                        5.0 * 58.0 + 4.0 * pill_gap
-                    } else {
-                        5.0 * 88.0 + 4.0 * pill_gap
-                    };
-                    let est_right_util_w = if self.state.session.is_some() {
-                        230.0
-                    } else {
-                        156.0
-                    };
-                    let prev_flavor_w = ctx
-                        .data(|d| d.get_temp::<f32>(flavor_group_id))
-                        .unwrap_or(est_flavor_w);
-                    let prev_right_util_w = ctx
-                        .data(|d| d.get_temp::<f32>(right_util_id))
-                        .unwrap_or(est_right_util_w);
-                    let span_start = right_ui.cursor().left();
-                    let span_end = right_inner.right() - prev_right_util_w - base_spacing;
-                    let center_pad = ((span_end - span_start - prev_flavor_w) * 0.5).max(0.0);
-                    if center_pad > 0.0 {
-                        right_ui.add_space(center_pad);
-                    }
-
-                    // 5 recessed Flavor toggle pills centered between `PLAYER | MASTER` and `PRESETS`.
-                    let flavor_start_x = right_ui.cursor().left();
-                    right_ui.spacing_mut().item_spacing.x = pill_gap;
-                    for engine in FlavorEngine::all() {
-                        let is_selected = self.state.flavor_engine == engine;
-                        let eng_accent = flavor_accent(engine);
-                        let resp = draw_flavor_toggle_pill(
-                            &mut right_ui,
-                            engine.display_name(),
-                            is_selected,
-                            eng_accent,
-                            compact_header,
-                        );
-                        if resp.clicked() {
-                            self.select_flavor_engine(engine);
-                        }
-                    }
-                    let measured_flavor_w =
-                        (right_ui.cursor().left() - flavor_start_x - pill_gap).max(0.0);
-                    ctx.data_mut(|d| d.insert_temp(flavor_group_id, measured_flavor_w));
-                    right_ui.spacing_mut().item_spacing.x = base_spacing;
                 }
+                let flavor_span_start = if !is_player {
+                    right_ui.add_space(div_pad);
+                    Some(right_ui.cursor().left())
+                } else {
+                    None
+                };
 
                 // Far-right compact utility buttons (`CUTS` drawer toggle at right edge, then `AUDIO`, `PRESETS`).
+                // Drawn before the centered Flavor pills so `right_util_left` is exact on the same frame.
+                let mut right_util_left = right_inner.right();
                 right_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = if avail_right >= 725.0 { 6.0 } else { 4.0 };
 
@@ -548,7 +500,7 @@ impl RoughCutApp {
                     self.audio_menu_was_open = audio_menu_rendered;
 
                     // `PRESETS` menu button
-                    draw_hardware_menu_button(ui, "presets_menu", "PRESETS", None, |ui| {
+                    let presets_resp = draw_hardware_menu_button(ui, "presets_menu", "PRESETS", None, |ui| {
                         ui.set_min_width(210.0);
                         ui.label(
                             egui::RichText::new("SETUP PROFILE")
@@ -620,14 +572,74 @@ impl RoughCutApp {
                             self.save_sidecar();
                         }
                     });
-
-                    if !is_player {
-                        let right_util_w = (right_inner.right() - ui.cursor().right()).max(0.0);
-                        ctx.data_mut(|d| {
-                            d.insert_temp(egui::Id::new("top_bar_right_util_w"), right_util_w);
-                        });
-                    }
+                    right_util_left = presets_resp.response.rect.left();
                 });
+
+                // Draw the 5 Flavor pills centered strictly inside `[span_start, right_util_left - 8.0]`.
+                if let Some(span_start) = flavor_span_start {
+                    let span_end = (right_util_left - base_spacing.max(8.0)).max(span_start);
+                    let span_w = span_end - span_start;
+                    let measure_flavor_w = |compact: bool, gap: f32| -> f32 {
+                        let font = egui::FontId::new(
+                            if compact { 9.0 } else { 10.5 },
+                            egui::FontFamily::Proportional,
+                        );
+                        let (track_w, pad_left, gap_inner, pad_right, min_w) = if compact {
+                            (18.0, 4.0, 3.0, 4.0, 58.0)
+                        } else {
+                            (22.0, 8.0, 7.0, 9.0, 88.0)
+                        };
+                        let sum: f32 = FlavorEngine::all()
+                            .iter()
+                            .map(|e| {
+                                let g = right_ui.painter().layout_no_wrap(
+                                    e.display_name().to_ascii_uppercase(),
+                                    font.clone(),
+                                    TEXT_PRIMARY,
+                                );
+                                (pad_left + track_w + gap_inner + g.size().x + pad_right).max(min_w)
+                            })
+                            .sum();
+                        sum + 4.0 * gap
+                    };
+                    let full_w = measure_flavor_w(false, 5.0);
+                    let use_compact_pills = span_w < full_w;
+                    let pill_gap = if use_compact_pills { 3.0 } else { 5.0 };
+                    let group_w = if use_compact_pills {
+                        measure_flavor_w(true, pill_gap)
+                    } else {
+                        full_w
+                    };
+                    let flavor_rect = egui::Rect::from_min_max(
+                        egui::pos2(span_start, right_inner.top()),
+                        egui::pos2(span_end, right_inner.bottom()),
+                    );
+                    let mut flavor_ui = right_ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(flavor_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    flavor_ui.set_clip_rect(flavor_rect.intersect(right_ui.clip_rect()));
+                    let center_pad = ((span_w - group_w) * 0.5).max(0.0);
+                    if center_pad > 0.0 {
+                        flavor_ui.add_space(center_pad);
+                    }
+                    flavor_ui.spacing_mut().item_spacing.x = pill_gap;
+                    for engine in FlavorEngine::all() {
+                        let is_selected = self.state.flavor_engine == engine;
+                        let eng_accent = flavor_accent(engine);
+                        let resp = draw_flavor_toggle_pill(
+                            &mut flavor_ui,
+                            engine.display_name(),
+                            is_selected,
+                            eng_accent,
+                            use_compact_pills,
+                        );
+                        if resp.clicked() {
+                            self.select_flavor_engine(engine);
+                        }
+                    }
+                }
             });
 
         self.draw_profile_save_modals(ctx);
