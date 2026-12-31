@@ -2284,8 +2284,18 @@ fn mp4_pill_popover_persists_settings_and_shows_diagnostics() {
     assert!(((loop_b - loop_a) - 90.0).abs() < 0.05);
     assert!(app.state.mp4_scope_duration_exceeds_limit().is_none());
 
+    // Verify the transport loop readout chip renders start–end (1:30).
+    let out_chip = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    assert!(
+        texts_of(&out_chip)
+            .iter()
+            .any(|(_, t)| t.contains('–') && t.contains("(1:30)")),
+        "expected loop readout chip with start–end (1:30)"
+    );
+
     // Switching back to Full and enabling "Allow long MP4" persists allow_long_video = true.
     app.state.set_export_scope(ExportScope::Full);
+    let _ = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
     let out_full_again = ctx.run(raw_input, |ctx| app.update_ui(ctx));
     let allow_rect = find_text(&texts_of(&out_full_again), "Allow long MP4");
     let _ = click_at(&ctx, &mut app, size, allow_rect.center());

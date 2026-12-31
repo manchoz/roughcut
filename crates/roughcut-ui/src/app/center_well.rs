@@ -430,7 +430,15 @@ impl RoughCutApp {
                 let total_frames = sess.raw_waveform.total_frames;
                 let sr = sess.sample_rate();
                 let loop_enabled = sess.loop_enabled;
-                let has_loop_range = sess.loop_range.is_some();
+                let loop_range = sess.loop_range;
+                let mp4_limit_sec = (self
+                    .state
+                    .export_config
+                    .formats
+                    .contains(&ExportFormat::Mp4)
+                    && !self.state.export_config.video.allow_long_video)
+                    .then_some(roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC);
+                let footer_w = footer_rect.width();
                 let peaks: Vec<f64> = sess
                     .analysis
                     .as_ref()
@@ -506,21 +514,103 @@ impl RoughCutApp {
                     toggle_loop = true;
                 }
 
-                if has_loop_range {
-                    let clr_btn = egui::Button::new(
-                        egui::RichText::new("×").size(10.5).color(TEXT_MUTED),
-                    )
-                    .min_size(egui::vec2(18.0, 21.0))
-                    .fill(BG_RECESS)
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(egui::Rounding::same(3.0));
-                    if footer_ui
-                        .add(clr_btn)
-                        .on_hover_text("Clear loop region")
-                        .clicked()
-                    {
-                        clear_loop = true;
-                    }
+                if let Some((ls, le)) = loop_range {
+                    let start_sec = ls as f64 / f64::from(sr.max(1));
+                    let end_sec = le as f64 / f64::from(sr.max(1));
+                    let dur_sec = (end_sec - start_sec).max(0.0);
+                    let start_txt = format_duration_mmss(start_sec);
+                    let end_txt = format_duration_mmss(end_sec);
+                    let dur_txt = format_duration_mmss(dur_sec);
+                    let mp4_over = mp4_limit_sec.is_some_and(|lim| dur_sec > lim);
+                    let show_dur = footer_w >= 560.0;
+                    let border_col = if mp4_over && loop_enabled {
+                        AMBER_LED
+                    } else if loop_enabled {
+                        accent
+                    } else {
+                        BORDER_SUBTLE
+                    };
+                    let tip = if mp4_over {
+                        format!(
+                            "Loop {start_txt}–{end_txt} ({dur_txt}) exceeds 1:30 MP4 limit — click to jump to start"
+                        )
+                    } else {
+                        format!(
+                            "Loop {start_txt}–{end_txt} ({dur_txt}) — click to jump to start"
+                        )
+                    };
+
+                    egui::Frame::none()
+                        .fill(BG_RECESS)
+                        .stroke(egui::Stroke::new(1.0_f32, border_col))
+                        .rounding(egui::Rounding::same(3.0))
+                        .inner_margin(egui::Margin::symmetric(5.0, 2.0))
+                        .show(&mut footer_ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.horizontal(|ui| {
+                                let mut job = egui::text::LayoutJob::default();
+                                let font_id =
+                                    egui::FontId::new(9.5, egui::FontFamily::Monospace);
+                                let range_col = if loop_enabled {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                job.append(
+                                    &format!("{start_txt}–{end_txt}"),
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: font_id.clone(),
+                                        color: range_col,
+                                        ..Default::default()
+                                    },
+                                );
+                                if show_dur {
+                                    let dur_col = if mp4_over {
+                                        AMBER_LED
+                                    } else if loop_enabled {
+                                        TEXT_MUTED
+                                    } else {
+                                        with_alpha(TEXT_MUTED, 150)
+                                    };
+                                    job.append(
+                                        &format!(" ({dur_txt})"),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id,
+                                            color: dur_col,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                let range_resp = ui
+                                    .add(egui::Label::new(job).sense(egui::Sense::click()))
+                                    .on_hover_text(tip);
+                                if range_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if range_resp.clicked() {
+                                    seek_target = Some(ls);
+                                }
+
+                                let clr_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new("×")
+                                                .size(10.5)
+                                                .color(TEXT_MUTED),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text("Clear loop region");
+                                if clr_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if clr_resp.clicked() {
+                                    clear_loop = true;
+                                }
+                            });
+                        });
                 }
 
                 footer_ui.add_space(2.0);
