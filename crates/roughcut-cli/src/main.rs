@@ -14,8 +14,8 @@ use roughcut_core::dsp::{
 };
 use roughcut_core::export::{
     export_cuts_streaming_with_analysis, export_session_owned, parse_timestamp_sec,
-    select_cuts_by_query, write_preview_wav_24bit, ExportOptions, ExportRange, ExportReport,
-    MultiCutExportReport,
+    select_cuts_by_query, validate_video_duration, write_preview_wav_24bit, ExportOptions,
+    ExportRange, ExportReport, MultiCutExportReport,
 };
 use roughcut_core::flavors::create_flavor;
 use roughcut_core::ingest::{
@@ -469,6 +469,28 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         return Ok(());
     }
 
+    let wants_mp4_export = (selected_cuts.is_some()
+        || cli.out.is_some()
+        || (!cli.inspect && !cli.probe && cli.preview_wav.is_none() && !cli.save_session))
+        && !cli.detect_cuts
+        && resolved.export.formats.contains(&ExportFormat::Mp4)
+        && !resolved.export.video.allow_long_video;
+    if wants_mp4_export {
+        if let Some(cuts) = selected_cuts.as_deref() {
+            for cut in cuts {
+                validate_video_duration(cut.end_sec - cut.start_sec, false)
+                    .map_err(|e| e.to_string())?;
+            }
+        } else if let Some(range) = export_range {
+            if let Some(end) = range.end_sec {
+                if end > range.start_sec {
+                    validate_video_duration(end - range.start_sec, false)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+
     let mut progress = CliProgress::start(
         !cli.no_progress,
         ProgressStage::Ingest,
@@ -559,6 +581,32 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
     if should_export {
         let sample_rate = session.metadata.sample_rate;
         let bypass = bypass_mode_from_cli(cli.bypass);
+
+        if wants_mp4_export && selected_cuts.is_none() && sample_rate > 0 {
+            let total_frames = session
+                .tracks
+                .iter()
+                .map(|t| t.audio.len())
+                .max()
+                .unwrap_or(session.metadata.num_frames);
+            let total_sec = total_frames as f64 / f64::from(sample_rate);
+            let dur_to_check = match export_range {
+                Some(range) => {
+                    let end = range.end_sec.unwrap_or(total_sec);
+                    (end > range.start_sec).then_some(end - range.start_sec)
+                }
+                None if !resolved.export.should_trim_silence(ExportFormat::Mp4) => {
+                    Some(total_sec)
+                }
+                None => None,
+            };
+            if let Some(dur_sec) = dur_to_check {
+                if let Err(err) = validate_video_duration(dur_sec, false) {
+                    progress.finish();
+                    return Err(err.to_string());
+                }
+            }
+        }
 
         if let Some(cuts) = selected_cuts.as_deref() {
             let engine = resolved.flavor_engine;
@@ -2592,6 +2640,48 @@ allow_long_video = false
         let err = run_session(&store, &in_wav, &cli).expect_err("91s MP4 must fail without flag");
         assert!(err.contains("--start/--end"), "got: {err}");
         assert!(err.contains("--cuts/--cut"), "got: {err}");
+        assert!(err.contains("--allow-long-video"), "got: {err}");
+
+        // Explicit --start/--end > 90 s fails fast before load_session (even on a missing file).
+        let missing = dir.path().join("does_not_exist.wav");
+        let range_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "mp4",
+            "--start",
+            "0",
+            "--end",
+            "95",
+            "--no-progress",
+            missing.to_str().unwrap(),
+        ])
+        .expect("parse --start 0 --end 95");
+        let err = run_session(&store, &missing, &range_cli)
+            .expect_err("95s explicit range must fail before ingest");
+        assert!(err.contains("--allow-long-video"), "got: {err}");
+
+        // Sidecar cut > 90 s fails fast before load_session.
+        let sidecar_path = ConfigStore::sidecar_path_for_source(&missing);
+        let sidecar = roughcut_core::config::SessionSidecar {
+            cuts: vec![CutDefinition::new("LongJam", 0.0, 91.0)],
+            ..Default::default()
+        };
+        ConfigStore::save_sidecar(&sidecar_path, &sidecar).expect("save long cut sidecar");
+        let cuts_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--cuts",
+            "--out",
+            "mp4",
+            "--no-progress",
+            missing.to_str().unwrap(),
+        ])
+        .expect("parse --cuts with 91s cut");
+        let err = run_session(&store, &missing, &cuts_cli)
+            .expect_err("91s cut must fail before ingest");
         assert!(err.contains("--allow-long-video"), "got: {err}");
     }
 
