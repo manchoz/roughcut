@@ -396,20 +396,52 @@ fn fft_in_place(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
-#[inline]
-fn band_center_x(band_idx: usize, plot_rect: egui::Rect) -> f32 {
-    let slot_w = plot_rect.width() / NUM_RTA_BANDS as f32;
-    plot_rect.left() + (band_idx as f32 + 0.5) * slot_w
+/// Integer-stride layout for the 31 Master RTA bars so every bar width and inter-bar gap is
+/// strictly identical (zero sub-pixel rounding beat pattern across widths).
+struct RtaBarLayout {
+    origin_x: f32,
+    bar_w: f32,
+    gap: f32,
 }
 
-fn freq_to_band_x(freq_hz: f32, plot_rect: egui::Rect) -> f32 {
-    if let Some(idx) = ISO_THIRD_OCTAVE_HZ
-        .iter()
-        .position(|&fc| (fc - freq_hz).abs() < 0.1)
-    {
-        return band_center_x(idx, plot_rect);
+impl RtaBarLayout {
+    fn compute(plot_rect: egui::Rect) -> Self {
+        let n = NUM_RTA_BANDS as f32;
+        let slot_w = plot_rect.width() / n;
+        let gap = (slot_w * 0.22).round().clamp(2.0, 4.0);
+        let bar_w = ((plot_rect.width() - (n - 1.0) * gap) / n)
+            .floor()
+            .max(2.0);
+        let total_w = n * bar_w + (n - 1.0) * gap;
+        let origin_x = (plot_rect.left() + (plot_rect.width() - total_w) * 0.5).round();
+        Self {
+            origin_x,
+            bar_w,
+            gap,
+        }
     }
-    freq_to_x(freq_hz, plot_rect)
+
+    #[inline]
+    fn band_x_range(&self, band_idx: usize) -> (f32, f32) {
+        let x0 = self.origin_x + band_idx as f32 * (self.bar_w + self.gap);
+        (x0, x0 + self.bar_w)
+    }
+
+    #[inline]
+    fn band_center_x(&self, band_idx: usize) -> f32 {
+        let (x0, x1) = self.band_x_range(band_idx);
+        (x0 + x1) * 0.5
+    }
+
+    fn freq_x(&self, freq_hz: f32, plot_rect: egui::Rect) -> f32 {
+        if let Some(idx) = ISO_THIRD_OCTAVE_HZ
+            .iter()
+            .position(|&fc| (fc - freq_hz).abs() < 0.1)
+        {
+            return self.band_center_x(idx);
+        }
+        freq_to_x(freq_hz, plot_rect)
+    }
 }
 
 fn freq_to_x(freq_hz: f32, plot_rect: egui::Rect) -> f32 {
@@ -479,10 +511,11 @@ pub fn draw_spectrum_analyzer(
     }
 
     // Vertical ISO octave gridlines & bottom frequency labels.
+    let bar_layout = RtaBarLayout::compute(plot_rect);
     let vgrid_stroke = egui::Stroke::new(1.0_f32, with_alpha(BORDER_SUBTLE, 70));
     let freq_font = egui::FontId::monospace(8.5);
     for &(hz, label) in &OCTAVE_LABELS {
-        let x = freq_to_band_x(hz, plot_rect).round();
+        let x = bar_layout.freq_x(hz, plot_rect).round();
         painter.line_segment(
             [egui::pos2(x, plot_rect.top()), egui::pos2(x, plot_rect.bottom())],
             vgrid_stroke,
@@ -497,7 +530,7 @@ pub fn draw_spectrum_analyzer(
     }
 
     // Subtle 100 Hz Rumble Cut reference hairline.
-    let hpf_x = freq_to_band_x(RUMBLE_CUT_HZ, plot_rect).round();
+    let hpf_x = bar_layout.freq_x(RUMBLE_CUT_HZ, plot_rect).round();
     painter.line_segment(
         [
             egui::pos2(hpf_x, plot_rect.top()),
@@ -506,21 +539,16 @@ pub fn draw_spectrum_analyzer(
         egui::Stroke::new(1.0_f32, with_alpha(AMBER_LED, 70)),
     );
 
-    // 31 hardware-style vertical bars (uniform pixel-snapped slots + peak-hold cap).
+    // 31 hardware-style vertical bars (integer-stride uniform slots + peak-hold cap).
     let clip = painter.clip_rect().intersect(plot_rect);
     let bar_painter = painter.with_clip_rect(clip);
-    let slot_w = plot_rect.width() / NUM_RTA_BANDS as f32;
-    let gap = (slot_w * 0.22).round().clamp(2.0, 4.0);
-    let bar_w = (slot_w - gap).floor().max(2.0);
     let bottom_color = with_alpha(blend_color(props.accent, BG_RECESS, 0.58), 215);
     let top_color = with_alpha(props.accent, 235);
     let peak_color = with_alpha(blend_color(props.accent, TEXT_PRIMARY, 0.55), 240);
 
     let mut mesh = egui::Mesh::default();
     for i in 0..NUM_RTA_BANDS {
-        let center_x = band_center_x(i, plot_rect);
-        let x0 = (center_x - bar_w * 0.5).round();
-        let x1 = x0 + bar_w;
+        let (x0, x1) = bar_layout.band_x_range(i);
         let bar_h = props.analyzer.bars[i] * plot_rect.height();
         if bar_h > 0.5 {
             let y1 = plot_rect.bottom();
@@ -569,7 +597,7 @@ pub fn draw_spectrum_analyzer(
         if has_ref {
             let pts: Vec<egui::Pos2> = (0..NUM_RTA_BANDS)
                 .map(|i| {
-                    let x = band_center_x(i, plot_rect);
+                    let x = bar_layout.band_center_x(i);
                     let y = plot_rect.bottom() - props.analyzer.match_bars[i] * plot_rect.height();
                     egui::pos2(x, y.clamp(plot_rect.top(), plot_rect.bottom()))
                 })
@@ -789,5 +817,35 @@ mod tests {
             !rta.is_active(),
             "expected analyzer to settle to inactive idle after pause"
         );
+    }
+
+    #[test]
+    fn rta_bar_layout_produces_strictly_identical_gaps_across_widths() {
+        for width in [320.0_f32, 684.5, 977.3, 1067.0, 1243.7, 1599.2] {
+            let plot_rect =
+                egui::Rect::from_min_size(egui::pos2(12.0, 6.0), egui::vec2(width, 120.0));
+            let layout = RtaBarLayout::compute(plot_rect);
+            let mut prev_x1 = None;
+            for i in 0..NUM_RTA_BANDS {
+                let (x0, x1) = layout.band_x_range(i);
+                assert_eq!(x0.fract(), 0.0, "bar {i} x0 must be integer-aligned");
+                assert_eq!(x1 - x0, layout.bar_w, "bar {i} width drifted");
+                assert!(
+                    x0 >= plot_rect.left() - 1.0 && x1 <= plot_rect.right() + 1.0,
+                    "bar {i} ({x0}..{x1}) escaped plot_rect ({:?})",
+                    plot_rect
+                );
+                if let Some(px1) = prev_x1 {
+                    assert_eq!(
+                        x0 - px1,
+                        layout.gap,
+                        "gap before bar {i} ({}) != layout.gap ({}) at width={width}",
+                        x0 - px1,
+                        layout.gap
+                    );
+                }
+                prev_x1 = Some(x1);
+            }
+        }
     }
 }
