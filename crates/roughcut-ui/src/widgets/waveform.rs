@@ -268,6 +268,11 @@ pub fn draw_waveform_overview(
             }
         }
 
+        // Quiet bottom time ruler (auto-spaced major ticks, stays clear of top marker lane).
+        if total_frames > 0 && sample_rate > 0 {
+            draw_time_ruler(painter, plot_rect, total_frames, sample_rate);
+        }
+
         // Full-height warm amber playhead hairline with top ▼ and bottom ▲ triangles.
         if total_frames > 0 {
             let ph_color = if props.bypassed {
@@ -382,25 +387,45 @@ pub fn draw_waveform_overview(
                         ui.label(tip);
                     },
                 );
-            } else if let Some((ls, le)) = props.loop_range.filter(|(ls, le)| total_frames > 0 && ls < le) {
-                let x0 = frame_to_x(ls, total_frames, plot_rect);
-                let x1 = frame_to_x(le, total_frames, plot_rect);
-                if marker_bar_rect.contains(hover_pos)
-                    && hover_pos.x > x0 + 9.0
-                    && hover_pos.x < x1 - 9.0
-                {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                } else if (marker_bar_rect.contains(hover_pos)
-                    && ((hover_pos.x - x0).abs() <= 9.0 || (hover_pos.x - x1).abs() <= 9.0))
-                    || (plot_rect.contains(hover_pos)
-                        && hit_test_cut_handle(hover_pos, &cut_ctx).is_some())
+            } else {
+                if let Some((ls, le)) = props.loop_range.filter(|(ls, le)| total_frames > 0 && ls < le) {
+                    let x0 = frame_to_x(ls, total_frames, plot_rect);
+                    let x1 = frame_to_x(le, total_frames, plot_rect);
+                    if marker_bar_rect.contains(hover_pos)
+                        && hover_pos.x > x0 + 9.0
+                        && hover_pos.x < x1 - 9.0
+                    {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    } else if (marker_bar_rect.contains(hover_pos)
+                        && ((hover_pos.x - x0).abs() <= 9.0 || (hover_pos.x - x1).abs() <= 9.0))
+                        || (plot_rect.contains(hover_pos)
+                            && hit_test_cut_handle(hover_pos, &cut_ctx).is_some())
+                    {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    }
+                } else if plot_rect.contains(hover_pos)
+                    && hit_test_cut_handle(hover_pos, &cut_ctx).is_some()
                 {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }
-            } else if plot_rect.contains(hover_pos)
-                && hit_test_cut_handle(hover_pos, &cut_ctx).is_some()
-            {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+
+                if total_frames > 0 && sample_rate > 0 && plot_rect.contains(hover_pos) && !response.dragged() {
+                    let hover_frame = x_to_frame(hover_pos.x, total_frames, plot_rect);
+                    let hover_sec = hover_frame as f64 / f64::from(sample_rate);
+                    egui::show_tooltip_at_pointer(
+                        ui.ctx(),
+                        ui.layer_id(),
+                        response.id.with("hover_time_tip"),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(format_ruler_time(hover_sec))
+                                    .size(9.5)
+                                    .monospace()
+                                    .color(TEXT_PRIMARY),
+                            );
+                        },
+                    );
+                }
             }
         }
     }
@@ -514,24 +539,47 @@ pub fn draw_waveform_overview(
                 let min_span_sec = (1.0 / f64::from(sample_rate)).min(duration_sec);
                 match mode {
                     DragInteraction::Scrub => {
+                        show_drag_time_tip(ui, response.id, format_ruler_time(cur_sec));
                         actions.push(WaveformAction::Seek(cur_frame));
                     }
                     DragInteraction::LoopSelect { anchor_frame } => {
                         let a = anchor_frame.min(cur_frame);
                         let b = anchor_frame.max(cur_frame);
                         if b > a {
+                            let s_sec = a as f64 / f64::from(sample_rate);
+                            let e_sec = b as f64 / f64::from(sample_rate);
+                            show_drag_time_tip(
+                                ui,
+                                response.id,
+                                format!(
+                                    "{}–{} ({})",
+                                    format_ruler_time(s_sec),
+                                    format_ruler_time(e_sec),
+                                    format_ruler_time((e_sec - s_sec).max(0.0))
+                                ),
+                            );
                             actions.push(WaveformAction::SetLoop(Some((a, b))));
                         }
                     }
                     DragInteraction::LoopMoveStart { fixed_end } => {
                         let new_start = cur_frame.min(fixed_end.saturating_sub(1));
                         if new_start < fixed_end {
+                            show_drag_time_tip(
+                                ui,
+                                response.id,
+                                format_ruler_time(new_start as f64 / f64::from(sample_rate)),
+                            );
                             actions.push(WaveformAction::SetLoop(Some((new_start, fixed_end))));
                         }
                     }
                     DragInteraction::LoopMoveEnd { fixed_start } => {
                         let new_end = cur_frame.max((fixed_start + 1).min(total_frames));
                         if fixed_start < new_end {
+                            show_drag_time_tip(
+                                ui,
+                                response.id,
+                                format_ruler_time(new_end as f64 / f64::from(sample_rate)),
+                            );
                             actions.push(WaveformAction::SetLoop(Some((fixed_start, new_end))));
                         }
                     }
@@ -544,6 +592,18 @@ pub fn draw_waveform_overview(
                         let (new_start, new_end) =
                             slide_loop_bounds(orig_start, span, anchor_frame, cur_frame, total_frames);
                         if new_start < new_end {
+                            let s_sec = new_start as f64 / f64::from(sample_rate);
+                            let e_sec = new_end as f64 / f64::from(sample_rate);
+                            show_drag_time_tip(
+                                ui,
+                                response.id,
+                                format!(
+                                    "{}–{} ({})",
+                                    format_ruler_time(s_sec),
+                                    format_ruler_time(e_sec),
+                                    format_ruler_time((e_sec - s_sec).max(0.0))
+                                ),
+                            );
                             actions.push(WaveformAction::SetLoop(Some((new_start, new_end))));
                         }
                     }
@@ -1605,6 +1665,84 @@ fn format_timecode(seconds: f64) -> String {
     format!("{mins:02}:{secs:02}.{d}")
 }
 
+fn show_drag_time_tip(ui: &egui::Ui, id: egui::Id, label: String) {
+    egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), id.with("drag_time_tip"), |ui| {
+        ui.label(
+            egui::RichText::new(label)
+                .size(9.5)
+                .monospace()
+                .color(TEXT_PRIMARY),
+        );
+    });
+}
+
+fn format_ruler_time(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{mins}:{rem:02}")
+}
+
+fn pick_time_ruler_step_sec(duration_sec: f64, width_px: f32) -> f64 {
+    const STEPS: [f64; 10] = [5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0];
+    let min_step = if width_px <= 1.0 {
+        duration_sec
+    } else {
+        duration_sec * (78.0 / f64::from(width_px))
+    };
+    STEPS
+        .into_iter()
+        .find(|&s| s >= min_step)
+        .unwrap_or(1800.0)
+}
+
+fn draw_time_ruler(
+    painter: &egui::Painter,
+    plot_rect: egui::Rect,
+    total_frames: usize,
+    sample_rate: u32,
+) {
+    let duration_sec = total_frames as f64 / f64::from(sample_rate.max(1));
+    if duration_sec <= 0.0 || plot_rect.width() < 80.0 {
+        return;
+    }
+    let step_sec = pick_time_ruler_step_sec(duration_sec, plot_rect.width());
+    let tick_col = with_alpha(TEXT_MUTED, 95);
+    let label_col = with_alpha(TEXT_MUTED, 145);
+    let font = egui::FontId::new(8.5, egui::FontFamily::Monospace);
+
+    let mut t = 0.0;
+    let mut safety = 0usize;
+    while t <= duration_sec && safety < 64 {
+        let frac = (t / duration_sec).clamp(0.0, 1.0) as f32;
+        let x = plot_rect.left() + frac * plot_rect.width();
+        painter.line_segment(
+            [
+                egui::pos2(x, plot_rect.bottom() - 4.0),
+                egui::pos2(x, plot_rect.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, tick_col),
+        );
+        if x < plot_rect.right() - 28.0 {
+            let align = if t == 0.0 {
+                egui::Align2::LEFT_BOTTOM
+            } else {
+                egui::Align2::CENTER_BOTTOM
+            };
+            let label_x = if t == 0.0 { x + 3.0 } else { x };
+            painter.text(
+                egui::pos2(label_x, plot_rect.bottom() - 4.5),
+                align,
+                format_ruler_time(t),
+                font.clone(),
+                label_col,
+            );
+        }
+        t += step_sec;
+        safety += 1;
+    }
+}
+
 fn slide_loop_bounds(
     orig_start: usize,
     span: usize,
@@ -1833,5 +1971,18 @@ mod tests {
         assert_eq!(slide_loop_bounds(200, 150, 250, 999, total), (850, 1000));
         // Slide before start clamps to 0 without shrinking span.
         assert_eq!(slide_loop_bounds(200, 150, 250, 0, total), (0, 150));
+    }
+
+    #[test]
+    fn time_ruler_step_avoids_crowding_and_formats_mmss() {
+        assert_eq!(format_ruler_time(0.0), "0:00");
+        assert_eq!(format_ruler_time(90.0), "1:30");
+        assert_eq!(format_ruler_time(930.2), "15:30");
+
+        let step_short = pick_time_ruler_step_sec(60.0, 600.0);
+        assert!(step_short >= 5.0 && (60.0 / step_short) <= 8.0);
+
+        let step_long = pick_time_ruler_step_sec(930.0, 700.0);
+        assert!(step_long >= 120.0 && (930.0 / step_long) <= 8.0);
     }
 }
