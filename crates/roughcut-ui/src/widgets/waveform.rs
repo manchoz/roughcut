@@ -414,19 +414,16 @@ pub fn draw_waveform_overview(
                 if total_frames > 0 && sample_rate > 0 && plot_rect.contains(hover_pos) && !response.dragged() {
                     let hover_frame = x_to_frame(hover_pos.x, total_frames, plot_rect);
                     let hover_sec = hover_frame as f64 / f64::from(sample_rate);
-                    egui::show_tooltip_at_pointer(
-                        ui.ctx(),
-                        ui.layer_id(),
-                        response.id.with("hover_time_tip"),
-                        |ui| {
-                            ui.label(
-                                egui::RichText::new(format_ruler_time(hover_sec))
-                                    .size(9.5)
-                                    .monospace()
-                                    .color(TEXT_PRIMARY),
-                            );
-                        },
+                    let x = hover_pos.x.clamp(plot_rect.left(), plot_rect.right());
+                    let painter = ui.painter().with_clip_rect(plot_rect.intersect(ui.painter().clip_rect()));
+                    painter.line_segment(
+                        [
+                            egui::pos2(x, plot_rect.top()),
+                            egui::pos2(x, plot_rect.bottom()),
+                        ],
+                        egui::Stroke::new(1.0_f32, with_alpha(TEXT_PRIMARY, 72)),
                     );
+                    paint_time_pill_at_x(&painter, plot_rect, x, &format_ruler_time(hover_sec));
                 }
             }
         }
@@ -1744,13 +1741,45 @@ fn format_timecode(seconds: f64) -> String {
     format!("{mins:02}:{secs:02}.{d}")
 }
 
+fn paint_time_pill_at_x(painter: &egui::Painter, plot_rect: egui::Rect, x: f32, label: &str) {
+    let font = egui::FontId::new(9.5, egui::FontFamily::Monospace);
+    let galley = painter.layout_no_wrap(label.to_owned(), font, TEXT_PRIMARY);
+    let pad_x = 5.0_f32;
+    let pad_y = 2.0_f32;
+    let pill_w = galley.size().x + pad_x * 2.0;
+    let pill_h = galley.size().y + pad_y * 2.0;
+    let cx = x.clamp(
+        plot_rect.left() + pill_w * 0.5 + 2.0,
+        (plot_rect.right() - pill_w * 0.5 - 2.0).max(plot_rect.left() + pill_w * 0.5 + 2.0),
+    );
+    let bottom = (plot_rect.bottom() - 16.0).max(plot_rect.top() + pill_h + 2.0);
+    let pill_rect = egui::Rect::from_min_max(
+        egui::pos2(cx - pill_w * 0.5, bottom - pill_h),
+        egui::pos2(cx + pill_w * 0.5, bottom),
+    );
+    painter.rect(
+        pill_rect,
+        egui::Rounding::same(3.0),
+        with_alpha(BG_RECESS, 232),
+        egui::Stroke::new(1.0_f32, with_alpha(BORDER_SUBTLE, 190)),
+    );
+    painter.galley(
+        egui::pos2(pill_rect.left() + pad_x, pill_rect.top() + pad_y),
+        galley,
+        TEXT_PRIMARY,
+    );
+}
+
 fn show_drag_time_tip(ui: &egui::Ui, id: egui::Id, label: String) {
     egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), id.with("drag_time_tip"), |ui| {
-        ui.label(
-            egui::RichText::new(label)
-                .size(9.5)
-                .monospace()
-                .color(TEXT_PRIMARY),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .size(9.5)
+                    .monospace()
+                    .color(TEXT_PRIMARY),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
         );
     });
 }
