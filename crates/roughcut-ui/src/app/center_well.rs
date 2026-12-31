@@ -369,12 +369,9 @@ impl RoughCutApp {
                             .analysis
                             .as_ref()
                             .map_or(&[][..], |a| a.top_energy_timestamps_sec.as_slice()),
-                        cue_markers: sess
-                            .session
-                            .as_ref()
-                            .map_or(sess.probe.metadata.cue_markers.as_slice(), |s| {
-                                s.metadata.cue_markers.as_slice()
-                            }),
+                        cue_markers: sess.cue_markers(),
+                        cuts: sess.cuts.as_slice(),
+                        selected_cut_index: self.state.selected_cut_index,
                         accent,
                         bypassed: self.state.bypass.is_bypassed(),
                         show_raw_outline: self.show_raw_outline,
@@ -711,16 +708,7 @@ impl RoughCutApp {
             }
         });
 
-        for act in wave_actions {
-            match act {
-                WaveformAction::Seek(frame) => {
-                    self.seek_clamped(frame);
-                }
-                WaveformAction::SetLoop(range_opt) => {
-                    self.set_loop_range(range_opt);
-                }
-            }
-        }
+        self.apply_waveform_actions(wave_actions);
 
         if toggle_play {
             self.audio_engine.set_playing(!telemetry.is_playing);

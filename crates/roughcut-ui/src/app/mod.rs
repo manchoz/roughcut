@@ -153,6 +153,12 @@ const MASTER_MIN_WINDOW_WIDTH: f32 = 1020.0;
 const MASTER_MIN_WINDOW_HEIGHT: f32 = 640.0;
 const ACTION_STACK_W: f32 = 224.0;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingCutReplace {
+    Detect,
+    CueMarkers,
+}
+
 /// Primary native application controller integrating live `cpal` playback, background workers,
 /// and the anodized dark hardware-rack `egui` interface.
 pub struct RoughCutApp {
@@ -184,6 +190,9 @@ pub struct RoughCutApp {
         roughcut_core::config::ResolvedConfig,
     )>,
     cuts_toml_save_rx: Option<std::sync::mpsc::Receiver<Option<Result<PathBuf, String>>>>,
+    cut_detect_threshold_dbfs: f32,
+    cut_detect_min_gap_sec: f64,
+    pending_cut_replace: Option<PendingCutReplace>,
 }
 
 impl RoughCutApp {
@@ -246,6 +255,9 @@ impl RoughCutApp {
             rta_show_match_ref: true,
             pending_stream_init: None,
             cuts_toml_save_rx: None,
+            cut_detect_threshold_dbfs: roughcut_core::dsp::DEFAULT_GAP_THRESHOLD_DBFS,
+            cut_detect_min_gap_sec: roughcut_core::dsp::DEFAULT_MIN_GAP_SEC,
+            pending_cut_replace: None,
         }
     }
 
@@ -582,6 +594,38 @@ impl RoughCutApp {
             if let Some(range) = sess.loop_range {
                 sess.loop_enabled = true;
                 self.audio_engine.set_loop(Some(range));
+            }
+        }
+    }
+
+    fn apply_waveform_actions(&mut self, actions: Vec<WaveformAction>) {
+        for act in actions {
+            match act {
+                WaveformAction::Seek(frame) => {
+                    self.seek_clamped(frame);
+                }
+                WaveformAction::SetLoop(range_opt) => {
+                    self.set_loop_range(range_opt);
+                }
+                WaveformAction::SelectCut(idx) => {
+                    if let Some((start_frame, end_frame)) = self.state.audition_cut(idx) {
+                        self.set_loop_range(Some((start_frame, end_frame)));
+                        self.seek_clamped(start_frame);
+                    }
+                }
+                WaveformAction::UpdateCutBounds {
+                    index,
+                    start_sec,
+                    end_sec,
+                } => {
+                    if self
+                        .state
+                        .update_cut_bounds(index, start_sec, end_sec)
+                        .is_some()
+                    {
+                        self.reset_done_export_state();
+                    }
+                }
             }
         }
     }

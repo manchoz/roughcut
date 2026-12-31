@@ -4,12 +4,16 @@ use crate::theme::{
     blend_color, paint_inset_glass_shadow, with_alpha, AMBER_LED, BG_PANEL, BG_RECESS, BG_SCOPE,
     BORDER_DARK, BORDER_SUBTLE, CLIP_RED, TEXT_MUTED, TEXT_PRIMARY,
 };
+use roughcut_core::config::CutDefinition;
 use roughcut_core::dsp::{WaveformBin, WaveformOverview};
 use roughcut_core::ingest::CueMarker;
 
 pub(crate) const RIGHT_AXIS_W: f32 = 32.0;
 pub(crate) const AXIS_LABEL_RIGHT_PAD: f32 = 3.0;
 const TOP_MARKER_BAR_H: f32 = 14.0;
+const CUT_BRACKET_HIT_H: f32 = 20.0;
+const CUT_HANDLE_HIT_HALF_W: f32 = 7.0;
+const CUT_OVERLAY_SLATE: egui::Color32 = egui::Color32::from_rgb(0x94, 0xA3, 0xB8);
 
 /// Returns `(plot_left, plot_right, axis_right)` matching the oscilloscope bezel datum
 /// so stacked meters (waveform + Master RTA) share identical horizontal edges and dB ticks.
@@ -22,10 +26,16 @@ pub(crate) fn scope_horizontal_bounds(outer_rect: egui::Rect) -> (f32, f32, f32)
 }
 
 /// User interaction events emitted by [`draw_waveform_overview`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WaveformAction {
     Seek(usize),
     SetLoop(Option<(usize, usize)>),
+    SelectCut(usize),
+    UpdateCutBounds {
+        index: usize,
+        start_sec: f64,
+        end_sec: f64,
+    },
 }
 
 /// Read-only inputs required to render [`draw_waveform_overview`].
@@ -41,6 +51,8 @@ pub struct WaveformViewProps<'a> {
     pub loop_range: Option<(usize, usize)>,
     pub peak_timestamps_sec: &'a [f64],
     pub cue_markers: &'a [CueMarker],
+    pub cuts: &'a [CutDefinition],
+    pub selected_cut_index: Option<usize>,
     pub accent: egui::Color32,
     pub bypassed: bool,
     pub show_raw_outline: bool,
@@ -54,6 +66,8 @@ enum DragInteraction {
     LoopSelect { anchor_frame: usize },
     LoopMoveStart { fixed_end: usize },
     LoopMoveEnd { fixed_start: usize },
+    CutMoveStart { index: usize, fixed_end_sec: f64 },
+    CutMoveEnd { index: usize, fixed_start_sec: f64 },
 }
 
 /// Renders the interactive split-stereo (`L` top / `R` bottom) oscilloscope overview with
@@ -167,6 +181,18 @@ pub fn draw_waveform_overview(
             sample_rate,
             props.peak_timestamps_sec,
         );
+
+        // Saved Cut bracket overlays (visually distinct from active [A]/[B] loop).
+        if !props.cuts.is_empty() && total_frames > 0 {
+            draw_cut_overlays(
+                painter,
+                plot_rect,
+                total_frames,
+                sample_rate,
+                props.cuts,
+                props.selected_cut_index,
+            );
+        }
 
         // Loop shaded region & [A] / [B] boundary handles.
         if let Some((ls, le)) = props.loop_range {
@@ -288,7 +314,7 @@ pub fn draw_waveform_overview(
         }
     }
 
-    // Hover tooltips for PK 1..3 and WAV cue markers.
+    // Hover tooltips for PK 1..3 and WAV cue markers, plus resize cursor on Cut handles.
     if total_frames > 0 {
         if let Some(hover_pos) = response.hover_pos() {
             if let Some(tip) = hover_marker_tooltip(
@@ -308,6 +334,18 @@ pub fn draw_waveform_overview(
                         ui.label(tip);
                     },
                 );
+            } else if plot_rect.contains(hover_pos)
+                && hit_test_cut_handle(
+                    hover_pos,
+                    plot_rect,
+                    total_frames,
+                    sample_rate,
+                    props.cuts,
+                    props.selected_cut_index,
+                )
+                .is_some()
+            {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
         }
     }
@@ -349,6 +387,17 @@ pub fn draw_waveform_overview(
                     actions.push(WaveformAction::Seek(seek_frame));
                     return actions;
                 }
+                if let Some(cut_idx) = hit_test_cut_bracket(
+                    pos,
+                    plot_rect,
+                    total_frames,
+                    sample_rate,
+                    props.cuts,
+                    props.selected_cut_index,
+                ) {
+                    actions.push(WaveformAction::SelectCut(cut_idx));
+                    return actions;
+                }
             }
         }
 
@@ -364,6 +413,29 @@ pub fn draw_waveform_overview(
                         } else if (pos.x - x1).abs() <= 9.0 {
                             next_mode = DragInteraction::LoopMoveEnd { fixed_start: ls };
                         }
+                    }
+                }
+                if matches!(next_mode, DragInteraction::Scrub) && plot_rect.contains(pos) {
+                    if let Some((cut_idx, is_start)) = hit_test_cut_handle(
+                        pos,
+                        plot_rect,
+                        total_frames,
+                        sample_rate,
+                        props.cuts,
+                        props.selected_cut_index,
+                    ) {
+                        let cut = &props.cuts[cut_idx];
+                        next_mode = if is_start {
+                            DragInteraction::CutMoveStart {
+                                index: cut_idx,
+                                fixed_end_sec: cut.end_sec,
+                            }
+                        } else {
+                            DragInteraction::CutMoveEnd {
+                                index: cut_idx,
+                                fixed_start_sec: cut.start_sec,
+                            }
+                        };
                     }
                 }
                 if matches!(next_mode, DragInteraction::Scrub) && shift {
@@ -384,6 +456,9 @@ pub fn draw_waveform_overview(
                 .unwrap_or_default();
             if let Some(pos) = response.interact_pointer_pos() {
                 let cur_frame = x_to_frame(pos.x, total_frames, plot_rect);
+                let duration_sec = total_frames as f64 / f64::from(sample_rate);
+                let cur_sec = cur_frame as f64 / f64::from(sample_rate);
+                let min_span_sec = (1.0 / f64::from(sample_rate)).min(duration_sec);
                 match mode {
                     DragInteraction::Scrub => {
                         actions.push(WaveformAction::Seek(cur_frame));
@@ -406,6 +481,34 @@ pub fn draw_waveform_overview(
                         if fixed_start < new_end {
                             actions.push(WaveformAction::SetLoop(Some((fixed_start, new_end))));
                         }
+                    }
+                    DragInteraction::CutMoveStart {
+                        index,
+                        fixed_end_sec,
+                    } => {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        let clamped_end = fixed_end_sec.clamp(min_span_sec, duration_sec);
+                        let new_start = cur_sec.clamp(0.0, (clamped_end - min_span_sec).max(0.0));
+                        actions.push(WaveformAction::UpdateCutBounds {
+                            index,
+                            start_sec: new_start,
+                            end_sec: clamped_end,
+                        });
+                    }
+                    DragInteraction::CutMoveEnd {
+                        index,
+                        fixed_start_sec,
+                    } => {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        let clamped_start =
+                            fixed_start_sec.clamp(0.0, (duration_sec - min_span_sec).max(0.0));
+                        let new_end = cur_sec
+                            .clamp((clamped_start + min_span_sec).min(duration_sec), duration_sec);
+                        actions.push(WaveformAction::UpdateCutBounds {
+                            index,
+                            start_sec: clamped_start,
+                            end_sec: new_end,
+                        });
                     }
                     DragInteraction::None => {}
                 }
@@ -968,6 +1071,255 @@ fn draw_handle_badge(painter: &egui::Painter, pos: egui::Pos2, text: &str, accen
     );
 }
 
+fn is_cut_valid(cut: &CutDefinition) -> bool {
+    cut.start_sec.is_finite() && cut.end_sec.is_finite() && cut.end_sec > cut.start_sec
+}
+
+fn sec_to_x(sec: f64, total_frames: usize, sample_rate: u32, plot_rect: egui::Rect) -> f32 {
+    if total_frames == 0 || sample_rate == 0 {
+        return plot_rect.left();
+    }
+    let duration_sec = total_frames as f64 / f64::from(sample_rate);
+    if duration_sec <= 0.0 || !sec.is_finite() {
+        return plot_rect.left();
+    }
+    let t = (sec / duration_sec).clamp(0.0, 1.0) as f32;
+    plot_rect.left() + t * plot_rect.width()
+}
+
+fn draw_cut_overlays(
+    painter: &egui::Painter,
+    plot_rect: egui::Rect,
+    total_frames: usize,
+    sample_rate: u32,
+    cuts: &[CutDefinition],
+    selected_cut_index: Option<usize>,
+) {
+    let base_clip = painter.clip_rect().intersect(plot_rect);
+    let label_font = egui::FontId::new(9.5, egui::FontFamily::Proportional);
+
+    for (idx, cut) in cuts.iter().enumerate() {
+        if !is_cut_valid(cut) {
+            continue;
+        }
+        let x0 = sec_to_x(cut.start_sec, total_frames, sample_rate, plot_rect);
+        let x1 = sec_to_x(cut.end_sec, total_frames, sample_rate, plot_rect);
+        let width = x1 - x0;
+        if width < 1.5 {
+            continue;
+        }
+
+        let is_selected = selected_cut_index == Some(idx);
+        let base_color = if is_selected {
+            TEXT_PRIMARY
+        } else {
+            CUT_OVERLAY_SLATE
+        };
+        let fill_alpha = if !cut.enabled {
+            6
+        } else if is_selected {
+            22
+        } else {
+            11
+        };
+        let rail_alpha = if !cut.enabled {
+            70
+        } else if is_selected {
+            210
+        } else {
+            115
+        };
+
+        let box_rect = egui::Rect::from_min_max(
+            egui::pos2(x0, plot_rect.top()),
+            egui::pos2(x1, plot_rect.bottom()),
+        );
+        painter.rect_filled(
+            box_rect,
+            egui::Rounding::ZERO,
+            with_alpha(base_color, fill_alpha),
+        );
+
+        let rail_stroke = egui::Stroke::new(
+            if is_selected { 1.3_f32 } else { 1.0_f32 },
+            with_alpha(base_color, rail_alpha),
+        );
+        painter.line_segment(
+            [
+                egui::pos2(x0, plot_rect.top() + 1.0),
+                egui::pos2(x0, plot_rect.bottom() - 1.0),
+            ],
+            rail_stroke,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(x1, plot_rect.top() + 1.0),
+                egui::pos2(x1, plot_rect.bottom() - 1.0),
+            ],
+            rail_stroke,
+        );
+
+        // Top bracket bar linking start and end rails (visually distinct from [A]/[B] pills).
+        painter.line_segment(
+            [
+                egui::pos2(x0, plot_rect.top() + 1.5),
+                egui::pos2(x1, plot_rect.top() + 1.5),
+            ],
+            egui::Stroke::new(
+                if is_selected { 2.0_f32 } else { 1.5_f32 },
+                with_alpha(base_color, rail_alpha),
+            ),
+        );
+
+        // Subtle draggable corner nubs on both rails.
+        if width >= 18.0 || is_selected {
+            let nub_h = 10.0_f32;
+            let nub_w = 3.0_f32;
+            let nub_color = with_alpha(base_color, if is_selected { 230 } else { 150 });
+            painter.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(x0, plot_rect.top() + 1.5), egui::vec2(nub_w, nub_h)),
+                egui::Rounding::same(1.0),
+                nub_color,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2((x1 - nub_w).max(x0), plot_rect.top() + 1.5),
+                    egui::vec2(nub_w, nub_h),
+                ),
+                egui::Rounding::same(1.0),
+                nub_color,
+            );
+        }
+
+        // Compact title label pill clipped strictly inside the Cut span.
+        if width >= 22.0 {
+            let text_color = if !cut.enabled {
+                TEXT_MUTED
+            } else if is_selected {
+                TEXT_PRIMARY
+            } else {
+                CUT_OVERLAY_SLATE
+            };
+            let title = cut.title.trim();
+            let display_title = if title.is_empty() { "Cut" } else { title };
+            let max_label_w = (width - 10.0).max(12.0);
+            let mut job = egui::text::LayoutJob::single_section(
+                display_title.to_owned(),
+                egui::TextFormat::simple(label_font.clone(), text_color),
+            );
+            job.wrap = egui::text::TextWrapping {
+                max_width: max_label_w,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let galley = painter.layout_job(job);
+            let pill_w = (galley.size().x + 8.0).min((width - 4.0).max(12.0));
+            let pill_h = 15.0_f32;
+            let pill_rect = egui::Rect::from_min_size(
+                egui::pos2(x0 + 4.0, plot_rect.top() + 4.0),
+                egui::vec2(pill_w, pill_h),
+            );
+            let cut_clip = base_clip.intersect(box_rect);
+            let cp = painter.with_clip_rect(cut_clip);
+            cp.rect(
+                pill_rect,
+                egui::Rounding::same(2.0),
+                with_alpha(BG_RECESS, if is_selected { 235 } else { 195 }),
+                egui::Stroke::new(
+                    0.8_f32,
+                    with_alpha(base_color, if is_selected { 190 } else { 100 }),
+                ),
+            );
+            cp.galley(
+                egui::pos2(
+                    pill_rect.left() + 4.0,
+                    pill_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                text_color,
+            );
+        }
+    }
+}
+
+fn hit_test_cut_handle(
+    pos: egui::Pos2,
+    plot_rect: egui::Rect,
+    total_frames: usize,
+    sample_rate: u32,
+    cuts: &[CutDefinition],
+    selected_cut_index: Option<usize>,
+) -> Option<(usize, bool)> {
+    if cuts.is_empty() || !plot_rect.contains(pos) {
+        return None;
+    }
+    let check_cut = |idx: usize| -> Option<(usize, bool)> {
+        let cut = cuts.get(idx)?;
+        if !is_cut_valid(cut) {
+            return None;
+        }
+        let x0 = sec_to_x(cut.start_sec, total_frames, sample_rate, plot_rect);
+        let x1 = sec_to_x(cut.end_sec, total_frames, sample_rate, plot_rect);
+        let d0 = (pos.x - x0).abs();
+        let d1 = (pos.x - x1).abs();
+        if d0 <= CUT_HANDLE_HIT_HALF_W && d0 <= d1 {
+            Some((idx, true))
+        } else if d1 <= CUT_HANDLE_HIT_HALF_W {
+            Some((idx, false))
+        } else {
+            None
+        }
+    };
+    if let Some(sel) = selected_cut_index {
+        if let Some(hit) = check_cut(sel) {
+            return Some(hit);
+        }
+    }
+    for idx in 0..cuts.len() {
+        if Some(idx) == selected_cut_index {
+            continue;
+        }
+        if let Some(hit) = check_cut(idx) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn hit_test_cut_bracket(
+    pos: egui::Pos2,
+    plot_rect: egui::Rect,
+    total_frames: usize,
+    sample_rate: u32,
+    cuts: &[CutDefinition],
+    selected_cut_index: Option<usize>,
+) -> Option<usize> {
+    if cuts.is_empty()
+        || pos.y < plot_rect.top()
+        || pos.y > plot_rect.top() + CUT_BRACKET_HIT_H
+    {
+        return None;
+    }
+    let in_cut = |idx: usize| -> bool {
+        let Some(cut) = cuts.get(idx) else {
+            return false;
+        };
+        if !is_cut_valid(cut) {
+            return false;
+        }
+        let x0 = sec_to_x(cut.start_sec, total_frames, sample_rate, plot_rect);
+        let x1 = sec_to_x(cut.end_sec, total_frames, sample_rate, plot_rect);
+        pos.x >= x0 && pos.x <= x1
+    };
+    if let Some(sel) = selected_cut_index {
+        if in_cut(sel) {
+            return Some(sel);
+        }
+    }
+    (0..cuts.len()).find(|&idx| Some(idx) != selected_cut_index && in_cut(idx))
+}
+
 fn draw_cue_markers(
     painter: &egui::Painter,
     marker_bar_rect: egui::Rect,
@@ -1250,6 +1602,8 @@ mod tests {
                             loop_range: None,
                             peak_timestamps_sec: &[],
                             cue_markers: &[],
+                            cuts: &[],
+                            selected_cut_index: None,
                             accent: flavor_accent(FlavorEngine::Swiss71),
                             bypassed,
                             show_raw_outline,

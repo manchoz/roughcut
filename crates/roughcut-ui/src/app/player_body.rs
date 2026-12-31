@@ -14,11 +14,10 @@ impl RoughCutApp {
         let avail_h = ui.available_height();
         let wave_h = (avail_h * 0.28).clamp(88.0, 170.0);
         let transport_h = 46.0;
-        let mut seek_target: Option<usize> = None;
+        let seek_target: Option<usize> = None;
         let mut toggle_play = false;
         let mut toggle_loop = false;
-
-        let mut loop_update: Option<Option<(usize, usize)>> = None;
+        let mut wave_actions = Vec::new();
 
         // Upper region: raw-only waveform scope with sequential buffer watermark overlay.
         egui::Frame::none()
@@ -56,22 +55,14 @@ impl RoughCutApp {
                             .analysis
                             .as_ref()
                             .map_or(&[][..], |a| a.top_energy_timestamps_sec.as_slice()),
-                        cue_markers: sess
-                            .session
-                            .as_ref()
-                            .map_or(sess.probe.metadata.cue_markers.as_slice(), |s| {
-                                s.metadata.cue_markers.as_slice()
-                            }),
+                        cue_markers: sess.cue_markers(),
+                        cuts: sess.cuts.as_slice(),
+                        selected_cut_index: self.state.selected_cut_index,
                         accent,
                         bypassed: false,
                         show_raw_outline: false,
                     };
-                    for act in draw_waveform_overview(ui, props) {
-                        match act {
-                            WaveformAction::Seek(f) => seek_target = Some(f),
-                            WaveformAction::SetLoop(r) => loop_update = Some(r),
-                        }
-                    }
+                    wave_actions = draw_waveform_overview(ui, props);
                     // Draw buffer watermark overlay for sequential formats until RAM promotion.
                     if !sess.supports_direct_seek && !sess.is_ram_promoted {
                         let total = sess.total_frames().max(1);
@@ -272,9 +263,7 @@ impl RoughCutApp {
         if toggle_loop {
             self.toggle_loop(telemetry.playhead_frame);
         }
-        if let Some(range_opt) = loop_update {
-            self.set_loop_range(range_opt);
-        }
+        self.apply_waveform_actions(wave_actions);
         if let Some(f) = seek_target {
             self.seek_clamped(f);
         }

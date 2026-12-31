@@ -7,10 +7,11 @@ use roughcut_core::config::{
     UiMode,
 };
 use roughcut_core::dsp::{
-    BypassMode, LiveCalibrationTable, LiveTrackParams, SessionAnalysis, WaveformOverview,
+    cuts_from_cue_markers, detect_cuts, BypassMode, CutDetectionOptions, LiveCalibrationTable,
+    LiveTrackParams, SessionAnalysis, WaveformOverview,
 };
 use roughcut_core::export::{ExportRange, ExportReport};
-use roughcut_core::ingest::{MultitrackSession, SessionProbe, SourceKind};
+use roughcut_core::ingest::{CueMarker, MultitrackSession, SessionProbe, SourceKind};
 use roughcut_core::progress::ProgressEvent;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -130,6 +131,32 @@ impl LoadedSessionState {
     pub const fn is_analysis_ready(&self) -> bool {
         self.analysis.is_some()
     }
+
+    #[must_use]
+    pub fn duration_sec(&self) -> f64 {
+        let total = self.total_frames();
+        if total == 0 {
+            0.0
+        } else {
+            total as f64 / f64::from(self.sample_rate())
+        }
+    }
+
+    #[must_use]
+    pub fn cue_markers(&self) -> &[CueMarker] {
+        self.session
+            .as_ref()
+            .map_or(self.probe.metadata.cue_markers.as_slice(), |s| {
+                s.metadata.cue_markers.as_slice()
+            })
+    }
+
+    #[must_use]
+    pub fn has_rms_envelope(&self) -> bool {
+        self.analysis
+            .as_ref()
+            .is_some_and(|a| !a.sum_rms_envelope_dbfs.is_empty())
+    }
 }
 
 /// Effect of applying a [`SetupProfile`] onto active processing state and any loaded session.
@@ -171,6 +198,7 @@ pub struct AppState {
     pub ui_mode: UiMode,
     pub stems_drawer_open: bool,
     pub cuts_drawer_open: bool,
+    pub selected_cut_index: Option<usize>,
     pub rta_open: bool,
     pub session: Option<LoadedSessionState>,
     pub loading_path: Option<PathBuf>,
@@ -215,6 +243,7 @@ impl AppState {
             ui_mode: global_config.ui.mode,
             stems_drawer_open: global_config.ui.stems_drawer_open,
             cuts_drawer_open: false,
+            selected_cut_index: None,
             rta_open: global_config.ui.rta_open,
             available_setups: Vec::new(),
             available_flavors: Vec::new(),
@@ -352,6 +381,7 @@ impl AppState {
         self.loading_progress = None;
         self.export_state = ExportUiState::Idle;
         self.export_scope = ExportScope::Full;
+        self.selected_cut_index = None;
     }
 
     /// Returns the active `[A, B]` loop range in seconds when a non-empty loop range exists.
@@ -372,7 +402,94 @@ impl AppState {
         if let Some(sess) = &mut self.session {
             sess.cuts = cuts;
         }
+        self.selected_cut_index = None;
         self.sync_export_scope_validity();
+    }
+
+    /// Runs Pass 1 quiet-gap Cut detection against the in-memory `100 ms` RMS envelope
+    /// (zero disk re-read) and replaces the session's Cuts. Returns the number of Cuts detected.
+    pub fn detect_cuts_from_analysis(&mut self, options: &CutDetectionOptions) -> usize {
+        let Some(sess) = &self.session else {
+            return 0;
+        };
+        let Some(analysis) = &sess.analysis else {
+            return 0;
+        };
+        let detected = detect_cuts(analysis, sess.sample_rate(), sess.total_frames(), options);
+        let count = detected.len();
+        self.set_session_cuts(detected);
+        count
+    }
+
+    /// Converts the session's native Cue Markers into titled Cuts and replaces the session's Cuts.
+    /// Returns the number of Cuts created.
+    pub fn replace_cuts_from_cue_markers(&mut self) -> usize {
+        let Some(sess) = &self.session else {
+            return 0;
+        };
+        let created = cuts_from_cue_markers(sess.cue_markers(), sess.duration_sec());
+        let count = created.len();
+        self.set_session_cuts(created);
+        count
+    }
+
+    /// Updates the `[start_sec, end_sec]` boundaries of the Cut at `index`, clamped to
+    /// `[0.0, duration_sec]` with `end_sec > start_sec`. Keeps canonical ordering and returns
+    /// the Cut's resulting index (or `None` if `index` is out of bounds or duration is zero).
+    pub fn update_cut_bounds(
+        &mut self,
+        index: usize,
+        start_sec: f64,
+        end_sec: f64,
+    ) -> Option<usize> {
+        let sess = self.session.as_mut()?;
+        let duration = sess.duration_sec();
+        if duration <= 0.0 || index >= sess.cuts.len() {
+            return None;
+        }
+        let min_span = (1.0 / f64::from(sess.sample_rate())).min(duration);
+        let mut s = if start_sec.is_finite() {
+            start_sec.clamp(0.0, duration)
+        } else {
+            0.0
+        };
+        let mut e = if end_sec.is_finite() {
+            end_sec.clamp(0.0, duration)
+        } else {
+            duration
+        };
+        if e - s < min_span {
+            if e + min_span <= duration {
+                e = s + min_span;
+            } else {
+                s = (e - min_span).max(0.0);
+            }
+        }
+        if e <= s {
+            return None;
+        }
+
+        let cut = &mut sess.cuts[index];
+        if (cut.start_sec - s).abs() < 1e-9 && (cut.end_sec - e).abs() < 1e-9 {
+            return Some(index);
+        }
+        let target_title = cut.title.clone();
+        cut.start_sec = s;
+        cut.end_sec = e;
+        CutDefinition::sort_canonical(&mut sess.cuts);
+        let new_idx = sess
+            .cuts
+            .iter()
+            .position(|c| {
+                (c.start_sec - s).abs() < 1e-9
+                    && (c.end_sec - e).abs() < 1e-9
+                    && c.title == target_title
+            })
+            .unwrap_or(index);
+        if self.selected_cut_index == Some(index) {
+            self.selected_cut_index = Some(new_idx);
+        }
+        Some(new_idx)
     }
 
     /// Number of currently enabled Cuts in the loaded session.
@@ -450,6 +567,11 @@ impl AppState {
             return false;
         }
         sess.cuts.remove(index);
+        self.selected_cut_index = match self.selected_cut_index {
+            Some(sel) if sel == index => None,
+            Some(sel) if sel > index => Some(sel - 1),
+            other => other,
+        };
         self.sync_export_scope_validity();
         true
     }
@@ -477,6 +599,7 @@ impl AppState {
         }
         sess.loop_range = Some((start_frame, end_frame));
         sess.loop_enabled = true;
+        self.selected_cut_index = Some(index);
         Some((start_frame, end_frame))
     }
 

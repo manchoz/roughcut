@@ -13,11 +13,23 @@ impl RoughCutApp {
         let accent = flavor_accent(self.state.flavor_engine);
         let text_accent = flavor_text_accent(self.state.flavor_engine);
         let has_loop = self.state.valid_loop_range_secs().is_some();
-        let total_cuts = self.state.session.as_ref().map_or(0, |s| s.cuts.len());
+        let (total_cuts, has_rms_envelope, has_cue_markers) =
+            self.state.session.as_ref().map_or((0, false, false), |s| {
+                (
+                    s.cuts.len(),
+                    s.has_rms_envelope(),
+                    !s.cue_markers().is_empty(),
+                )
+            });
         let enabled_cuts = self.state.enabled_cuts_count();
+        let selected_cut_index = self.state.selected_cut_index;
 
         let mut close_drawer = false;
         let mut add_from_loop = false;
+        let mut request_detect = false;
+        let mut request_from_cues = false;
+        let mut confirm_replace: Option<PendingCutReplace> = None;
+        let mut cancel_replace = false;
         let mut toggle_enabled: Option<(usize, bool)> = None;
         let mut rename_cut: Option<(usize, String)> = None;
         let mut audition_idx: Option<usize> = None;
@@ -130,6 +142,173 @@ impl RoughCutApp {
                 let row_margin_x = 8.0_f32;
                 let row_margin_y = 6.0_f32;
                 let row_inner_w = CUTS_DRAWER_WIDTH - row_margin_x * 2.0 - 2.0;
+
+                // Compact discovery bar: Pass 1 Detect Cuts (+ threshold/min-gap) & conditional From Cue Markers.
+                egui::Frame::none()
+                    .fill(blend_color(BG_CHASSIS, BG_RECESS, 0.55))
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .stroke(egui::Stroke::new(0.5_f32, BORDER_DARK))
+                    .show(ui, |ui| {
+                        ui.set_width(row_inner_w);
+                        ui.set_max_width(row_inner_w);
+                        ui.spacing_mut().item_spacing.y = 5.0;
+
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(row_inner_w, 20.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.label(
+                                    egui::RichText::new("Gap")
+                                        .size(9.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut self.cut_detect_threshold_dbfs)
+                                        .range(-72.0..=-12.0)
+                                        .speed(0.5)
+                                        .suffix(" dB")
+                                        .fixed_decimals(0),
+                                )
+                                .on_hover_text("Quiet-gap silence threshold (dBFS)");
+
+                                ui.add(
+                                    egui::DragValue::new(&mut self.cut_detect_min_gap_sec)
+                                        .range(0.5..=20.0)
+                                        .speed(0.1)
+                                        .suffix(" s")
+                                        .fixed_decimals(1),
+                                )
+                                .on_hover_text("Minimum quiet gap duration (seconds) to split Cuts");
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let detect_btn = egui::Button::new(
+                                            egui::RichText::new("Detect Cuts")
+                                                .size(10.0)
+                                                .strong()
+                                                .color(if has_rms_envelope {
+                                                    TEXT_PRIMARY
+                                                } else {
+                                                    TEXT_ENGRAVED
+                                                }),
+                                        )
+                                        .min_size(egui::vec2(82.0, 20.0))
+                                        .fill(if has_rms_envelope {
+                                            BG_PANEL
+                                        } else {
+                                            BG_RECESS
+                                        })
+                                        .stroke(egui::Stroke::new(
+                                            1.0_f32,
+                                            if has_rms_envelope {
+                                                BORDER_SUBTLE
+                                            } else {
+                                                BORDER_DARK
+                                            },
+                                        ))
+                                        .rounding(egui::Rounding::same(3.0));
+                                        let detect_tip = if has_rms_envelope {
+                                            "Detect Cuts from the in-memory Pass 1 100 ms RMS envelope (no disk re-read)"
+                                        } else {
+                                            "Waiting for Pass 1 RMS envelope analysis"
+                                        };
+                                        if ui
+                                            .add_enabled(has_rms_envelope, detect_btn)
+                                            .on_hover_text(detect_tip)
+                                            .clicked()
+                                        {
+                                            request_detect = true;
+                                        }
+                                    },
+                                );
+                            },
+                        );
+
+                        if has_cue_markers {
+                            let cue_btn = egui::Button::new(
+                                egui::RichText::new("From Cue Markers")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(text_accent),
+                            )
+                            .min_size(egui::vec2(row_inner_w, 20.0))
+                            .fill(with_alpha(accent, 18))
+                            .stroke(egui::Stroke::new(1.0_f32, with_alpha(accent, 110)))
+                            .rounding(egui::Rounding::same(3.0));
+                            if ui
+                                .add_sized(egui::vec2(row_inner_w, 20.0), cue_btn)
+                                .on_hover_text(
+                                    "Convert native Session Cue Markers into titled Cuts",
+                                )
+                                .clicked()
+                            {
+                                request_from_cues = true;
+                            }
+                        }
+
+                        if let Some(pending) = self.pending_cut_replace {
+                            egui::Frame::none()
+                                .fill(with_alpha(AMBER_LED, 18))
+                                .inner_margin(egui::Margin::symmetric(6.0, 5.0))
+                                .stroke(egui::Stroke::new(1.0_f32, with_alpha(AMBER_LED, 130)))
+                                .rounding(egui::Rounding::same(3.0))
+                                .show(ui, |ui| {
+                                    let inner_w = row_inner_w - 14.0;
+                                    ui.set_width(inner_w);
+                                    ui.set_max_width(inner_w);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(inner_w, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Replace {total_cuts} Cuts?"
+                                                ))
+                                                .size(10.0)
+                                                .color(AMBER_LED),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    let cancel_btn = egui::Button::new(
+                                                        egui::RichText::new("Cancel")
+                                                            .size(9.5)
+                                                            .color(TEXT_MUTED),
+                                                    )
+                                                    .min_size(egui::vec2(46.0, 18.0))
+                                                    .fill(BG_RECESS)
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        BORDER_DARK,
+                                                    ))
+                                                    .rounding(egui::Rounding::same(3.0));
+                                                    if ui.add(cancel_btn).clicked() {
+                                                        cancel_replace = true;
+                                                    }
+                                                    let confirm_btn = egui::Button::new(
+                                                        egui::RichText::new("Replace")
+                                                            .size(9.5)
+                                                            .strong()
+                                                            .color(BG_CHASSIS),
+                                                    )
+                                                    .min_size(egui::vec2(52.0, 18.0))
+                                                    .fill(AMBER_LED)
+                                                    .stroke(egui::Stroke::NONE)
+                                                    .rounding(egui::Rounding::same(3.0));
+                                                    if ui.add(confirm_btn).clicked() {
+                                                        confirm_replace = Some(pending);
+                                                    }
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                        }
+                    });
+
                 const CHECK_W: f32 = 20.0;
                 const PLAY_W: f32 = 24.0;
                 const DEL_W: f32 = 22.0;
@@ -178,10 +357,18 @@ impl RoughCutApp {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 let cuts_snapshot = sess.cuts.clone();
                                 for (idx, cut) in cuts_snapshot.iter().enumerate() {
-                                    let row_bg = if cut.enabled {
+                                    let is_selected = selected_cut_index == Some(idx);
+                                    let row_bg = if is_selected {
+                                        blend_color(BG_PANEL, accent, 0.10)
+                                    } else if cut.enabled {
                                         BG_PANEL
                                     } else {
                                         blend_color(BG_CHASSIS, BG_PANEL, 0.35)
+                                    };
+                                    let row_stroke = if is_selected {
+                                        egui::Stroke::new(0.8_f32, with_alpha(accent, 150))
+                                    } else {
+                                        egui::Stroke::new(0.5_f32, BORDER_DARK)
                                     };
                                     egui::Frame::none()
                                         .fill(row_bg)
@@ -189,7 +376,7 @@ impl RoughCutApp {
                                             row_margin_x,
                                             row_margin_y,
                                         ))
-                                        .stroke(egui::Stroke::new(0.5_f32, BORDER_DARK))
+                                        .stroke(row_stroke)
                                         .show(ui, |ui| {
                                             ui.set_width(row_inner_w);
                                             ui.set_max_width(row_inner_w);
@@ -428,6 +615,52 @@ impl RoughCutApp {
 
         if close_drawer {
             self.state.cuts_drawer_open = false;
+            self.pending_cut_replace = None;
+        }
+        if cancel_replace {
+            self.pending_cut_replace = None;
+        }
+        if request_detect {
+            if total_cuts > 0 {
+                self.pending_cut_replace = Some(PendingCutReplace::Detect);
+            } else {
+                confirm_replace = Some(PendingCutReplace::Detect);
+            }
+        }
+        if request_from_cues {
+            if total_cuts > 0 {
+                self.pending_cut_replace = Some(PendingCutReplace::CueMarkers);
+            } else {
+                confirm_replace = Some(PendingCutReplace::CueMarkers);
+            }
+        }
+        if let Some(action) = confirm_replace {
+            self.pending_cut_replace = None;
+            match action {
+                PendingCutReplace::Detect => {
+                    let opts = roughcut_core::dsp::CutDetectionOptions {
+                        silence_threshold_dbfs: self.cut_detect_threshold_dbfs,
+                        min_gap_sec: self.cut_detect_min_gap_sec,
+                        ..roughcut_core::dsp::CutDetectionOptions::default()
+                    };
+                    let count = self.state.detect_cuts_from_analysis(&opts);
+                    self.reset_done_export_state();
+                    self.state.status_toast = Some((
+                        if count == 0 {
+                            "No Cuts detected with current Gap settings".to_owned()
+                        } else {
+                            format!("Detected {count} Cuts")
+                        },
+                        false,
+                    ));
+                }
+                PendingCutReplace::CueMarkers => {
+                    let count = self.state.replace_cuts_from_cue_markers();
+                    self.reset_done_export_state();
+                    self.state.status_toast =
+                        Some((format!("Imported {count} Cuts from Cue Markers"), false));
+                }
+            }
         }
         if add_from_loop && self.state.add_cut_from_loop().is_some() {
             self.reset_done_export_state();

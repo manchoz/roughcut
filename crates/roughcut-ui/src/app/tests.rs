@@ -1816,3 +1816,230 @@ fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cuts_waveform_overlays_detect_cuts_and_cue_markers_e2e() {
+    use roughcut_core::config::CutDefinition;
+    use roughcut_core::ingest::CueMarker;
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.text().to_owned())),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_text(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn click_at(
+        ctx: &egui::Context,
+        app: &mut RoughCutApp,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        let down = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(down, |ctx| app.update_ui(ctx));
+        let up = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run(up, |ctx| app.update_ui(ctx))
+    }
+
+    let dir = temp_config_dir("cuts_overlays_discover_e2e");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    app.state.ui_mode = roughcut_core::config::UiMode::Master;
+    attach_dummy_session(&mut app);
+    app.state.cuts_drawer_open = true;
+
+    // Populate a 20 s Pass 1 100 ms RMS envelope (200 bins): 1.0..17.5 s active (>= 15 s min Cut).
+    let mut env = vec![-80.0_f32; 200];
+    for db in &mut env[10..175] {
+        *db = -12.0;
+    }
+    if let Some(sess) = &mut app.state.session {
+        sess.analysis = Some(roughcut_core::dsp::SessionAnalysis {
+            stems: Vec::new(),
+            raw_sum_lufs: -14.0,
+            raw_sum_rms_dbfs: -14.0,
+            raw_sum_peak_dbfs: -1.0,
+            raw_sum_crest_factor_db: 13.0,
+            top_energy_timestamps_sec: Vec::new(),
+            sum_rms_envelope_dbfs: env,
+        });
+    }
+
+    let size = egui::vec2(1020.0, 640.0);
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+
+    // 1. Without native Cue Markers, "From Cue Markers" must NOT render; "Detect Cuts" must render.
+    let _ = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let out = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let mut texts = Vec::new();
+    for s in &out.shapes {
+        collect_text(&s.shape, &mut texts);
+    }
+    let detect_rect = texts
+        .iter()
+        .find(|(_, t)| t == "Detect Cuts")
+        .map(|(r, _)| *r)
+        .expect("expected Detect Cuts button");
+    assert!(
+        !texts.iter().any(|(_, t)| t == "From Cue Markers"),
+        "From Cue Markers must stay hidden when Session has no Cue Markers"
+    );
+
+    // 2. With 0 Cuts, clicking Detect Cuts runs immediately without confirmation.
+    let _ = click_at(&ctx, &mut app, size, detect_rect.center());
+    let sess = app.state.session.as_ref().expect("session");
+    assert_eq!(sess.cuts.len(), 1, "expected 1 detected Cut");
+    assert_eq!(sess.cuts[0].title, "Cut 01");
+    assert!((sess.cuts[0].start_sec - 0.5).abs() < 0.05);
+    assert!((sess.cuts[0].end_sec - 18.0).abs() < 0.05);
+    assert!(app.pending_cut_replace.is_none());
+
+    // 3. With Cuts already existing, clicking Detect Cuts prompts for confirmation.
+    let out2 = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let mut texts2 = Vec::new();
+    for s in &out2.shapes {
+        collect_text(&s.shape, &mut texts2);
+    }
+    let detect_rect2 = texts2
+        .iter()
+        .find(|(_, t)| t == "Detect Cuts")
+        .map(|(r, _)| *r)
+        .expect("Detect Cuts button");
+    let prompt_out = click_at(&ctx, &mut app, size, detect_rect2.center());
+    let _ = prompt_out;
+    let prompt_frame = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let mut prompt_texts = Vec::new();
+    for s in &prompt_frame.shapes {
+        collect_text(&s.shape, &mut prompt_texts);
+    }
+    assert!(
+        prompt_texts.iter().any(|(_, t)| t == "Replace 1 Cuts?"),
+        "expected replace confirmation prompt when Cuts already exist"
+    );
+    let cancel_rect = prompt_texts
+        .iter()
+        .find(|(_, t)| t == "Cancel")
+        .map(|(r, _)| *r)
+        .expect("Cancel button");
+    let _ = click_at(&ctx, &mut app, size, cancel_rect.center());
+    assert!(app.pending_cut_replace.is_none());
+    assert_eq!(app.state.session.as_ref().expect("session").cuts.len(), 1);
+
+    // 4. Add native Cue Markers -> "From Cue Markers" appears, prompts when Cuts exist,
+    //    and confirming replaces Cuts with titled Cuts from markers.
+    if let Some(sess) = &mut app.state.session {
+        sess.probe.metadata.cue_markers = vec![
+            CueMarker {
+                cue_id: 1,
+                sample_offset: 48_000,
+                time_seconds: 1.0,
+                label: "Intro".to_owned(),
+            },
+            CueMarker {
+                cue_id: 2,
+                sample_offset: 48_000 * 8,
+                time_seconds: 8.0,
+                label: "Chorus".to_owned(),
+            },
+        ];
+        if let Some(arc_sess) = sess.session.as_mut() {
+            Arc::make_mut(arc_sess).metadata.cue_markers =
+                sess.probe.metadata.cue_markers.clone();
+        }
+    }
+    let cue_frame = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let mut cue_texts = Vec::new();
+    for s in &cue_frame.shapes {
+        collect_text(&s.shape, &mut cue_texts);
+    }
+    let cue_btn_rect = cue_texts
+        .iter()
+        .find(|(_, t)| t == "From Cue Markers")
+        .map(|(r, _)| *r)
+        .expect("expected From Cue Markers button when Session has Cue Markers");
+    let _ = click_at(&ctx, &mut app, size, cue_btn_rect.center());
+    let confirm_frame = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let mut confirm_texts = Vec::new();
+    for s in &confirm_frame.shapes {
+        collect_text(&s.shape, &mut confirm_texts);
+    }
+    let replace_rect = confirm_texts
+        .iter()
+        .find(|(_, t)| t == "Replace")
+        .map(|(r, _)| *r)
+        .expect("expected Replace confirmation button");
+    let _ = click_at(&ctx, &mut app, size, replace_rect.center());
+    let cuts_after_cue = app.state.session.as_ref().expect("session").cuts.clone();
+    assert_eq!(
+        cuts_after_cue,
+        vec![
+            CutDefinition::new("Intro", 1.0, 8.0),
+            CutDefinition::new("Chorus", 8.0, 20.0),
+        ]
+    );
+
+    // 5. Waveform overlay renders Cut labels & clicking a Cut label selects it and loads its loop.
+    let overlay_frame = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let mut overlay_texts = Vec::new();
+    for s in &overlay_frame.shapes {
+        collect_text(&s.shape, &mut overlay_texts);
+    }
+    let intro_overlay_rect = overlay_texts
+        .iter()
+        .find(|(r, t)| t == "Intro" && r.left() < 700.0)
+        .map(|(r, _)| *r)
+        .expect("expected Intro Cut overlay label on waveform");
+    assert!(
+        overlay_texts
+            .iter()
+            .any(|(r, t)| t == "Chorus" && r.left() < 700.0),
+        "expected Chorus Cut overlay label on waveform"
+    );
+    let _ = click_at(&ctx, &mut app, size, intro_overlay_rect.center());
+    assert_eq!(app.state.selected_cut_index, Some(0));
+    let sess_after_click = app.state.session.as_ref().expect("session");
+    assert_eq!(sess_after_click.loop_range, Some((48_000, 48_000 * 8)));
+    assert!(sess_after_click.loop_enabled);
+
+    // 6. Clamping invariant on update_cut_bounds: [0, duration] with end > start.
+    assert_eq!(app.state.update_cut_bounds(0, -5.0, 0.0), Some(0));
+    let clamped = &app.state.session.as_ref().expect("session").cuts[0];
+    assert_eq!(clamped.start_sec, 0.0);
+    assert!(clamped.end_sec > clamped.start_sec);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
