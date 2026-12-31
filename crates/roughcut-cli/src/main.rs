@@ -3,16 +3,17 @@ mod progress;
 use clap::{Parser, ValueEnum};
 use progress::CliProgress;
 use roughcut_core::config::{
-    AutoTrimMode, ConfigStore, ExportFormat, ExportOverrides, MacroOverrides, OutputDirectoryMode,
-    ResolvedTrackConfig, RuntimeOverrides, TrackOverride, WavBitDepth,
+    AutoTrimMode, ConfigStore, CutDefinition, ExportFormat, ExportOverrides, MacroOverrides,
+    OutputDirectoryMode, ResolvedTrackConfig, RuntimeOverrides, TrackOverride, WavBitDepth,
 };
 use roughcut_core::dsp::{
     analyze_session_with_mode, process_session_with_progress, BypassMode, PipelineOptions,
     PipelineOutput, SessionAnalysis,
 };
 use roughcut_core::export::{
-    export_session_owned, parse_timestamp_sec, write_preview_wav_24bit, ExportOptions,
-    ExportRange, ExportReport,
+    export_cuts_streaming_with_analysis, export_session_owned, parse_timestamp_sec,
+    select_cuts_by_query, write_preview_wav_24bit, ExportOptions, ExportRange, ExportReport,
+    MultiCutExportReport,
 };
 use roughcut_core::flavors::create_flavor;
 use roughcut_core::ingest::{
@@ -219,6 +220,14 @@ struct Cli {
     /// End time for single-range export (decimal seconds, MM:SS(.frac), or HH:MM:SS(.frac))
     #[arg(long, value_name = "TIME", allow_hyphen_values = true)]
     end: Option<String>,
+
+    /// Export all enabled [[cuts]] from <session>.roughcut.toml in a single pass
+    #[arg(long)]
+    cuts: bool,
+
+    /// Export a specific Cut by 1-based index or case-insensitive title (repeatable)
+    #[arg(long = "cut", value_name = "INDEX_OR_TITLE")]
+    cut_selectors: Vec<String>,
 }
 
 fn main() -> ExitCode {
@@ -274,10 +283,45 @@ fn main() -> ExitCode {
 }
 
 fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), String> {
+    let has_range_flags = cli.start.is_some() || cli.end.is_some();
+    let has_cut_flags = cli.cuts || !cli.cut_selectors.is_empty();
+    if has_range_flags && has_cut_flags {
+        return Err(
+            "--cuts / --cut cannot be combined with --start / --end".to_owned(),
+        );
+    }
+    if cli.cuts && !cli.cut_selectors.is_empty() {
+        return Err("--cuts cannot be combined with --cut".to_owned());
+    }
+
     let export_range = parse_cli_export_range(cli.start.as_deref(), cli.end.as_deref())?;
 
     let sidecar_path = ConfigStore::sidecar_path_for_source(input_path);
     let existing_sidecar = ConfigStore::load_sidecar(&sidecar_path).map_err(|e| e.to_string())?;
+
+    let selected_cuts: Option<Vec<CutDefinition>> = if has_cut_flags {
+        let all_cuts = existing_sidecar
+            .as_ref()
+            .map(|s| s.cuts.as_slice())
+            .unwrap_or(&[]);
+        if cli.cuts {
+            let enabled: Vec<CutDefinition> =
+                all_cuts.iter().filter(|c| c.enabled).cloned().collect();
+            if enabled.is_empty() {
+                return Err(
+                    "no enabled [[cuts]] found in session sidecar".to_owned(),
+                );
+            }
+            Some(enabled)
+        } else {
+            Some(
+                select_cuts_by_query(all_cuts, &cli.cut_selectors)
+                    .map_err(|e| e.to_string())?,
+            )
+        }
+    } else {
+        None
+    };
 
     let trim_override = if cli.trim_silence {
         Some(true)
@@ -403,14 +447,38 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
     let mut flavor = create_flavor(resolved.flavor_engine);
     let progress_cb = progress.callback();
 
-    let should_export = cli.out.is_some()
+    let should_export = selected_cuts.is_some()
+        || cli.out.is_some()
         || (!cli.inspect && !cli.probe && cli.preview_wav.is_none() && !cli.save_session);
 
     if should_export {
-        let session_name = session.name.clone();
-        let source_path = session.source_path.clone();
         let sample_rate = session.metadata.sample_rate;
         let bypass = bypass_mode_from_cli(cli.bypass);
+
+        if let Some(cuts) = selected_cuts.as_deref() {
+            let engine = resolved.flavor_engine;
+            let mut make_flavor = move || create_flavor(engine);
+            let report = export_cuts_streaming_with_analysis(
+                &session,
+                None,
+                &mut make_flavor,
+                &resolved,
+                cuts,
+                &ExportOptions {
+                    bypass,
+                    date_override: None,
+                    range: None,
+                    progress: progress_cb.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            progress.finish();
+            print_multi_cut_report(&report, sample_rate);
+            return Ok(());
+        }
+
+        let session_name = session.name.clone();
+        let source_path = session.source_path.clone();
         let report = export_session_owned(
             session,
             flavor.as_mut(),
@@ -738,6 +806,42 @@ fn print_export_report(report: &ExportReport, sample_rate: u32) {
             format_timestamp(dur_sec),
             rate_str
         );
+    }
+}
+
+fn print_multi_cut_report(report: &MultiCutExportReport, sample_rate: u32) {
+    println!("Export  : {} ({} cuts)", report.output_dir.display(), report.cuts.len());
+    let total = report.cuts.len();
+    let width = total.to_string().len().max(2);
+    for cut in &report.cuts {
+        println!(
+            "Cut {:0width$}/{total:0width$} : {} ({} - {}, Auto-Cal {:+.1} dB)",
+            cut.track_num,
+            cut.title,
+            format_timestamp(cut.start_sec),
+            format_timestamp(cut.end_sec),
+            cut.auto_calibrate_gain_db,
+        );
+        for art in &cut.artifacts {
+            let dur_sec = art.final_frames as f64 / f64::from(sample_rate.max(1));
+            let size_str = format_byte_size(art.bytes_written);
+            let rate_str = art
+                .bitrate_kbps
+                .map_or_else(String::new, |k| format!(" | {k} kbps"));
+            println!(
+                "  [{:<9}] {:<48} {:>8} | {} LUFS | {} dBTP | {}{}",
+                art.format.id(),
+                art.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("output"),
+                size_str,
+                format_db(art.finalizer.final_lufs),
+                format_db(art.finalizer.final_true_peak_dbtp),
+                format_timestamp(dur_sec),
+                rate_str
+            );
+        }
     }
 }
 
@@ -1798,5 +1902,168 @@ mod tests {
             size_bytes <= 100_000,
             "expected range mp3 <= 0.1 MB (100_000 bytes), got {size_bytes} bytes"
         );
+    }
+
+    #[test]
+    fn cli_multi_cut_export_selection_and_conflicts() {
+        let dir = TempDirGuard::new("cli_multi_cut");
+        let cfg_dir = dir.path().join("cfg");
+        let out_dir = dir.path().join("out");
+        let in_wav = dir.path().join("set.wav");
+
+        let sr = 48_000u32;
+        let total_frames = 8 * sr as usize;
+        let tone: Vec<f32> = (0..total_frames)
+            .map(|i| 0.3 * (2.0 * PI * 330.0 * i as f32 / sr as f32).sin())
+            .collect();
+        write_preview_wav_24bit(&in_wav, &tone, &tone, sr).expect("write set wav");
+
+        let sidecar_path = ConfigStore::sidecar_path_for_source(&in_wav);
+        let sidecar = roughcut_core::config::SessionSidecar {
+            cuts: vec![
+                CutDefinition::new("Opener", 0.5, 2.5),
+                CutDefinition {
+                    title: "Soundcheck".to_owned(),
+                    start_sec: 2.5,
+                    end_sec: 4.5,
+                    enabled: false,
+                    fade_in_ms: None,
+                    fade_out_ms: None,
+                },
+                CutDefinition::new("Closer", 4.5, 7.5),
+            ],
+            ..Default::default()
+        };
+        ConfigStore::save_sidecar(&sidecar_path, &sidecar).expect("save sidecar");
+
+        let store = ConfigStore::resolve(Some(&cfg_dir)).expect("resolve store");
+
+        // Conflict: --cuts with --start/--end rejected before rendering.
+        let conflict1 = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--cuts",
+            "--start",
+            "0",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse conflict 1");
+        assert!(run_session(&store, &in_wav, &conflict1).is_err());
+        assert!(!out_dir.exists());
+
+        // Conflict: --cut with --end rejected before rendering.
+        let conflict2 = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--cut",
+            "1",
+            "--end",
+            "2",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse conflict 2");
+        assert!(run_session(&store, &in_wav, &conflict2).is_err());
+        assert!(!out_dir.exists());
+
+        // Conflict: --cuts with --cut rejected before rendering.
+        let conflict3 = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--cuts",
+            "--cut",
+            "Opener",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse conflict 3");
+        assert!(run_session(&store, &in_wav, &conflict3).is_err());
+        assert!(!out_dir.exists());
+
+        // --cuts exports only enabled Cuts (Opener + Closer), skipping disabled Soundcheck.
+        let cuts_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "mp3-hq",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--cuts",
+            "--max-size",
+            "0.1",
+            "--no-cover",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --cuts");
+        run_session(&store, &in_wav, &cuts_cli).expect("run --cuts");
+
+        let subdirs: Vec<PathBuf> = fs::read_dir(&out_dir)
+            .expect("read out dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(subdirs.len(), 1);
+        let mut names: Vec<String> = fs::read_dir(&subdirs[0])
+            .expect("read cuts subdir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 2, "expected 2 enabled cuts, got {names:?}");
+        assert!(names[0].starts_with("01_Opener_["), "got {}", names[0]);
+        assert!(names[1].starts_with("02_Closer_["), "got {}", names[1]);
+        for name in &names {
+            let sz = fs::metadata(subdirs[0].join(name)).expect("stat mp3").len();
+            assert!(sz <= 100_000, "expected {name} <= 0.1 MB, got {sz} bytes");
+        }
+
+        // Repeatable --cut with 1-based index and case-insensitive title.
+        let sel_out = dir.path().join("sel_out");
+        let sel_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "wav",
+            "--out-dir",
+            sel_out.to_str().unwrap(),
+            "--cut",
+            "1",
+            "--cut",
+            "closer",
+            "--no-cover",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --cut selectors");
+        run_session(&store, &in_wav, &sel_cli).expect("run --cut selectors");
+
+        let sel_subdirs: Vec<PathBuf> = fs::read_dir(&sel_out)
+            .expect("read sel out dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(sel_subdirs.len(), 1);
+        let mut sel_names: Vec<String> = fs::read_dir(&sel_subdirs[0])
+            .expect("read sel subdir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        sel_names.sort();
+        assert_eq!(sel_names.len(), 2);
+        assert!(sel_names[0].starts_with("01_Opener_["));
+        assert!(sel_names[1].starts_with("02_Closer_["));
     }
 }

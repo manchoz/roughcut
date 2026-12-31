@@ -147,6 +147,12 @@ fn encode_and_tag_aac(
     if let Some(album) = &meta.album {
         tag.set_album(album);
     }
+    if let Some((num, total)) = meta.track {
+        tag.set_track(
+            num.min(u32::from(u16::MAX)) as u16,
+            total.min(u32::from(u16::MAX)) as u16,
+        );
+    }
     tag.set_year(&meta.date);
     if let Some(bpm) = meta.bpm {
         let rounded = bpm.round().clamp(1.0, f32::from(u16::MAX)) as u16;
@@ -317,6 +323,7 @@ mod tests {
             title: "AAC Max Size".to_owned(),
             artist: Some("Tester".to_owned()),
             album: Some("Tape".to_owned()),
+            track: None,
             date: "2026-12-03".to_owned(),
             bpm: Some(124.0),
             comment: "Rough/Cut [Tube-60]".to_owned(),

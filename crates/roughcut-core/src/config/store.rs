@@ -186,23 +186,28 @@ impl ConfigStore {
     }
 
     /// Loads and validates an optional session sidecar (`Ok(None)` if not present).
+    ///
+    /// Any `[[cuts]]` entries are canonically sorted by `start_sec` ascending (`end_sec` tie-break).
     pub fn load_sidecar(path: &Path) -> Result<Option<SessionSidecar>, ConfigError> {
         match read_toml_optional::<SessionSidecar>(path)? {
-            Some(sidecar) => {
+            Some(mut sidecar) => {
                 sidecar.validate()?;
+                crate::config::CutDefinition::sort_canonical(&mut sidecar.cuts);
                 Ok(Some(sidecar))
             }
             None => Ok(None),
         }
     }
 
-    /// Validates and persists a session sidecar file.
+    /// Validates and persists a session sidecar file, canonically ordering any `[[cuts]]`.
     pub fn save_sidecar(path: &Path, sidecar: &SessionSidecar) -> Result<(), ConfigError> {
         sidecar.validate()?;
+        let mut to_save = sidecar.clone();
+        crate::config::CutDefinition::sort_canonical(&mut to_save.cuts);
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_dir(parent)?;
         }
-        write_toml_file(path, sidecar)
+        write_toml_file(path, &to_save)
     }
 }
 

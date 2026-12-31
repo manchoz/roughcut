@@ -247,31 +247,57 @@ pub fn apply_raised_cosine_edge_fades(
     sample_rate: u32,
     fade_ms: f32,
 ) {
+    apply_raised_cosine_edge_fades_asymmetric(left, right, sample_rate, fade_ms, fade_ms);
+}
+
+/// Applies independent raised-cosine fade-in and fade-out durations (milliseconds) at buffer edges.
+///
+/// Each fade length is clamped to `len / 2` so very short Cuts never overlap fades or panic.
+pub fn apply_raised_cosine_edge_fades_asymmetric(
+    left: &mut [f32],
+    right: &mut [f32],
+    sample_rate: u32,
+    fade_in_ms: f32,
+    fade_out_ms: f32,
+) {
     let n = left.len().min(right.len());
-    if n == 0 || sample_rate == 0 || !fade_ms.is_finite() || fade_ms <= 0.0 {
+    if n == 0 || sample_rate == 0 {
         return;
     }
-    let requested_fade = (f64::from(fade_ms) * 1e-3 * f64::from(sample_rate)).round() as usize;
-    let fade_len = requested_fade.min(n / 2);
-    if fade_len == 0 {
-        return;
+    let max_fade = n / 2;
+
+    if fade_in_ms.is_finite() && fade_in_ms > 0.0 {
+        let fade_len = ((f64::from(fade_in_ms) * 1e-3 * f64::from(sample_rate)).round() as usize)
+            .min(max_fade);
+        if fade_len == 1 {
+            left[0] = 0.0;
+            right[0] = 0.0;
+        } else if fade_len > 1 {
+            let denom = (fade_len - 1) as f64;
+            for i in 0..fade_len {
+                let phase = PI * i as f64 / denom;
+                let w_in = (0.5 * (1.0 - phase.cos())) as f32;
+                left[i] *= w_in;
+                right[i] *= w_in;
+            }
+        }
     }
-    if fade_len == 1 {
-        left[0] = 0.0;
-        right[0] = 0.0;
-        left[n - 1] = 0.0;
-        right[n - 1] = 0.0;
-        return;
-    }
-    let denom = (fade_len - 1) as f64;
-    let tail_start = n - fade_len;
-    for i in 0..fade_len {
-        let phase = PI * i as f64 / denom;
-        let w_in = (0.5 * (1.0 - phase.cos())) as f32;
-        left[i] *= w_in;
-        right[i] *= w_in;
-        let w_out = (0.5 * (1.0 + phase.cos())) as f32;
-        left[tail_start + i] *= w_out;
-        right[tail_start + i] *= w_out;
+
+    if fade_out_ms.is_finite() && fade_out_ms > 0.0 {
+        let fade_len = ((f64::from(fade_out_ms) * 1e-3 * f64::from(sample_rate)).round() as usize)
+            .min(max_fade);
+        if fade_len == 1 {
+            left[n - 1] = 0.0;
+            right[n - 1] = 0.0;
+        } else if fade_len > 1 {
+            let denom = (fade_len - 1) as f64;
+            let tail_start = n - fade_len;
+            for i in 0..fade_len {
+                let phase = PI * i as f64 / denom;
+                let w_out = (0.5 * (1.0 + phase.cos())) as f32;
+                left[tail_start + i] *= w_out;
+                right[tail_start + i] *= w_out;
+            }
+        }
     }
 }

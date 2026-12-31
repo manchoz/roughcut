@@ -274,11 +274,101 @@ fn setup_flavor_and_sidecar_toml_roundtrip() {
             polarity_invert: None,
             rumble_cut: None,
         }],
+        cuts: Vec::new(),
     };
     sidecar.validate().expect("valid sidecar");
     let sidecar_toml = toml::to_string_pretty(&sidecar).expect("serialize sidecar");
     let sidecar_rt: SessionSidecar = toml::from_str(&sidecar_toml).expect("deserialize sidecar");
     assert_eq!(sidecar, sidecar_rt);
+}
+
+#[test]
+fn sidecar_cuts_roundtrip_canonical_order_and_validation() {
+    let tmp = TempTestDir::new("sidecar_cuts");
+    let sidecar_path = tmp.path().join("jam.roughcut.toml");
+
+    // Existing v1 sidecar without [[cuts]] loads unchanged.
+    std::fs::write(&sidecar_path, "version = 1\nflavor = \"tube-60\"\n")
+        .expect("write legacy sidecar");
+    let legacy = ConfigStore::load_sidecar(&sidecar_path)
+        .expect("load legacy sidecar")
+        .expect("sidecar present");
+    assert_eq!(legacy.version, CONFIG_SCHEMA_VERSION);
+    assert!(legacy.cuts.is_empty());
+
+    // Saving unordered cuts canonically sorts by start_sec asc, tie-break end_sec asc.
+    let sidecar = SessionSidecar {
+        cuts: vec![
+            CutDefinition {
+                title: "Late Song".to_owned(),
+                start_sec: 120.0,
+                end_sec: 180.0,
+                enabled: false,
+                fade_in_ms: Some(25.0),
+                fade_out_ms: Some(0.0),
+            },
+            CutDefinition::new("First Long", 10.0, 60.0),
+            CutDefinition::new("First Short", 10.0, 40.0),
+        ],
+        ..SessionSidecar::default()
+    };
+    ConfigStore::save_sidecar(&sidecar_path, &sidecar).expect("save sidecar with cuts");
+    let loaded = ConfigStore::load_sidecar(&sidecar_path)
+        .expect("load sidecar with cuts")
+        .expect("sidecar present");
+    assert_eq!(loaded.version, CONFIG_SCHEMA_VERSION);
+    let titles: Vec<&str> = loaded.cuts.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(titles, vec!["First Short", "First Long", "Late Song"]);
+    assert!(loaded.cuts[0].enabled);
+    assert!(!loaded.cuts[2].enabled);
+    assert_eq!(loaded.cuts[2].fade_in_ms, Some(25.0));
+    assert_eq!(loaded.cuts[2].fade_out_ms, Some(0.0));
+
+    // Default `enabled = true` when omitted in TOML.
+    let raw_toml = r#"
+version = 1
+
+[[cuts]]
+title = "Opener"
+start_sec = 0.0
+end_sec = 30.5
+"#;
+    std::fs::write(&sidecar_path, raw_toml).expect("write raw cuts toml");
+    let parsed = ConfigStore::load_sidecar(&sidecar_path)
+        .expect("load raw cuts")
+        .expect("present");
+    assert_eq!(parsed.cuts.len(), 1);
+    assert!(parsed.cuts[0].enabled);
+
+    // Invalid cuts are rejected.
+    let invalid_cases = [
+        CutDefinition::new("Equal bounds", 10.0, 10.0),
+        CutDefinition::new("Reversed", 20.0, 10.0),
+        CutDefinition::new("Negative start", -1.0, 5.0),
+        CutDefinition::new("NaN start", f64::NAN, 5.0),
+        CutDefinition::new("Inf end", 0.0, f64::INFINITY),
+        CutDefinition {
+            title: "Neg fade in".to_owned(),
+            start_sec: 0.0,
+            end_sec: 5.0,
+            enabled: true,
+            fade_in_ms: Some(-1.0),
+            fade_out_ms: None,
+        },
+        CutDefinition {
+            title: "NaN fade out".to_owned(),
+            start_sec: 0.0,
+            end_sec: 5.0,
+            enabled: true,
+            fade_in_ms: None,
+            fade_out_ms: Some(f32::NAN),
+        },
+        CutDefinition::new("   ", 0.0, 5.0),
+    ];
+    for bad in invalid_cases {
+        let err = bad.validate().expect_err(&format!("expected error for {bad:?}"));
+        assert!(matches!(err, ConfigError::Validation(_)));
+    }
 }
 
 #[test]
@@ -638,6 +728,7 @@ fn five_tier_precedence_and_track_merging() {
             polarity_invert: Some(true),
             rumble_cut: None,
         }],
+        cuts: Vec::new(),
     };
 
     // Tier 5: CLI / live GUI runtime overrides beat all lower tiers.

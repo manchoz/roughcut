@@ -1482,3 +1482,752 @@ impl MasterBusProcessor {
         self.vu.reset();
     }
 }
+
+struct CutChunk<'a> {
+    start: usize,
+    left: &'a [f32],
+    right: &'a [f32],
+    dry: Option<(&'a [f32], &'a [f32])>,
+    sr: u32,
+    want_dry: bool,
+    want_pre_acc: bool,
+}
+
+struct CutFinalizeCtx<'a> {
+    sr: u32,
+    channel_slots: usize,
+    analysis: &'a SessionAnalysis,
+    per_channel: bool,
+    flavor_params: FlavorParams,
+    options: &'a PipelineOptions,
+    progress: Option<&'a ProgressCallback>,
+}
+
+/// Per-Cut streaming accumulator shared by the RAM and chunk-reader multi-Cut fan-out loops.
+struct CutAccumulator {
+    orig_index: usize,
+    start_frame: usize,
+    end_frame: usize,
+    bus_l: Vec<f32>,
+    bus_r: Vec<f32>,
+    dry_buf: Option<(Vec<f32>, Vec<f32>)>,
+    pre_channel_acc: Option<StereoSumAccumulator>,
+    finished: bool,
+}
+
+impl CutAccumulator {
+    fn new(orig_index: usize, range: FrameRange) -> Self {
+        Self {
+            orig_index,
+            start_frame: range.start_frame,
+            end_frame: range.end_frame,
+            bus_l: Vec::new(),
+            bus_r: Vec::new(),
+            dry_buf: None,
+            pre_channel_acc: None,
+            finished: false,
+        }
+    }
+
+    fn ensure_allocated(&mut self, sr: u32, want_dry: bool, want_pre_acc: bool) {
+        if !self.bus_l.is_empty() || !self.bus_r.is_empty() {
+            return;
+        }
+        let cap = self.end_frame.saturating_sub(self.start_frame);
+        self.bus_l = Vec::with_capacity(cap);
+        self.bus_r = Vec::with_capacity(cap);
+        if want_dry {
+            self.dry_buf = Some((Vec::with_capacity(cap), Vec::with_capacity(cap)));
+        }
+        if want_pre_acc {
+            self.pre_channel_acc = Some(StereoSumAccumulator::new(sr));
+        }
+    }
+
+    fn push_overlap(&mut self, chunk: &CutChunk<'_>) {
+        if self.finished {
+            return;
+        }
+        let chunk_end = chunk.start + chunk.left.len();
+        if chunk_end <= self.start_frame || chunk.start >= self.end_frame {
+            return;
+        }
+        self.ensure_allocated(chunk.sr, chunk.want_dry, chunk.want_pre_acc);
+        let ov_start = chunk.start.max(self.start_frame);
+        let ov_end = chunk_end.min(self.end_frame);
+        let src_start = ov_start - chunk.start;
+        let src_end = ov_end - chunk.start;
+        self.bus_l.extend_from_slice(&chunk.left[src_start..src_end]);
+        self.bus_r.extend_from_slice(&chunk.right[src_start..src_end]);
+        if let Some((cdl, cdr)) = chunk.dry {
+            if let Some((ref mut dl, ref mut dr)) = self.dry_buf {
+                dl.extend_from_slice(&cdl[src_start..src_end]);
+                dr.extend_from_slice(&cdr[src_start..src_end]);
+            }
+            if let Some(ref mut acc) = self.pre_channel_acc {
+                acc.push_chunk(&cdl[src_start..src_end], &cdr[src_start..src_end]);
+            }
+        }
+    }
+
+    fn finalize_if_complete(
+        &mut self,
+        stream_end: usize,
+        force_eof: bool,
+        ctx: &CutFinalizeCtx<'_>,
+        make_flavor: &mut dyn FnMut() -> Box<dyn MasteringFlavor>,
+        on_cut_ready: &mut dyn FnMut(usize, MasterBusRender) -> Result<(), DspError>,
+    ) -> Result<(), DspError> {
+        if self.finished || (!force_eof && stream_end < self.end_frame) {
+            return Ok(());
+        }
+        self.finished = true;
+        let n_frames = self.bus_l.len();
+        if n_frames == 0 {
+            return Err(DspError::EmptyInput);
+        }
+
+        let bus_l = std::mem::take(&mut self.bus_l);
+        let bus_r = std::mem::take(&mut self.bus_r);
+        let mut dry_buf = self.dry_buf.take();
+        let pre_channel_acc = self.pre_channel_acc.take();
+
+        if ctx.options.bypass == BypassMode::Matched && !ctx.per_channel {
+            dry_buf = Some((bus_l.clone(), bus_r.clone()));
+        }
+
+        let sum_metrics = if let Some(acc) = pre_channel_acc {
+            acc.finish(n_frames)
+        } else if let Some((ref dl, ref dr)) = dry_buf {
+            measure_stereo_sum_metrics(dl, dr, ctx.sr)
+        } else {
+            measure_stereo_sum_metrics(&bus_l, &bus_r, ctx.sr)
+        };
+
+        // Run each Cut's bus stage on a fresh flavor instance so overlapping Cuts never
+        // share bus state or reset the streaming per-channel stage mid-pass.
+        let mut bus_flavor = make_flavor();
+        bus_flavor.prepare(ctx.sr, ctx.channel_slots);
+        bus_flavor.reset();
+
+        let rendered = finish_master_bus_render(
+            ctx.sr,
+            n_frames,
+            ctx.analysis.clone(),
+            sum_metrics,
+            bus_l,
+            bus_r,
+            dry_buf,
+            bus_flavor.as_mut(),
+            ctx.flavor_params,
+            ctx.options,
+            ctx.progress,
+        )?;
+        on_cut_ready(self.orig_index, rendered)
+    }
+}
+
+/// Streams borrowed in-memory session tracks in a single forward pass, fanning decoded chunks
+/// across multiple (possibly overlapping) `ranges` and invoking `on_cut_ready` immediately as
+/// the stream passes each Cut's `end_frame`.
+///
+/// Matches [`render_cuts_from_reader_with_progress`] bit-for-bit.
+pub fn render_cuts_streaming_with_progress(
+    session: &MultitrackSession,
+    existing_analysis: Option<&SessionAnalysis>,
+    ranges: &[FrameRange],
+    make_flavor: &mut dyn FnMut() -> Box<dyn MasteringFlavor>,
+    options: &PipelineOptions,
+    progress: Option<&ProgressCallback>,
+    on_cut_ready: &mut dyn FnMut(usize, MasterBusRender) -> Result<(), DspError>,
+) -> Result<SessionAnalysis, DspError> {
+    if ranges.is_empty() {
+        return Err(DspError::EmptyInput);
+    }
+    let (sr, n_frames) = validate_session_for_prepare(session)?;
+    let analysis = if let Some(existing) = existing_analysis {
+        existing.clone()
+    } else {
+        emit_progress(
+            progress,
+            ProgressEvent::indeterminate(
+                ProgressStage::Analysis,
+                format!("{} tracks", session.tracks.len()),
+            ),
+        );
+        analyze_session_with_mode(
+            session,
+            options.auto_gain_target_dbfs,
+            options.tame_crest_threshold_db,
+            options.auto_trim_mode,
+        )
+    };
+
+    let any_solo = session
+        .tracks
+        .iter()
+        .any(|t| options.tracks.get(&t.track_index).is_some_and(|c| c.solo));
+
+    let mut active_stems: Vec<StreamingStem<'_>> = Vec::with_capacity(session.tracks.len());
+    let mut channel_slots = 0usize;
+    for (idx, track) in session.tracks.iter().enumerate() {
+        let cfg = options.tracks.get(&track.track_index);
+        let muted = cfg.is_some_and(|c| c.mute);
+        let soloed = cfg.is_some_and(|c| c.solo);
+        if muted || (any_solo && !soloed) {
+            continue;
+        }
+
+        let stem_analysis = find_stem_analysis(&analysis, idx, track.track_index);
+        let is_silent = stem_analysis.is_none_or(|a| a.is_silent);
+        let user_trim_db = cfg.map_or(0.0, |c| c.trim_db);
+        let pan = cfg.map_or(0.0, |c| c.pan);
+        let polarity_invert = cfg.is_some_and(|c| c.polarity_invert);
+        let rumble_cut = cfg.is_some_and(|c| c.rumble_cut);
+        let tame_active = if is_silent {
+            false
+        } else {
+            let auto_tame = stem_analysis.is_some_and(|a| a.auto_tame_recommended);
+            cfg.and_then(|c| c.tame).unwrap_or(auto_tame)
+        };
+        let applied_trim_db = if is_silent {
+            user_trim_db
+        } else {
+            stem_analysis.map_or(0.0, |a| a.auto_trim_db) + user_trim_db
+        };
+
+        let (gain_l, gain_r) = match &track.audio {
+            StemChannels::Mono(_) => {
+                channel_slots += 1;
+                pan_gains_mono(pan)
+            }
+            StemChannels::Stereo(_) => {
+                channel_slots += 2;
+                balance_gains_stereo(pan)
+            }
+        };
+
+        active_stems.push(StreamingStem {
+            track,
+            cond: ChannelPreconditioner::new(
+                sr,
+                options.subsonic_hpf_hz,
+                applied_trim_db,
+                tame_active,
+                pan,
+                polarity_invert,
+                rumble_cut,
+            ),
+            gain_l,
+            gain_r,
+        });
+    }
+
+    let mut stream_flavor = make_flavor();
+    stream_flavor.prepare(sr, channel_slots);
+    stream_flavor.reset();
+    let flavor_params = FlavorParams {
+        drive: options.macros.drive.clamp(0.0, 1.0),
+        glue: options.macros.glue.clamp(0.0, 1.0),
+    };
+    let per_channel = options.bypass != BypassMode::Raw && stream_flavor.has_per_channel_stage();
+    let want_dry = options.bypass == BypassMode::Matched && per_channel;
+    let want_pre_acc = per_channel && !want_dry && options.bypass != BypassMode::Raw;
+    let flavor_label = stream_flavor.display_name().to_owned();
+
+    let mut clamped_ranges = Vec::with_capacity(ranges.len());
+    for (idx, r) in ranges.iter().enumerate() {
+        let start = r.start_frame.min(n_frames);
+        let end = r.end_frame.min(n_frames);
+        if end <= start {
+            return Err(DspError::EmptyInput);
+        }
+        clamped_ranges.push((
+            idx,
+            FrameRange {
+                preroll_start_frame: r.preroll_start_frame.min(start),
+                start_frame: start,
+                end_frame: end,
+            },
+        ));
+    }
+
+    let first_preroll = clamped_ranges
+        .iter()
+        .map(|(_, r)| r.preroll_start_frame)
+        .min()
+        .unwrap_or(0);
+    let first_start = clamped_ranges
+        .iter()
+        .map(|(_, r)| r.start_frame)
+        .min()
+        .unwrap_or(0);
+    let max_end = clamped_ranges
+        .iter()
+        .map(|(_, r)| r.end_frame)
+        .max()
+        .unwrap_or(0);
+    let span_frames = max_end.saturating_sub(first_start).max(1);
+
+    let mut accs: Vec<CutAccumulator> = clamped_ranges
+        .into_iter()
+        .map(|(orig_idx, r)| CutAccumulator::new(orig_idx, r))
+        .collect();
+
+    emit_progress(
+        progress,
+        ProgressEvent::determinate(ProgressStage::MasterBus, 0.0, flavor_label.clone()),
+    );
+
+    // Pre-roll settling from `first_preroll` up to `first_start`.
+    let mut pos = first_preroll;
+    while pos < first_start {
+        let end = (pos + STREAM_CHUNK_FRAMES).min(first_start);
+        let mut slot = 0usize;
+        for stem in &mut active_stems {
+            let trk_idx = stem.track.track_index;
+            match &stem.track.audio {
+                StemChannels::Mono(src) => {
+                    let s_end = end.min(src.len());
+                    for &raw in &src[pos.min(s_end)..s_end] {
+                        let y = stem.cond.process_mono_sample(raw);
+                        if per_channel {
+                            let _ = stream_flavor.process_channel_sample(
+                                slot,
+                                trk_idx,
+                                0,
+                                y,
+                                flavor_params,
+                            );
+                        }
+                    }
+                    slot += 1;
+                }
+                StemChannels::Stereo([src_l, src_r]) => {
+                    let s_end = end.min(src_l.len().min(src_r.len()));
+                    for i in pos.min(s_end)..s_end {
+                        let (yl, yr) = stem.cond.process_stereo_sample(src_l[i], src_r[i]);
+                        if per_channel {
+                            let _ = stream_flavor.process_channel_sample(
+                                slot,
+                                trk_idx,
+                                0,
+                                yl,
+                                flavor_params,
+                            );
+                            let _ = stream_flavor.process_channel_sample(
+                                slot + 1,
+                                trk_idx,
+                                1,
+                                yr,
+                                flavor_params,
+                            );
+                        }
+                    }
+                    slot += 2;
+                }
+            }
+        }
+        pos = end;
+    }
+
+    let mut chunk_l = vec![0.0_f32; STREAM_CHUNK_FRAMES];
+    let mut chunk_r = vec![0.0_f32; STREAM_CHUNK_FRAMES];
+    let mut chunk_dry_l = if per_channel {
+        vec![0.0_f32; STREAM_CHUNK_FRAMES]
+    } else {
+        Vec::new()
+    };
+    let mut chunk_dry_r = if per_channel {
+        vec![0.0_f32; STREAM_CHUNK_FRAMES]
+    } else {
+        Vec::new()
+    };
+
+    while pos < max_end {
+        let end = (pos + STREAM_CHUNK_FRAMES).min(max_end);
+        let len = end - pos;
+        chunk_l[..len].fill(0.0);
+        chunk_r[..len].fill(0.0);
+        if per_channel {
+            chunk_dry_l[..len].fill(0.0);
+            chunk_dry_r[..len].fill(0.0);
+        }
+
+        let mut slot = 0usize;
+        for stem in &mut active_stems {
+            let trk_idx = stem.track.track_index;
+            let gl = stem.gain_l;
+            let gr = stem.gain_r;
+            match &stem.track.audio {
+                StemChannels::Mono(src) => {
+                    let s_end = end.min(src.len());
+                    for (local, &raw) in src[pos.min(s_end)..s_end].iter().enumerate() {
+                        let y = stem.cond.process_mono_sample(raw);
+                        if per_channel {
+                            chunk_dry_l[local] += y * gl;
+                            chunk_dry_r[local] += y * gr;
+                            let wet = stream_flavor.process_channel_sample(
+                                slot,
+                                trk_idx,
+                                0,
+                                y,
+                                flavor_params,
+                            );
+                            chunk_l[local] += wet * gl;
+                            chunk_r[local] += wet * gr;
+                        } else {
+                            chunk_l[local] += y * gl;
+                            chunk_r[local] += y * gr;
+                        }
+                    }
+                    slot += 1;
+                }
+                StemChannels::Stereo([src_l, src_r]) => {
+                    let s_end = end.min(src_l.len().min(src_r.len()));
+                    for i in pos.min(s_end)..s_end {
+                        let local = i - pos;
+                        let (yl, yr) = stem.cond.process_stereo_sample(src_l[i], src_r[i]);
+                        if per_channel {
+                            chunk_dry_l[local] += yl * gl;
+                            chunk_dry_r[local] += yr * gr;
+                            let wl = stream_flavor.process_channel_sample(
+                                slot,
+                                trk_idx,
+                                0,
+                                yl,
+                                flavor_params,
+                            );
+                            let wr = stream_flavor.process_channel_sample(
+                                slot + 1,
+                                trk_idx,
+                                1,
+                                yr,
+                                flavor_params,
+                            );
+                            chunk_l[local] += wl * gl;
+                            chunk_r[local] += wr * gr;
+                        } else {
+                            chunk_l[local] += yl * gl;
+                            chunk_r[local] += yr * gr;
+                        }
+                    }
+                    slot += 2;
+                }
+            }
+        }
+
+        let cut_chunk = CutChunk {
+            start: pos,
+            left: &chunk_l[..len],
+            right: &chunk_r[..len],
+            dry: per_channel.then(|| (&chunk_dry_l[..len], &chunk_dry_r[..len])),
+            sr,
+            want_dry,
+            want_pre_acc,
+        };
+        let fctx = CutFinalizeCtx {
+            sr,
+            channel_slots,
+            analysis: &analysis,
+            per_channel,
+            flavor_params,
+            options,
+            progress,
+        };
+        for acc in &mut accs {
+            acc.push_overlap(&cut_chunk);
+            acc.finalize_if_complete(end, false, &fctx, make_flavor, on_cut_ready)?;
+        }
+
+        pos = end;
+        let frac = (pos.saturating_sub(first_start) as f32 / span_frames as f32).clamp(0.0, 1.0);
+        emit_progress(
+            progress,
+            ProgressEvent::determinate(ProgressStage::MasterBus, frac, flavor_label.clone()),
+        );
+    }
+
+    let fctx = CutFinalizeCtx {
+        sr,
+        channel_slots,
+        analysis: &analysis,
+        per_channel,
+        flavor_params,
+        options,
+        progress,
+    };
+    for acc in &mut accs {
+        acc.finalize_if_complete(pos, true, &fctx, make_flavor, on_cut_ready)?;
+    }
+
+    Ok(analysis)
+}
+
+/// Streams multitrack stems from `reader` in a single forward pass, seeking/skipping to
+/// `max(0, first_cut.start - 0.5s)`, fanning chunks across multiple (possibly overlapping)
+/// `ranges`, finalizing/releasing each Cut immediately upon passing its `end_frame`, and
+/// stopping at `max(cut.end)`.
+///
+/// Matches [`render_cuts_streaming_with_progress`] bit-for-bit.
+pub fn render_cuts_from_reader_with_progress(
+    reader: &mut dyn MultitrackChunkReader,
+    analysis: &SessionAnalysis,
+    ranges: &[FrameRange],
+    make_flavor: &mut dyn FnMut() -> Box<dyn MasteringFlavor>,
+    options: &PipelineOptions,
+    progress: Option<&ProgressCallback>,
+    on_cut_ready: &mut dyn FnMut(usize, MasterBusRender) -> Result<(), DspError>,
+) -> Result<(), DspError> {
+    if ranges.is_empty() {
+        return Err(DspError::EmptyInput);
+    }
+    let probe = reader.probe().clone();
+    let sr = probe.metadata.sample_rate;
+    if sr == 0 {
+        return Err(DspError::InvalidSampleRate(0));
+    }
+    let known_frames = probe.metadata.num_frames;
+
+    let (mut active_stems, channel_slots) = build_active_reader_stems(
+        &probe,
+        analysis,
+        &options.tracks,
+        sr,
+        options.subsonic_hpf_hz,
+        false,
+    );
+
+    let mut stream_flavor = make_flavor();
+    stream_flavor.prepare(sr, channel_slots);
+    stream_flavor.reset();
+    let flavor_params = FlavorParams {
+        drive: options.macros.drive.clamp(0.0, 1.0),
+        glue: options.macros.glue.clamp(0.0, 1.0),
+    };
+    let per_channel = options.bypass != BypassMode::Raw && stream_flavor.has_per_channel_stage();
+    let want_dry = options.bypass == BypassMode::Matched && per_channel;
+    let want_pre_acc = per_channel && !want_dry && options.bypass != BypassMode::Raw;
+    let flavor_label = stream_flavor.display_name().to_owned();
+
+    let mut clamped_ranges = Vec::with_capacity(ranges.len());
+    for (idx, r) in ranges.iter().enumerate() {
+        let start = if known_frames > 0 {
+            r.start_frame.min(known_frames)
+        } else {
+            r.start_frame
+        };
+        let end = if known_frames > 0 {
+            r.end_frame.min(known_frames)
+        } else {
+            r.end_frame
+        };
+        if end <= start {
+            return Err(DspError::EmptyInput);
+        }
+        clamped_ranges.push((
+            idx,
+            FrameRange {
+                preroll_start_frame: r.preroll_start_frame.min(start),
+                start_frame: start,
+                end_frame: end,
+            },
+        ));
+    }
+
+    let first_preroll = clamped_ranges
+        .iter()
+        .map(|(_, r)| r.preroll_start_frame)
+        .min()
+        .unwrap_or(0);
+    let first_start = clamped_ranges
+        .iter()
+        .map(|(_, r)| r.start_frame)
+        .min()
+        .unwrap_or(0);
+    let max_end = clamped_ranges
+        .iter()
+        .map(|(_, r)| r.end_frame)
+        .max()
+        .unwrap_or(0);
+    let span_frames = max_end.saturating_sub(first_start).max(1);
+
+    let mut accs: Vec<CutAccumulator> = clamped_ranges
+        .into_iter()
+        .map(|(orig_idx, r)| CutAccumulator::new(orig_idx, r))
+        .collect();
+
+    // Empty active stems produce stereo silence for every Cut.
+    if active_stems.is_empty() {
+        for acc in &mut accs {
+            let n_frames = acc.end_frame.saturating_sub(acc.start_frame);
+            if n_frames == 0 {
+                return Err(DspError::EmptyInput);
+            }
+            let bus_l = vec![0.0_f32; n_frames];
+            let bus_r = vec![0.0_f32; n_frames];
+            let dry_buf = (options.bypass == BypassMode::Matched && per_channel)
+                .then(|| (vec![0.0_f32; n_frames], vec![0.0_f32; n_frames]));
+            let sum_metrics = measure_stereo_sum_metrics(&bus_l, &bus_r, sr);
+            let mut bus_flavor = make_flavor();
+            bus_flavor.prepare(sr, channel_slots);
+            bus_flavor.reset();
+            let rendered = finish_master_bus_render(
+                sr,
+                n_frames,
+                analysis.clone(),
+                sum_metrics,
+                bus_l,
+                bus_r,
+                dry_buf,
+                bus_flavor.as_mut(),
+                flavor_params,
+                options,
+                progress,
+            )?;
+            on_cut_ready(acc.orig_index, rendered)?;
+        }
+        return Ok(());
+    }
+
+    reader
+        .seek_frame(first_preroll)
+        .map_err(|e| DspError::LoudnessMeter(format!("stream rewind failed: {e}")))?;
+
+    emit_progress(
+        progress,
+        ProgressEvent::determinate(ProgressStage::MasterBus, 0.0, flavor_label.clone()),
+    );
+
+    // Pre-roll settling up to `first_start`.
+    let mut pos = reader.current_frame();
+    if pos < first_start {
+        let mut discard_l = vec![0.0_f32; STREAM_CHUNK_FRAMES.min(first_start - pos)];
+        let mut discard_r = vec![0.0_f32; STREAM_CHUNK_FRAMES.min(first_start - pos)];
+        while pos < first_start {
+            let want = STREAM_CHUNK_FRAMES.min(first_start - pos);
+            let Some(chunk) = reader
+                .read_chunk(want)
+                .map_err(|e| DspError::LoudnessMeter(format!("stream read failed: {e}")))?
+            else {
+                break;
+            };
+            let len = chunk.num_frames.min(first_start - pos);
+            if len == 0 {
+                continue;
+            }
+            discard_l[..len].fill(0.0);
+            discard_r[..len].fill(0.0);
+            mix_reader_chunk_into_stereo(
+                &chunk,
+                len,
+                &mut active_stems,
+                (options.bypass != BypassMode::Raw).then_some((
+                    stream_flavor.as_mut(),
+                    per_channel,
+                    flavor_params,
+                )),
+                &mut discard_l[..len],
+                &mut discard_r[..len],
+                None,
+            );
+            pos += len;
+        }
+    }
+
+    let mut chunk_l = vec![0.0_f32; STREAM_CHUNK_FRAMES];
+    let mut chunk_r = vec![0.0_f32; STREAM_CHUNK_FRAMES];
+    let mut chunk_dry_l = if per_channel {
+        vec![0.0_f32; STREAM_CHUNK_FRAMES]
+    } else {
+        Vec::new()
+    };
+    let mut chunk_dry_r = if per_channel {
+        vec![0.0_f32; STREAM_CHUNK_FRAMES]
+    } else {
+        Vec::new()
+    };
+
+    while pos < max_end {
+        let want = STREAM_CHUNK_FRAMES.min(max_end - pos);
+        let Some(chunk) = reader
+            .read_chunk(want)
+            .map_err(|e| DspError::LoudnessMeter(format!("stream read failed: {e}")))?
+        else {
+            break;
+        };
+        let len = chunk.num_frames.min(max_end - pos);
+        if len == 0 {
+            continue;
+        }
+        chunk_l[..len].fill(0.0);
+        chunk_r[..len].fill(0.0);
+        let dry_mut = if per_channel {
+            chunk_dry_l[..len].fill(0.0);
+            chunk_dry_r[..len].fill(0.0);
+            Some((&mut chunk_dry_l[..len], &mut chunk_dry_r[..len]))
+        } else {
+            None
+        };
+
+        mix_reader_chunk_into_stereo(
+            &chunk,
+            len,
+            &mut active_stems,
+            (options.bypass != BypassMode::Raw).then_some((
+                stream_flavor.as_mut(),
+                per_channel,
+                flavor_params,
+            )),
+            &mut chunk_l[..len],
+            &mut chunk_r[..len],
+            dry_mut,
+        );
+
+        let end = pos + len;
+        let cut_chunk = CutChunk {
+            start: pos,
+            left: &chunk_l[..len],
+            right: &chunk_r[..len],
+            dry: per_channel.then(|| (&chunk_dry_l[..len], &chunk_dry_r[..len])),
+            sr,
+            want_dry,
+            want_pre_acc,
+        };
+        let fctx = CutFinalizeCtx {
+            sr,
+            channel_slots,
+            analysis,
+            per_channel,
+            flavor_params,
+            options,
+            progress,
+        };
+        for acc in &mut accs {
+            acc.push_overlap(&cut_chunk);
+            acc.finalize_if_complete(end, false, &fctx, make_flavor, on_cut_ready)?;
+        }
+
+        pos = end;
+        let frac = (pos.saturating_sub(first_start) as f32 / span_frames as f32).clamp(0.0, 1.0);
+        emit_progress(
+            progress,
+            ProgressEvent::determinate(ProgressStage::MasterBus, frac, flavor_label.clone()),
+        );
+    }
+
+    let fctx = CutFinalizeCtx {
+        sr,
+        channel_slots,
+        analysis,
+        per_channel,
+        flavor_params,
+        options,
+        progress,
+    };
+    for acc in &mut accs {
+        acc.finalize_if_complete(pos, true, &fctx, make_flavor, on_cut_ready)?;
+    }
+
+    Ok(())
+}

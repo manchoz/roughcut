@@ -1031,6 +1031,100 @@ impl MetadataOverrides {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Named `[start_sec, end_sec]` Cut persisted in `<session>.roughcut.toml` under `[[cuts]]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CutDefinition {
+    pub title: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_in_ms: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_out_ms: Option<f32>,
+}
+
+impl CutDefinition {
+    /// Creates an enabled [`CutDefinition`] with default edge fades.
+    #[must_use]
+    pub fn new(title: impl Into<String>, start_sec: f64, end_sec: f64) -> Self {
+        Self {
+            title: title.into(),
+            start_sec,
+            end_sec,
+            enabled: true,
+            fade_in_ms: None,
+            fade_out_ms: None,
+        }
+    }
+
+    /// Validates timestamps and optional fade durations for a single Cut.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.title.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "cut title cannot be empty".to_owned(),
+            ));
+        }
+        if !self.start_sec.is_finite() || self.start_sec < 0.0 {
+            return Err(ConfigError::Validation(format!(
+                "cut '{}' has invalid start_sec '{}': must be finite and >= 0",
+                self.title, self.start_sec
+            )));
+        }
+        if !self.end_sec.is_finite() || self.end_sec < 0.0 {
+            return Err(ConfigError::Validation(format!(
+                "cut '{}' has invalid end_sec '{}': must be finite and >= 0",
+                self.title, self.end_sec
+            )));
+        }
+        if self.end_sec <= self.start_sec {
+            return Err(ConfigError::Validation(format!(
+                "cut '{}' has end_sec ({:.3}s) <= start_sec ({:.3}s)",
+                self.title, self.end_sec, self.start_sec
+            )));
+        }
+        if let Some(fade_in_ms) = self.fade_in_ms {
+            if !fade_in_ms.is_finite() || fade_in_ms < 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "cut '{}' has invalid fade_in_ms '{fade_in_ms}': must be finite and >= 0",
+                    self.title
+                )));
+            }
+        }
+        if let Some(fade_out_ms) = self.fade_out_ms {
+            if !fade_out_ms.is_finite() || fade_out_ms < 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "cut '{}' has invalid fade_out_ms '{fade_out_ms}': must be finite and >= 0",
+                    self.title
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Canonically orders Cuts by `start_sec` ascending, tie-breaking by `end_sec` ascending.
+    pub fn sort_canonical(cuts: &mut [Self]) {
+        cuts.sort_by(|a, b| {
+            a.start_sec
+                .total_cmp(&b.start_sec)
+                .then_with(|| a.end_sec.total_cmp(&b.end_sec))
+        });
+    }
+}
+
+/// Validates a slice of [`CutDefinition`] entries.
+pub fn validate_cuts(cuts: &[CutDefinition]) -> Result<(), ConfigError> {
+    for cut in cuts {
+        cut.validate()?;
+    }
+    Ok(())
+}
+
 /// Per-session overrides stored in `<session>.roughcut.toml` (`docs/SPECS.md` §5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1047,6 +1141,8 @@ pub struct SessionSidecar {
     pub export: ExportOverrides,
     pub metadata: MetadataOverrides,
     pub tracks: Vec<TrackOverride>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<CutDefinition>,
 }
 
 impl Default for SessionSidecar {
@@ -1064,6 +1160,7 @@ impl Default for SessionSidecar {
             export: ExportOverrides::default(),
             metadata: MetadataOverrides::default(),
             tracks: Vec::new(),
+            cuts: Vec::new(),
         }
     }
 }
@@ -1090,7 +1187,16 @@ impl SessionSidecar {
         )?;
         self.export.validate()?;
         self.metadata.validate()?;
-        validate_tracks(&self.tracks)
+        validate_tracks(&self.tracks)?;
+        validate_cuts(&self.cuts)
+    }
+
+    /// Returns a canonically ordered copy of `self.cuts` (`start_sec` asc, tie-break `end_sec` asc).
+    #[must_use]
+    pub fn canonical_cuts(&self) -> Vec<CutDefinition> {
+        let mut cuts = self.cuts.clone();
+        CutDefinition::sort_canonical(&mut cuts);
+        cuts
     }
 }
 

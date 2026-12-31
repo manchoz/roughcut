@@ -1544,3 +1544,164 @@ fn single_range_applies_15ms_edge_fades_and_skips_trim_silence() {
         samples[last_idx]
     );
 }
+
+#[test]
+fn multi_cut_streaming_matches_ram_bit_for_bit_overlapping_and_tags() {
+    let dir = TempDirGuard::new("multi_cut_e2e");
+    let sr = 48_000u32;
+    let total_frames = 10 * sr as usize;
+
+    // 0..3.5s: quiet acoustic-like tone, 3.5..7.5s: loud tone, 7.5..10s: silence.
+    let mut left = vec![0.0_f32; total_frames];
+    for (i, sample) in left.iter_mut().enumerate() {
+        let t = i as f32 / sr as f32;
+        if t < 3.5 {
+            *sample = 0.05 * (2.0 * PI * 220.0 * t).sin();
+        } else if t < 7.5 {
+            *sample = 0.50 * (2.0 * PI * 440.0 * t).sin();
+        }
+    }
+    let session = std::sync::Arc::new(MultitrackSession {
+        source_path: dir.path().join("rehearsal.wav"),
+        source_kind: SourceKind::WavFile,
+        name: "rehearsal".to_owned(),
+        metadata: make_range_test_metadata(sr, total_frames),
+        tracks: vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 2),
+            name: "mix".to_owned(),
+            audio: StemChannels::Stereo([left.clone(), left]),
+            is_silent: false,
+        }],
+    });
+
+    // Two overlapping Cuts (1.5..3.5 quiet, 3.0..6.0 overlap+loud), intentionally unordered.
+    let cuts = vec![
+        crate::config::CutDefinition {
+            title: "Loud: Jam".to_owned(),
+            start_sec: 3.0,
+            end_sec: 6.0,
+            enabled: true,
+            fade_in_ms: Some(20.0),
+            fade_out_ms: Some(25.0),
+        },
+        crate::config::CutDefinition::new("Quiet Song", 1.5, 3.5),
+    ];
+
+    let analysis = crate::dsp::analyze_session_with_mode(
+        &session,
+        -18.0,
+        14.0,
+        crate::config::AutoTrimMode::Linked,
+    );
+
+    let mut cfg_ram = make_range_test_cfg(
+        dir.path(),
+        dir.path().join("ram_out"),
+        vec![ExportFormat::Wav, ExportFormat::Flac],
+        Some(true),
+    );
+    cfg_ram.metadata.title = Some("Basement Session".to_owned());
+    cfg_ram.metadata.album = None;
+
+    let mut cfg_stream = cfg_ram.clone();
+    cfg_stream.export.output_dir = Some(dir.path().join("stream_out"));
+
+    let opts = ExportOptions {
+        bypass: BypassMode::Off,
+        date_override: Some("2026-12-31".to_owned()),
+        range: None,
+        progress: None,
+    };
+
+    let engine = cfg_ram.flavor_engine;
+    let mut make_flavor = move || create_flavor(engine);
+
+    let ram_report = crate::export::export_cuts_streaming_with_analysis(
+        &session,
+        Some(&analysis),
+        &mut make_flavor,
+        &cfg_ram,
+        &cuts,
+        &opts,
+    )
+    .expect("RAM multi-cut export");
+
+    let mut reader = TrackingChunkReader::new(std::sync::Arc::clone(&session), true);
+    let stream_report = crate::export::export_cuts_from_reader_with_analysis(
+        &mut reader,
+        &analysis,
+        &mut make_flavor,
+        &cfg_stream,
+        &cuts,
+        &opts,
+    )
+    .expect("streaming multi-cut export");
+
+    // Streaming reader sought to max(0, 1.5 - 0.5) = 1.0s and stopped at max(cut.end) = 6.0s.
+    assert_eq!(reader.seek_calls, vec![sr as usize]);
+    assert!(
+        reader.max_frame_read <= (6.0 * sr as f64) as usize,
+        "reader must stop at max(cut.end), read up to {}",
+        reader.max_frame_read
+    );
+
+    assert_eq!(
+        ram_report.output_dir,
+        dir.path().join("ram_out").join("2026-12-31_rehearsal")
+    );
+    assert_eq!(ram_report.cuts.len(), 2);
+    assert_eq!(stream_report.cuts.len(), 2);
+
+    // Canonical order: Quiet Song (01) before Loud: Jam (02).
+    assert_eq!(ram_report.cuts[0].track_num, 1);
+    assert_eq!(ram_report.cuts[0].title, "Quiet Song");
+    assert_eq!(ram_report.cuts[1].track_num, 2);
+    assert_eq!(ram_report.cuts[1].title, "Loud: Jam");
+
+    // Independent per-Cut Auto-Calibrate: quiet Cut receives substantially more positive gain than loud Cut.
+    assert!(
+        ram_report.cuts[0].auto_calibrate_gain_db > ram_report.cuts[1].auto_calibrate_gain_db + 6.0,
+        "expected quiet Cut auto-cal ({:+.1} dB) >> loud Cut auto-cal ({:+.1} dB)",
+        ram_report.cuts[0].auto_calibrate_gain_db,
+        ram_report.cuts[1].auto_calibrate_gain_db
+    );
+
+    // WAV artifacts match bit-for-bit between RAM and streaming paths, and skip silence trimming.
+    for (rc, sc) in ram_report.cuts.iter().zip(stream_report.cuts.iter()) {
+        let r_wav = rc.artifacts.iter().find(|a| a.format == ExportFormat::Wav).unwrap();
+        let s_wav = sc.artifacts.iter().find(|a| a.format == ExportFormat::Wav).unwrap();
+        assert_eq!(r_wav.trimmed_leading_frames, 0);
+        assert_eq!(s_wav.trimmed_leading_frames, 0);
+        let r_bytes = std::fs::read(&r_wav.path).expect("read ram wav");
+        let s_bytes = std::fs::read(&s_wav.path).expect("read stream wav");
+        assert_eq!(r_bytes, s_bytes, "RAM and streaming WAV must match bit-for-bit");
+    }
+
+    let cut1_flac = ram_report.cuts[0]
+        .artifacts
+        .iter()
+        .find(|a| a.format == ExportFormat::Flac)
+        .unwrap();
+    let cut2_flac = ram_report.cuts[1]
+        .artifacts
+        .iter()
+        .find(|a| a.format == ExportFormat::Flac)
+        .unwrap();
+    let name1 = cut1_flac.path.file_name().unwrap().to_string_lossy();
+    let name2 = cut2_flac.path.file_name().unwrap().to_string_lossy();
+    assert!(name1.starts_with("01_Quiet Song_["), "unexpected filename: {name1}");
+    assert!(name2.starts_with("02_Loud- Jam_["), "unexpected filename: {name2}");
+    assert!(name1.ends_with("LUFS.flac"), "unexpected filename: {name1}");
+
+    let flac_bytes = std::fs::read(&cut1_flac.path).expect("read flac");
+    let flac_str = String::from_utf8_lossy(&flac_bytes);
+    assert!(flac_str.contains("TITLE=Quiet Song"), "missing TITLE tag");
+    assert!(flac_str.contains("ALBUM=Basement Session"), "missing ALBUM fallback tag");
+    assert!(flac_str.contains("TRACKNUMBER=01/02"), "missing TRACKNUMBER=01/02 tag");
+
+    let flac_bytes2 = std::fs::read(&cut2_flac.path).expect("read flac 2");
+    let flac_str2 = String::from_utf8_lossy(&flac_bytes2);
+    assert!(flac_str2.contains("TITLE=Loud: Jam"), "missing TITLE tag on cut 2");
+    assert!(flac_str2.contains("TRACKNUMBER=02/02"), "missing TRACKNUMBER=02/02 tag");
+}

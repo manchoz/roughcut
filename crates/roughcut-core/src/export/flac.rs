@@ -125,6 +125,12 @@ fn build_vorbis_comment_payload(meta: &ExportMetadata) -> Vec<u8> {
     if let Some(album) = &meta.album {
         entries.push(format!("ALBUM={album}"));
     }
+    if let Some((num, total)) = meta.track {
+        entries.push(format!(
+            "TRACKNUMBER={}",
+            crate::export::metadata::format_track_tag(num, total)
+        ));
+    }
     entries.push(format!("DATE={}", meta.date));
     if let Some(bpm) = meta.bpm {
         entries.push(format!("BPM={:.1}", bpm));

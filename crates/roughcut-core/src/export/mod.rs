@@ -6,6 +6,7 @@
 
 pub mod aac;
 pub mod cover;
+pub mod cuts;
 pub mod flac;
 pub mod metadata;
 pub mod mp3;
@@ -44,12 +45,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub use cover::render_cover_png;
+pub use cuts::{
+    export_cuts_from_reader_with_analysis, export_cuts_streaming_with_analysis, resolve_cuts,
+    select_cuts_by_query, CutExportReport, MultiCutExportReport, ResolvedCut,
+};
 pub use metadata::{build_export_metadata, build_output_filename, sanitize_filename_component, ExportMetadata};
 pub use mp3::compute_max_size_bitrate_kbps;
 pub use quantize::quantize_stereo_24bit_tpdf;
 pub use range::{
-    apply_raised_cosine_edge_fades, format_range_tag, parse_timestamp_sec, ExportRange,
-    ResolvedRange, RANGE_EDGE_FADE_MS, RANGE_PREROLL_SEC,
+    apply_raised_cosine_edge_fades, apply_raised_cosine_edge_fades_asymmetric, format_range_tag,
+    parse_timestamp_sec, ExportRange, ResolvedRange, RANGE_EDGE_FADE_MS, RANGE_PREROLL_SEC,
 };
 pub use silence::{trim_silence_stereo, TrimmedStereo};
 

@@ -93,6 +93,12 @@ pub fn write_mp3(
     if let Some(album) = &meta.album {
         tag.set_album(album);
     }
+    if let Some((num, total)) = meta.track {
+        tag.add_frame(Frame::text(
+            "TRCK",
+            crate::export::metadata::format_track_tag(num, total),
+        ));
+    }
     if let Ok(ts) = meta.date.parse::<Timestamp>() {
         tag.set_date_recorded(ts);
     } else {
@@ -347,6 +353,7 @@ mod tests {
             title: "Xing Header Check".to_owned(),
             artist: Some("Tester".to_owned()),
             album: Some("Tape".to_owned()),
+            track: None,
             date: "2026-12-03".to_owned(),
             bpm: Some(120.0),
             comment: "Rough/Cut [Tube-60]".to_owned(),

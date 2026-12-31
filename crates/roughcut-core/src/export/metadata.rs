@@ -49,6 +49,7 @@ pub struct ExportMetadata {
     pub title: String,
     pub artist: Option<String>,
     pub album: Option<String>,
+    pub track: Option<(u32, u32)>,
     pub date: String,
     pub bpm: Option<f32>,
     pub comment: String,
@@ -56,6 +57,20 @@ pub struct ExportMetadata {
     pub flavor_label: String,
     pub macros: MacroSettings,
     pub target_lufs: f32,
+}
+
+/// Formats a 1-based track number and total with at least 2-digit zero-padding (e.g. `01/05`).
+#[must_use]
+pub fn format_track_tag(track_num: u32, total_tracks: u32) -> String {
+    let width = total_tracks.to_string().len().max(2);
+    format!("{track_num:0width$}/{total_tracks:0width$}")
+}
+
+/// Formats a zero-padded 1-based track prefix with at least 2 digits (e.g. `01`).
+#[must_use]
+pub fn format_track_index(track_num: u32, total_tracks: u32) -> String {
+    let width = total_tracks.to_string().len().max(2);
+    format!("{track_num:0width$}")
 }
 
 /// Builds [`ExportMetadata`] from session metadata and the resolved 5-tier configuration.
@@ -140,6 +155,7 @@ pub(super) fn metadata_for_label(
             .album
             .clone()
             .filter(|s| !s.trim().is_empty()),
+        track: None,
         date,
         bpm,
         comment,
@@ -228,6 +244,38 @@ pub(super) fn filename_for_label_with_range(
     };
     format!(
         "{date}_{clean_session}{range_segment}_[{tag}]{lufs_suffix}{mp3_suffix}.{}",
+        format.extension()
+    )
+}
+
+/// Formats `<NN>_<SanitizedCutTitle>_[<FLAVOR>]_<LUFS>LUFS[_hq|_chat|_light].<ext>` for multi-Cut export.
+pub(super) fn filename_for_cut(
+    track_num: u32,
+    total_tracks: u32,
+    cut_title: &str,
+    label: ExportLabel,
+    format: ExportFormat,
+    disambiguate_mp3: bool,
+) -> String {
+    let nn = format_track_index(track_num, total_tracks);
+    let clean_title = sanitize_filename_component(cut_title);
+    let tag = match label {
+        ExportLabel::Flavor(engine, _) => engine.filename_tag(),
+        _ => label.display_name(),
+    };
+    let lufs_suffix = label.lufs_label("").map(|s| format!("_{s}")).unwrap_or_default();
+    let mp3_suffix = if disambiguate_mp3 {
+        match format {
+            ExportFormat::Mp3Hq => "_hq",
+            ExportFormat::Mp3Chat => "_chat",
+            ExportFormat::Mp3Light => "_light",
+            _ => "",
+        }
+    } else {
+        ""
+    };
+    format!(
+        "{nn}_{clean_title}_[{tag}]{lufs_suffix}{mp3_suffix}.{}",
         format.extension()
     )
 }

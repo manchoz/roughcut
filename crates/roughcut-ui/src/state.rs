@@ -678,6 +678,12 @@ impl AppState {
         let tracks = sess.tracks.iter().map(track_ui_to_override).collect();
 
         let macros = self.macros.clamped();
+        let existing_cuts = ConfigStore::load_sidecar(&sess.sidecar_path)
+            .ok()
+            .flatten()
+            .map(|s| s.cuts)
+            .unwrap_or_default();
+
         let sidecar = SessionSidecar {
             version: roughcut_core::config::CONFIG_SCHEMA_VERSION,
             setup: self.active_setup.clone(),
@@ -712,6 +718,7 @@ impl AppState {
             },
             metadata: sess.sidecar_metadata.clone(),
             tracks,
+            cuts: existing_cuts,
         };
 
         ConfigStore::save_sidecar(&sess.sidecar_path, &sidecar).map_err(|e| e.to_string())?;
