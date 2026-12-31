@@ -297,6 +297,21 @@ fn collect_unique_formats(config: &ResolvedConfig) -> Result<Vec<ExportFormat>, 
     Ok(formats)
 }
 
+fn resolve_session_range(
+    session: &MultitrackSession,
+    range: Option<ExportRange>,
+) -> Result<Option<ResolvedRange>, ExportError> {
+    let total_frames = session
+        .tracks
+        .iter()
+        .map(|t| t.audio.len())
+        .max()
+        .unwrap_or(session.metadata.num_frames);
+    range
+        .map(|r| r.resolve(session.metadata.sample_rate, total_frames))
+        .transpose()
+}
+
 /// Runs Pass 1 (reusing `existing_analysis` if provided) + streaming Pass 2 + multi-format export for `session`.
 pub fn export_session_with_analysis(
     session: &MultitrackSession,
@@ -306,16 +321,7 @@ pub fn export_session_with_analysis(
     options: &ExportOptions,
 ) -> Result<ExportReport, ExportError> {
     let _ = collect_unique_formats(config)?;
-    let total_frames = session
-        .tracks
-        .iter()
-        .map(|t| t.audio.len())
-        .max()
-        .unwrap_or(session.metadata.num_frames);
-    let resolved_range = options
-        .range
-        .map(|r| r.resolve(session.metadata.sample_rate, total_frames))
-        .transpose()?;
+    let resolved_range = resolve_session_range(session, options.range)?;
     let mut pipeline_opts =
         PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
     pipeline_opts.bypass = options.bypass;
@@ -391,17 +397,8 @@ pub fn export_session_owned(
     options: &ExportOptions,
 ) -> Result<ExportReport, ExportError> {
     let _ = collect_unique_formats(config)?;
-    let total_frames = session
-        .tracks
-        .iter()
-        .map(|t| t.audio.len())
-        .max()
-        .unwrap_or(session.metadata.num_frames);
     let sr = session.metadata.sample_rate;
-    let resolved_range = options
-        .range
-        .map(|r| r.resolve(sr, total_frames))
-        .transpose()?;
+    let resolved_range = resolve_session_range(&session, options.range)?;
     let ctx = ExportSessionContext::from_session(&session);
     let mut pipeline_opts =
         PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
@@ -436,6 +433,12 @@ pub fn export_prepared_session(
     config: &ResolvedConfig,
     options: &ExportOptions,
 ) -> Result<ExportReport, ExportError> {
+    if options.range.is_some() {
+        return Err(ExportError::InvalidInput(
+            "range export is not supported by export_prepared_session; use export_session or export_stream_with_analysis"
+                .to_owned(),
+        ));
+    }
     let _ = collect_unique_formats(config)?;
     let mut pipeline_opts =
         PipelineOptions::from_resolved_config(config, config.export.lossless_true_peak_dbtp);
@@ -457,6 +460,7 @@ fn finish_export_from_bus(
     let formats = collect_unique_formats(config)?;
     let progress = options.progress.as_ref();
     let is_explicit_range = resolved_range.is_some();
+    let trim_for = |fmt: ExportFormat| !is_explicit_range && config.export.should_trim_silence(fmt);
 
     // 1. Group targets by `(trim_silence, ceiling_bits)` to avoid redundant LUFS & limiter passes.
     // Silence trimming is always skipped for explicit ranges; 15 ms edge fades are applied instead.
@@ -466,11 +470,7 @@ fn finish_export_from_bus(
     );
     let mut trim_groups: BTreeMap<bool, Vec<i32>> = BTreeMap::new();
     for &fmt in &formats {
-        let trim = if is_explicit_range {
-            false
-        } else {
-            config.export.should_trim_silence(fmt)
-        };
+        let trim = trim_for(fmt);
         let ceiling_key = (config.export.true_peak_ceiling_for(fmt) * 100.0).round() as i32;
         let list = trim_groups.entry(trim).or_default();
         if !list.contains(&ceiling_key) {
@@ -577,11 +577,7 @@ fn finish_export_from_bus(
                 progress,
                 ProgressEvent::indeterminate(ProgressStage::CoverArt, "500x500 PNG"),
             );
-            let trim = if is_explicit_range {
-                false
-            } else {
-                config.export.should_trim_silence(fmt)
-            };
+            let trim = trim_for(fmt);
             let ceiling_key = (config.export.true_peak_ceiling_for(fmt) * 100.0).round() as i32;
             let master = &limited_masters[&(trim, ceiling_key)];
             Some(Arc::from(cover::cover_for_label(
@@ -612,11 +608,7 @@ fn finish_export_from_bus(
     let jobs: Vec<(ExportFormat, PathBuf, Arc<LimitedMaster>)> = formats
         .iter()
         .map(|&fmt| {
-            let trim = if is_explicit_range {
-                false
-            } else {
-                config.export.should_trim_silence(fmt)
-            };
+            let trim = trim_for(fmt);
             let ceiling_key = (config.export.true_peak_ceiling_for(fmt) * 100.0).round() as i32;
             let master = Arc::clone(&limited_masters[&(trim, ceiling_key)]);
             let filename = metadata::filename_for_label_with_range(

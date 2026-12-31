@@ -1668,6 +1668,26 @@ mod tests {
         assert!(run_session(&store, &in_wav, &bad_oob).is_err());
         assert!(!out_dir.exists(), "invalid range must not create output directory");
 
+        // Invalid range: non-finite / unparseable timestamps fail fast.
+        for bad_start in ["NaN", "inf", "abc"] {
+            let bad_cli = Cli::try_parse_from([
+                "roughcut",
+                "--config-dir",
+                cfg_dir.to_str().unwrap(),
+                "--out",
+                "wav",
+                "--start",
+                bad_start,
+                "--no-progress",
+                in_wav.to_str().unwrap(),
+            ])
+            .expect("parse invalid start");
+            assert!(
+                run_session(&store, &in_wav, &bad_cli).is_err(),
+                "expected error for --start {bad_start}"
+            );
+        }
+
         // Valid range with MM:SS(.frac) and omitted --start defaulting to 0.
         let ok_cli = Cli::try_parse_from([
             "roughcut",
@@ -1700,6 +1720,35 @@ mod tests {
         let exported = load_session(out_dir.join(&entries[0]), &IngestOptions::default())
             .expect("reload exported wav");
         assert_eq!(exported.metadata.num_frames, (1.5 * sr as f64) as usize);
+
+        // Valid range with HH:MM:SS.frac and omitted --end defaulting to EOF.
+        let eof_out_dir = dir.path().join("out_eof");
+        let eof_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "wav",
+            "--out-dir",
+            eof_out_dir.to_str().unwrap(),
+            "--start",
+            "00:00:01.5",
+            "--no-progress",
+            "--no-cover",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse HH:MM:SS.frac range");
+        run_session(&store, &in_wav, &eof_cli).expect("run EOF range export");
+        let eof_entries: Vec<String> = fs::read_dir(&eof_out_dir)
+            .expect("read eof out dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(eof_entries.len(), 1);
+        assert!(eof_entries[0].contains("_00m01s-00m03s_["));
+        let eof_exported = load_session(eof_out_dir.join(&eof_entries[0]), &IngestOptions::default())
+            .expect("reload eof exported wav");
+        assert_eq!(eof_exported.metadata.num_frames, (1.5 * sr as f64) as usize);
     }
 
     #[test]

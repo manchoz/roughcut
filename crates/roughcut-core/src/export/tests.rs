@@ -1177,7 +1177,21 @@ impl crate::ingest::MultitrackChunkReader for TrackingChunkReader {
 
     fn seek_frame(&mut self, target_frame: usize) -> Result<(), crate::ingest::IngestError> {
         self.seek_calls.push(target_frame);
-        self.inner.seek_frame(target_frame)
+        if self.direct_seek {
+            self.inner.seek_frame(target_frame)
+        } else {
+            // Simulate a sequential-only reader by rewinding to 0 and forward-skipping in chunks.
+            self.inner.seek_frame(0)?;
+            let mut pos = 0usize;
+            while pos < target_frame {
+                let want = 16_384.min(target_frame - pos);
+                let Some(chunk) = self.inner.read_chunk(want)? else {
+                    break;
+                };
+                pos += chunk.num_frames;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1524,8 +1538,9 @@ fn single_range_applies_15ms_edge_fades_and_skips_trim_silence() {
         samples[1]
     );
     assert!(
-        samples[last_idx].abs() < 2_000,
-        "last sample must be faded close to zero, got {}",
+        samples[last_idx].abs() <= 2 && samples[last_idx - 1].abs() <= 2,
+        "last stereo frame must be faded to zero (within 24-bit TPDF dither), got ({}, {})",
+        samples[last_idx - 1],
         samples[last_idx]
     );
 }

@@ -251,19 +251,26 @@ pub fn apply_raised_cosine_edge_fades(
     if n == 0 || sample_rate == 0 || !fade_ms.is_finite() || fade_ms <= 0.0 {
         return;
     }
-    let requested_fade =
-        (f64::from(fade_ms.max(0.0)) * 1e-3 * f64::from(sample_rate)).round() as usize;
+    let requested_fade = (f64::from(fade_ms) * 1e-3 * f64::from(sample_rate)).round() as usize;
     let fade_len = requested_fade.min(n / 2);
     if fade_len == 0 {
         return;
     }
-    let denom = fade_len as f64;
+    if fade_len == 1 {
+        left[0] = 0.0;
+        right[0] = 0.0;
+        left[n - 1] = 0.0;
+        right[n - 1] = 0.0;
+        return;
+    }
+    let denom = (fade_len - 1) as f64;
     let tail_start = n - fade_len;
     for i in 0..fade_len {
-        let w_in = (0.5 * (1.0 - (PI * i as f64 / denom).cos())) as f32;
+        let phase = PI * i as f64 / denom;
+        let w_in = (0.5 * (1.0 - phase.cos())) as f32;
         left[i] *= w_in;
         right[i] *= w_in;
-        let w_out = (0.5 * (1.0 + (PI * i as f64 / denom).cos())) as f32;
+        let w_out = (0.5 * (1.0 + phase.cos())) as f32;
         left[tail_start + i] *= w_out;
         right[tail_start + i] *= w_out;
     }
