@@ -1563,9 +1563,15 @@ fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
     assert_eq!(sess.loop_range, Some((48_000 * 10, 48_000 * 16)));
     assert!(sess.loop_enabled);
 
-    // Select Cuts scope, then toggle one off, then both off -> clamps back to Full.
+    // Select Cuts scope, clearing the loop must keep Cuts scope active, then toggle one off, then both off -> clamps back to Full.
     assert!(app.state.set_export_scope(ExportScope::Cuts));
     assert_eq!(app.state.effective_export_scope(), ExportScope::Cuts);
+    app.clear_loop();
+    assert_eq!(
+        app.state.effective_export_scope(),
+        ExportScope::Cuts,
+        "clearing [A, B] loop must not clobber active Cuts export scope"
+    );
     assert!(app.state.set_cut_enabled(0, false));
     assert_eq!(app.state.enabled_cuts_count(), 1);
     assert_eq!(app.state.effective_export_scope(), ExportScope::Cuts);
