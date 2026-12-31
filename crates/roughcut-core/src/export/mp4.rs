@@ -248,6 +248,7 @@ pub(crate) fn write_mp4(
     let attempts = encoder_fallback_chain();
     let mut last_err = String::new();
     let mut encoded_ok = false;
+    let is_size_capped = params.max_size_mb.is_some();
 
     for &(vcodec, acodec) in attempts {
         let job = FfmpegMp4Job {
@@ -257,6 +258,7 @@ pub(crate) fn write_mp4(
             renderer: &renderer,
             fps: params.video_cfg.fps.as_u32(),
             budget,
+            is_size_capped,
             vcodec,
             acodec,
         };
@@ -294,20 +296,23 @@ pub(crate) fn write_mp4(
 }
 
 fn encoder_fallback_chain() -> &'static [(&'static str, &'static str)] {
+    // Prefer libx264 first: hardware CBR/ABR encoders smear sharp 2D text & dark UI lines
+    // at low-to-medium bitrates and undershoot --max-size budgets with -bf 0.
     #[cfg(target_os = "macos")]
     {
         &[
+            ("libx264", "aac_at"),
+            ("libx264", "aac"),
             ("h264_videotoolbox", "aac_at"),
             ("h264_videotoolbox", "aac"),
-            ("libx264", "aac"),
             ("libopenh264", "aac"),
         ]
     }
     #[cfg(target_os = "windows")]
     {
         &[
-            ("h264_mf", "aac"),
             ("libx264", "aac"),
+            ("h264_mf", "aac"),
             ("libopenh264", "aac"),
         ]
     }
@@ -356,6 +361,7 @@ struct FfmpegMp4Job<'a> {
     renderer: &'a VideoRenderer,
     fps: u32,
     budget: VideoBitrateBudget,
+    is_size_capped: bool,
     vcodec: &'a str,
     acodec: &'a str,
 }
@@ -391,21 +397,48 @@ fn run_ffmpeg_mp4_pipe(job: &FfmpegMp4Job<'_>) -> Result<(), String> {
         "-map".to_owned(),
         "1:a:0".to_owned(),
         "-vf".to_owned(),
-        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p".to_owned(),
+        "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p"
+            .to_owned(),
         "-pix_fmt".to_owned(),
         "yuv420p".to_owned(),
         "-c:v".to_owned(),
         job.vcodec.to_owned(),
-        "-b:v".to_owned(),
-        format!("{}k", job.budget.video_kbps),
-        "-maxrate".to_owned(),
-        format!("{}k", job.budget.maxrate_kbps),
-        "-bufsize".to_owned(),
-        format!("{}k", job.budget.bufsize_kbps),
     ];
 
     if job.vcodec == "libx264" {
         args.extend(["-preset".to_owned(), "fast".to_owned()]);
+        if job.is_size_capped {
+            args.extend([
+                "-b:v".to_owned(),
+                format!("{}k", job.budget.video_kbps),
+                "-maxrate".to_owned(),
+                format!("{}k", job.budget.maxrate_kbps),
+                "-bufsize".to_owned(),
+                format!("{}k", job.budget.bufsize_kbps),
+            ]);
+        } else {
+            args.extend([
+                "-crf".to_owned(),
+                "18".to_owned(),
+                "-maxrate".to_owned(),
+                format!("{}k", job.budget.maxrate_kbps),
+                "-bufsize".to_owned(),
+                format!("{}k", job.budget.bufsize_kbps),
+            ]);
+        }
+        args.extend([
+            "-x264-params".to_owned(),
+            "colorprim=bt709:transfer=bt709:colormatrix=bt709".to_owned(),
+        ]);
+    } else {
+        args.extend([
+            "-b:v".to_owned(),
+            format!("{}k", job.budget.video_kbps),
+            "-maxrate".to_owned(),
+            format!("{}k", job.budget.maxrate_kbps),
+            "-bufsize".to_owned(),
+            format!("{}k", job.budget.bufsize_kbps),
+        ]);
     }
 
     args.extend([
