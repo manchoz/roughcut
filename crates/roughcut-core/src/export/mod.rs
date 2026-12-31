@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 pub use cover::render_cover_png;
+pub use aac::find_ffmpeg_executable;
 pub use cuts::{
     export_cuts_from_reader_with_analysis, export_cuts_streaming_with_analysis, resolve_cuts,
     select_cuts_by_query, CutExportReport, MultiCutExportReport, ResolvedCut,

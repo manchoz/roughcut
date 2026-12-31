@@ -881,18 +881,7 @@ fn apply_export_overrides_to_sidecar(dst: &mut ExportOverrides, src: &ExportOver
     if src.embed_cover_art.is_some() {
         dst.embed_cover_art = src.embed_cover_art;
     }
-    if src.video.aspect.is_some() {
-        dst.video.aspect = src.video.aspect;
-    }
-    if src.video.style.is_some() {
-        dst.video.style = src.video.style;
-    }
-    if src.video.fps.is_some() {
-        dst.video.fps = src.video.fps;
-    }
-    if src.video.allow_long_video.is_some() {
-        dst.video.allow_long_video = src.video.allow_long_video;
-    }
+    dst.video.merge(&src.video);
 }
 
 struct ExportSessionSummary<'a> {
@@ -1403,6 +1392,7 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roughcut_core::export::find_ffmpeg_executable;
     use std::f32::consts::PI;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2479,26 +2469,12 @@ mod tests {
         assert!(names[1].starts_with("02_Cut 02_["), "got {}", names[1]);
     }
 
-    fn ffmpeg_available() -> bool {
-        let bin = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-        if let Some(paths) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&paths) {
-                if dir.join(bin).is_file() {
-                    return true;
-                }
-            }
-        }
-        #[cfg(unix)]
-        for candidate in [
-            "/opt/homebrew/bin/ffmpeg",
-            "/usr/local/bin/ffmpeg",
-            "/usr/bin/ffmpeg",
-        ] {
-            if Path::new(candidate).is_file() {
-                return true;
-            }
-        }
-        false
+    fn list_dir_paths(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect()
     }
 
     #[test]
@@ -2686,18 +2662,15 @@ allow_long_video = false
     }
 
     #[test]
-    fn cli_mp4_and_wav_mp4_export_range_cuts_and_max_size() {
-        let dir = TempDirGuard::new("mp4_export_cli");
+    fn cli_mp4_single_range_respects_max_size() {
+        let dir = TempDirGuard::new("mp4_single_range");
         let cfg_dir = dir.path().join("cfg");
+        let out_dir = dir.path().join("out_mp4");
         let in_wav = dir.path().join("take.wav");
         let sr = 48_000u32;
         write_test_stereo_wav(&in_wav, sr, (3 * sr) as usize);
 
         let store = ConfigStore::resolve(Some(&cfg_dir)).expect("resolve store");
-        let has_ffmpeg = ffmpeg_available();
-
-        // 1. Single-range --out mp4 with --max-size and explicit video flags.
-        let out_mp4_dir = dir.path().join("out_mp4");
         let cli = Cli::try_parse_from([
             "roughcut",
             "--config-dir",
@@ -2705,7 +2678,7 @@ allow_long_video = false
             "--out",
             "mp4",
             "--out-dir",
-            out_mp4_dir.to_str().unwrap(),
+            out_dir.to_str().unwrap(),
             "--video-aspect",
             "1:1",
             "--video-style",
@@ -2724,25 +2697,33 @@ allow_long_video = false
         ])
         .expect("parse --out mp4 range");
         let res = run_session(&store, &in_wav, &cli);
-        if !has_ffmpeg {
+        if find_ffmpeg_executable().is_none() {
             let err = res.expect_err("missing ffmpeg must fail cleanly");
             assert!(err.contains("ffmpeg"), "got: {err}");
             assert!(err.contains("install ffmpeg"), "got: {err}");
             return;
         }
         res.expect("run --out mp4 range");
-        let mp4_files: Vec<PathBuf> = fs::read_dir(&out_mp4_dir)
-            .expect("read out_mp4_dir")
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .collect();
+        let mp4_files = list_dir_paths(&out_dir);
         assert_eq!(mp4_files.len(), 1);
         assert_eq!(mp4_files[0].extension().and_then(|e| e.to_str()), Some("mp4"));
         let mp4_size = fs::metadata(&mp4_files[0]).expect("stat mp4").len();
         assert!(mp4_size > 0 && mp4_size <= 2_000_000, "size={mp4_size}");
+    }
 
-        // 2. Combined --out wav,mp4 with --start/--end.
-        let out_combo_dir = dir.path().join("out_combo");
+    #[test]
+    fn cli_wav_mp4_combined_range_export() {
+        if find_ffmpeg_executable().is_none() {
+            return;
+        }
+        let dir = TempDirGuard::new("mp4_wav_combo");
+        let cfg_dir = dir.path().join("cfg");
+        let out_dir = dir.path().join("out_combo");
+        let in_wav = dir.path().join("take.wav");
+        let sr = 48_000u32;
+        write_test_stereo_wav(&in_wav, sr, (3 * sr) as usize);
+
+        let store = ConfigStore::resolve(Some(&cfg_dir)).expect("resolve store");
         let combo_cli = Cli::try_parse_from([
             "roughcut",
             "--config-dir",
@@ -2750,7 +2731,7 @@ allow_long_video = false
             "--out",
             "wav,mp4",
             "--out-dir",
-            out_combo_dir.to_str().unwrap(),
+            out_dir.to_str().unwrap(),
             "--video-aspect",
             "16:9",
             "--video-style",
@@ -2767,15 +2748,26 @@ allow_long_video = false
         ])
         .expect("parse --out wav,mp4");
         run_session(&store, &in_wav, &combo_cli).expect("run --out wav,mp4");
-        let mut exts: Vec<String> = fs::read_dir(&out_combo_dir)
-            .expect("read out_combo_dir")
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.path().extension().map(|s| s.to_string_lossy().into_owned()))
+        let mut exts: Vec<String> = list_dir_paths(&out_dir)
+            .into_iter()
+            .filter_map(|p| p.extension().map(|s| s.to_string_lossy().into_owned()))
             .collect();
         exts.sort();
         assert_eq!(exts, vec!["mp4", "wav"]);
+    }
 
-        // 3. --cuts with --out mp4.
+    #[test]
+    fn cli_cuts_export_mp4() {
+        if find_ffmpeg_executable().is_none() {
+            return;
+        }
+        let dir = TempDirGuard::new("mp4_cuts");
+        let cfg_dir = dir.path().join("cfg");
+        let out_dir = dir.path().join("out_cuts");
+        let in_wav = dir.path().join("take.wav");
+        let sr = 48_000u32;
+        write_test_stereo_wav(&in_wav, sr, (3 * sr) as usize);
+
         let sidecar_path = ConfigStore::sidecar_path_for_source(&in_wav);
         let sidecar = roughcut_core::config::SessionSidecar {
             cuts: vec![CutDefinition::new("Snippet", 0.2, 1.2)],
@@ -2783,7 +2775,7 @@ allow_long_video = false
         };
         ConfigStore::save_sidecar(&sidecar_path, &sidecar).expect("save sidecar");
 
-        let out_cuts_dir = dir.path().join("out_cuts");
+        let store = ConfigStore::resolve(Some(&cfg_dir)).expect("resolve store");
         let cuts_cli = Cli::try_parse_from([
             "roughcut",
             "--config-dir",
@@ -2792,7 +2784,7 @@ allow_long_video = false
             "--out",
             "mp4",
             "--out-dir",
-            out_cuts_dir.to_str().unwrap(),
+            out_dir.to_str().unwrap(),
             "--video-fps",
             "24",
             "--no-cover",
@@ -2801,17 +2793,9 @@ allow_long_video = false
         ])
         .expect("parse --cuts --out mp4");
         run_session(&store, &in_wav, &cuts_cli).expect("run --cuts --out mp4");
-        let subdirs: Vec<PathBuf> = fs::read_dir(&out_cuts_dir)
-            .expect("read out_cuts_dir")
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .collect();
+        let subdirs = list_dir_paths(&out_dir);
         assert_eq!(subdirs.len(), 1);
-        let cut_files: Vec<PathBuf> = fs::read_dir(&subdirs[0])
-            .expect("read cuts subdir")
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .collect();
+        let cut_files = list_dir_paths(&subdirs[0]);
         assert_eq!(cut_files.len(), 1);
         assert_eq!(cut_files[0].extension().and_then(|e| e.to_str()), Some("mp4"));
     }

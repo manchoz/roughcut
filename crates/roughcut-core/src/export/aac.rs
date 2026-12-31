@@ -248,7 +248,7 @@ fn run_ffmpeg_aac_pipe(
 
 /// Searches `PATH` and common Unix install locations for `ffmpeg`.
 #[must_use]
-pub(crate) fn find_ffmpeg_executable() -> Option<PathBuf> {
+pub fn find_ffmpeg_executable() -> Option<PathBuf> {
     let exe_name = if cfg!(windows) {
         "ffmpeg.exe"
     } else {

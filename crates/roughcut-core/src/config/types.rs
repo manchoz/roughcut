@@ -625,6 +625,24 @@ pub struct VideoExportOverrides {
     pub allow_long_video: Option<bool>,
 }
 
+impl VideoExportOverrides {
+    /// Copies non-`None` fields from `other` into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        if other.aspect.is_some() {
+            self.aspect = other.aspect;
+        }
+        if other.style.is_some() {
+            self.style = other.style;
+        }
+        if other.fps.is_some() {
+            self.fps = other.fps;
+        }
+        if other.allow_long_video.is_some() {
+            self.allow_long_video = other.allow_long_video;
+        }
+    }
+}
+
 impl VideoExportConfig {
     /// Applies non-`None` fields from `overrides`.
     pub fn apply_overrides(&mut self, overrides: &VideoExportOverrides) {
