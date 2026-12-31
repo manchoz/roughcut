@@ -387,9 +387,8 @@ fn finish_cut_from_bus(
         ProgressEvent::indeterminate(
             ProgressStage::Finalize,
             format!(
-                "{} {}",
-                metadata::format_track_index(cut.track_num, cut.total_tracks),
-                cut.title
+                "Cut {}/{} — {}",
+                cut.track_num, cut.total_tracks, cut.title
             ),
         ),
     );
@@ -553,9 +552,8 @@ fn finish_cut_from_bus(
                     ProgressStage::Encode,
                     done as f32 / total_targets as f32,
                     format!(
-                        "{} {done}/{total_targets} ({})",
-                        metadata::format_track_index(cut.track_num, cut.total_tracks),
-                        fmt.id()
+                        "Cut {}/{} — Encoding…",
+                        cut.track_num, cut.total_tracks
                     ),
                 ),
             );

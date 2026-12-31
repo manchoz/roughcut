@@ -1,8 +1,8 @@
 //! UI session, track, export, and profile state management.
 
 use roughcut_core::config::{
-    ConfigStore, ExportConfig, ExportFormat, ExportOverrides, FlavorEngine, FlavorProfile,
-    GlobalConfig, MacroOverrides, MacroSettings, MetadataOverrides, ResolvedConfig,
+    ConfigStore, CutDefinition, ExportConfig, ExportFormat, ExportOverrides, FlavorEngine,
+    FlavorProfile, GlobalConfig, MacroOverrides, MacroSettings, MetadataOverrides, ResolvedConfig,
     ResolvedMetadataConfig, ResolvedTrackConfig, SessionSidecar, SetupProfile, TrackOverride,
     UiMode,
 };
@@ -46,6 +46,7 @@ pub enum ExportScope {
     #[default]
     Full,
     Loop,
+    Cuts,
 }
 
 /// Export workflow phase displayed in the bottom-bar render cluster.
@@ -82,6 +83,7 @@ pub struct LoadedSessionState {
     pub sidecar_path: PathBuf,
     pub has_sidecar: bool,
     pub sidecar_metadata: MetadataOverrides,
+    pub cuts: Vec<CutDefinition>,
     pub raw_waveform: WaveformOverview,
     pub processed_waveform: Option<WaveformOverview>,
     pub processed_waveform_ready_bins: usize,
@@ -168,6 +170,7 @@ pub struct AppState {
     // UI chrome state
     pub ui_mode: UiMode,
     pub stems_drawer_open: bool,
+    pub cuts_drawer_open: bool,
     pub rta_open: bool,
     pub session: Option<LoadedSessionState>,
     pub loading_path: Option<PathBuf>,
@@ -211,6 +214,7 @@ impl AppState {
             export_scope: ExportScope::Full,
             ui_mode: global_config.ui.mode,
             stems_drawer_open: global_config.ui.stems_drawer_open,
+            cuts_drawer_open: false,
             rta_open: global_config.ui.rta_open,
             available_setups: Vec::new(),
             available_flavors: Vec::new(),
@@ -331,6 +335,7 @@ impl AppState {
             sidecar_path,
             has_sidecar,
             sidecar_metadata,
+            cuts: Vec::new(),
             raw_waveform,
             processed_waveform: None,
             processed_waveform_ready_bins: 0,
@@ -361,21 +366,140 @@ impl AppState {
         Some((start_frame as f64 / sr, end_frame as f64 / sr))
     }
 
-    /// Returns the active export scope, falling back to `Full` if no loop range is set.
+    /// Replaces the loaded session's Cuts list in canonical chronological order.
+    pub fn set_session_cuts(&mut self, mut cuts: Vec<CutDefinition>) {
+        CutDefinition::sort_canonical(&mut cuts);
+        if let Some(sess) = &mut self.session {
+            sess.cuts = cuts;
+        }
+        self.sync_export_scope_validity();
+    }
+
+    /// Number of currently enabled Cuts in the loaded session.
     #[must_use]
-    pub fn effective_export_scope(&self) -> ExportScope {
-        if self.export_scope == ExportScope::Loop && self.valid_loop_range_secs().is_some() {
-            ExportScope::Loop
-        } else {
-            ExportScope::Full
+    pub fn enabled_cuts_count(&self) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, |s| s.cuts.iter().filter(|c| c.enabled).count())
+    }
+
+    /// Clones all currently enabled Cuts in canonical order.
+    #[must_use]
+    pub fn enabled_cuts(&self) -> Vec<CutDefinition> {
+        let Some(sess) = &self.session else {
+            return Vec::new();
+        };
+        let mut cuts: Vec<CutDefinition> =
+            sess.cuts.iter().filter(|c| c.enabled).cloned().collect();
+        CutDefinition::sort_canonical(&mut cuts);
+        cuts
+    }
+
+    /// Promotes the active `[A, B]` loop range into a new enabled Cut in canonical order.
+    /// Returns the index of the newly inserted Cut, or `None` if no valid loop range exists.
+    pub fn add_cut_from_loop(&mut self) -> Option<usize> {
+        let (start_sec, end_sec) = self.valid_loop_range_secs()?;
+        let sess = self.session.as_mut()?;
+        let next_num = sess.cuts.len() + 1;
+        let title = format!("Cut {next_num}");
+        let new_cut = CutDefinition::new(title.clone(), start_sec, end_sec);
+        sess.cuts.push(new_cut);
+        CutDefinition::sort_canonical(&mut sess.cuts);
+        sess.cuts
+            .iter()
+            .position(|c| (c.start_sec - start_sec).abs() < 1e-9 && (c.end_sec - end_sec).abs() < 1e-9 && c.title == title)
+    }
+
+    /// Toggles or sets the `enabled` flag for the Cut at `index`.
+    pub fn set_cut_enabled(&mut self, index: usize, enabled: bool) -> bool {
+        let Some(sess) = &mut self.session else {
+            return false;
+        };
+        let Some(cut) = sess.cuts.get_mut(index) else {
+            return false;
+        };
+        if cut.enabled == enabled {
+            return false;
+        }
+        cut.enabled = enabled;
+        self.sync_export_scope_validity();
+        true
+    }
+
+    /// Renames the Cut at `index` if the index exists.
+    pub fn rename_cut(&mut self, index: usize, title: String) -> bool {
+        let Some(sess) = &mut self.session else {
+            return false;
+        };
+        let Some(cut) = sess.cuts.get_mut(index) else {
+            return false;
+        };
+        if cut.title == title {
+            return false;
+        }
+        cut.title = title;
+        true
+    }
+
+    /// Deletes the Cut at `index`. Returns `true` if a Cut was removed.
+    pub fn delete_cut(&mut self, index: usize) -> bool {
+        let Some(sess) = &mut self.session else {
+            return false;
+        };
+        if index >= sess.cuts.len() {
+            return false;
+        }
+        sess.cuts.remove(index);
+        self.sync_export_scope_validity();
+        true
+    }
+
+    /// Loads the Cut at `index` into the player `[A, B]` loop range, enables looping, and
+    /// returns the loop range `(start_frame, end_frame)`.
+    pub fn audition_cut(&mut self, index: usize) -> Option<(usize, usize)> {
+        let sess = self.session.as_mut()?;
+        let cut = sess.cuts.get(index)?;
+        let sr = f64::from(sess.sample_rate());
+        let total = sess.total_frames();
+        if total == 0 {
+            return None;
+        }
+        let start_frame = ((cut.start_sec.max(0.0) * sr).round() as usize).min(total.saturating_sub(1));
+        let end_frame = ((cut.end_sec.max(0.0) * sr).round() as usize)
+            .max(start_frame + 1)
+            .min(total);
+        if end_frame <= start_frame {
+            return None;
+        }
+        sess.loop_range = Some((start_frame, end_frame));
+        sess.loop_enabled = true;
+        Some((start_frame, end_frame))
+    }
+
+    fn sync_export_scope_validity(&mut self) {
+        if (self.export_scope == ExportScope::Cuts && self.enabled_cuts_count() == 0)
+            || (self.export_scope == ExportScope::Loop && self.valid_loop_range_secs().is_none())
+        {
+            self.export_scope = ExportScope::Full;
         }
     }
 
-    /// Sets the export scope, clamping `Loop` to `Full` when no valid loop range exists.
+    /// Returns the active export scope, falling back to `Full` if no loop/cuts are available.
+    #[must_use]
+    pub fn effective_export_scope(&self) -> ExportScope {
+        match self.export_scope {
+            ExportScope::Loop if self.valid_loop_range_secs().is_some() => ExportScope::Loop,
+            ExportScope::Cuts if self.enabled_cuts_count() > 0 => ExportScope::Cuts,
+            _ => ExportScope::Full,
+        }
+    }
+
+    /// Sets the export scope, clamping unavailable scopes back to `Full`.
     /// Returns `true` if the stored scope changed.
     pub fn set_export_scope(&mut self, scope: ExportScope) -> bool {
         let next = match scope {
             ExportScope::Loop if self.valid_loop_range_secs().is_some() => ExportScope::Loop,
+            ExportScope::Cuts if self.enabled_cuts_count() > 0 => ExportScope::Cuts,
             _ => ExportScope::Full,
         };
         if self.export_scope == next {
@@ -736,10 +860,8 @@ impl AppState {
         let tracks = sess.tracks.iter().map(track_ui_to_override).collect();
 
         let macros = self.macros.clamped();
-        let existing_cuts = ConfigStore::load_sidecar(&sess.sidecar_path)
-            .map_err(|e| e.to_string())?
-            .map(|s| s.cuts)
-            .unwrap_or_default();
+        let mut cuts = sess.cuts.clone();
+        CutDefinition::sort_canonical(&mut cuts);
 
         let sidecar = SessionSidecar {
             version: roughcut_core::config::CONFIG_SCHEMA_VERSION,
@@ -775,7 +897,7 @@ impl AppState {
             },
             metadata: sess.sidecar_metadata.clone(),
             tracks,
-            cuts: existing_cuts,
+            cuts,
         };
 
         ConfigStore::save_sidecar(&sess.sidecar_path, &sidecar).map_err(|e| e.to_string())?;

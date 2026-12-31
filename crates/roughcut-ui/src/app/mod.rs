@@ -3,6 +3,7 @@
 //! Submodules:
 //! - `top_bar`: header bar, menus, and profile save modals
 //! - `stems_drawer`: collapsible MASTER `STEMS` drawer & Auto-Trim bar
+//! - `cuts_drawer`: collapsible `CUTS (N)` drawer & `+ From Loop` promotion
 //! - `center_well`: central panel dispatch, banners, empty state & MASTER waveform/RTA well
 //! - `player_body`: stacked `PLAYER` workspace
 //! - `overlays`: loading, info & keyboard shortcuts overlays
@@ -10,6 +11,7 @@
 
 mod bottom_bar;
 mod center_well;
+mod cuts_drawer;
 mod overlays;
 mod player_body;
 mod stems_drawer;
@@ -641,17 +643,38 @@ impl RoughCutApp {
             ProgressStage::Precondition,
             "Preparing export",
         ));
-        let range = self.state.active_export_range();
-        self.workers.spawn_export(
-            session_opt,
-            source_path,
-            ingest_opts,
-            analysis_opt,
-            resolved,
-            self.state.bypass,
-            range,
-            ctx.clone(),
-        );
+        if self.state.effective_export_scope() == ExportScope::Cuts {
+            let cuts = self.state.enabled_cuts();
+            if cuts.is_empty() {
+                self.state.export_state =
+                    ExportUiState::Failed("no enabled Cuts to export".to_owned());
+                return;
+            }
+            self.workers.spawn_cuts_export(
+                crate::workers::CutsExportRequest {
+                    session: session_opt,
+                    source_path,
+                    ingest_options: ingest_opts,
+                    analysis: analysis_opt,
+                    config: resolved,
+                    cuts,
+                    bypass: self.state.bypass,
+                },
+                ctx.clone(),
+            );
+        } else {
+            let range = self.state.active_export_range();
+            self.workers.spawn_export(
+                session_opt,
+                source_path,
+                ingest_opts,
+                analysis_opt,
+                resolved,
+                self.state.bypass,
+                range,
+                ctx.clone(),
+            );
+        }
     }
 
     fn set_bypass_mode(&mut self, mode: BypassMode) {
@@ -749,6 +772,7 @@ impl RoughCutApp {
                     sidecar_path,
                     has_sidecar,
                     sidecar_metadata,
+                    sidecar_cuts,
                     resolved_config,
                     provisional_auto_trims,
                     provisional_tames,
@@ -793,6 +817,7 @@ impl RoughCutApp {
                         supports_direct_seek,
                         &explicit_user_touched,
                     );
+                    self.state.set_session_cuts(sidecar_cuts);
                     self.stem_peak_holds.clear();
                     self.stem_peak_hold_timers.clear();
                     self.pending_stream_init =
@@ -1471,6 +1496,7 @@ impl RoughCutApp {
         if self.state.ui_mode == roughcut_core::config::UiMode::Master {
             self.draw_bottom_bar(ctx, &telemetry);
             self.draw_stems_drawer(ctx, &telemetry);
+            self.draw_cuts_drawer(ctx);
         }
         self.draw_central_panel(ctx, &telemetry);
 

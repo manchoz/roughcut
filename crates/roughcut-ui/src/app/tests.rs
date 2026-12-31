@@ -1512,3 +1512,188 @@ fn loop_scope_start_export_renders_range_wav_and_done_state() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
+    use roughcut_core::config::CutDefinition;
+
+    let dir = temp_config_dir("cuts_drawer_e2e");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    app.state.ui_mode = roughcut_core::config::UiMode::Master;
+    attach_dummy_session(&mut app);
+
+    let sidecar_path = dir.join("cuts_test.roughcut.toml");
+    if let Some(sess) = &mut app.state.session {
+        sess.sidecar_path = sidecar_path.clone();
+    }
+
+    // No loop active -> add_cut_from_loop returns None; Cuts scope clamps to Full.
+    assert!(app.state.add_cut_from_loop().is_none());
+    assert!(!app.state.set_export_scope(ExportScope::Cuts));
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Full);
+
+    // Promote two loop ranges out of chronological order -> sorted canonically.
+    if let Some(sess) = &mut app.state.session {
+        sess.loop_range = Some((48_000 * 10, 48_000 * 16));
+        sess.loop_enabled = true;
+    }
+    let idx_late = app.state.add_cut_from_loop().expect("add late cut");
+    assert_eq!(idx_late, 0);
+
+    if let Some(sess) = &mut app.state.session {
+        sess.loop_range = Some((48_000 * 2, 48_000 * 7));
+        sess.loop_enabled = true;
+    }
+    let idx_early = app.state.add_cut_from_loop().expect("add early cut");
+    assert_eq!(idx_early, 0, "earlier Cut must sort before later Cut");
+    assert_eq!(app.state.enabled_cuts_count(), 2);
+
+    // Inline rename.
+    assert!(app.state.rename_cut(0, "Opener".to_owned()));
+    assert!(app.state.rename_cut(1, "Finale".to_owned()));
+
+    // Audition loads Cut range into player loop.
+    let (aud_start, aud_end) = app.state.audition_cut(1).expect("audition Finale");
+    assert_eq!((aud_start, aud_end), (48_000 * 10, 48_000 * 16));
+    let sess = app.state.session.as_ref().expect("session");
+    assert_eq!(sess.loop_range, Some((48_000 * 10, 48_000 * 16)));
+    assert!(sess.loop_enabled);
+
+    // Select Cuts scope, then toggle one off, then both off -> clamps back to Full.
+    assert!(app.state.set_export_scope(ExportScope::Cuts));
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Cuts);
+    assert!(app.state.set_cut_enabled(0, false));
+    assert_eq!(app.state.enabled_cuts_count(), 1);
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Cuts);
+    assert!(app.state.set_cut_enabled(1, false));
+    assert_eq!(app.state.enabled_cuts_count(), 0);
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Full);
+
+    // Re-enable both and verify ⌘S sidecar round-trip.
+    assert!(app.state.set_cut_enabled(0, true));
+    assert!(app.state.set_cut_enabled(1, true));
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+    let cmd_mods = egui::Modifiers {
+        command: true,
+        ..Default::default()
+    };
+    let save_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1020.0, 640.0),
+        )),
+        modifiers: cmd_mods,
+        events: vec![egui::Event::Key {
+            key: egui::Key::S,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: cmd_mods,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(save_input, |ctx| app.update_ui(ctx));
+    let reloaded = ConfigStore::load_sidecar(&sidecar_path)
+        .expect("load sidecar")
+        .expect("sidecar should exist");
+    assert_eq!(
+        reloaded.cuts,
+        vec![
+            CutDefinition::new("Opener", 2.0, 7.0),
+            CutDefinition::new("Finale", 10.0, 16.0),
+        ]
+    );
+
+    // Open CUTS drawer and render at minimum viewport (1020x640).
+    app.state.cuts_drawer_open = true;
+    app.state.set_export_scope(ExportScope::Cuts);
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1020.0, 640.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let out = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.text().to_owned())),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_text(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for s in &out.shapes {
+        collect_text(&s.shape, &mut texts);
+    }
+    assert!(
+        texts.iter().any(|(_, t)| t == "CUTS (2)"),
+        "expected CUTS (2) header/pill"
+    );
+    assert!(
+        texts.iter().any(|(_, t)| t == "+ From Loop"),
+        "expected + From Loop button"
+    );
+    assert!(
+        texts.iter().any(|(_, t)| t == "Cuts (2)"),
+        "expected Cuts (2) in RENDER scope bank"
+    );
+
+    // Check FULL, LOOP, Cuts (2), and RENDER labels do not overlap at 1020x640.
+    let find_rect = |needle: &str| {
+        texts
+            .iter()
+            .find(|(_, t)| t == needle)
+            .map(|(r, _)| *r)
+            .unwrap_or_else(|| panic!("missing label '{needle}'"))
+    };
+    let full_r = find_rect("FULL");
+    let loop_r = find_rect("LOOP");
+    let cuts_r = find_rect("Cuts (2)");
+    let render_r = find_rect("RENDER");
+    assert!(!full_r.intersects(loop_r), "FULL overlaps LOOP");
+    assert!(!full_r.intersects(cuts_r), "FULL overlaps Cuts (2)");
+    assert!(!loop_r.intersects(cuts_r), "LOOP overlaps Cuts (2)");
+    assert!(!cuts_r.intersects(render_r), "Cuts (2) overlaps RENDER");
+
+    // Verify per-Cut progress display format during export.
+    app.state.export_state = ExportUiState::Rendering(
+        roughcut_core::progress::ProgressEvent::determinate(
+            roughcut_core::progress::ProgressStage::Encode,
+            0.33,
+            "Cut 2/6 — Encoding…",
+        ),
+    );
+    let prog_out = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+    let mut prog_texts = Vec::new();
+    for s in &prog_out.shapes {
+        collect_text(&s.shape, &mut prog_texts);
+    }
+    assert!(
+        prog_texts
+            .iter()
+            .any(|(_, t)| t == "Cut 2/6 — Encoding…"),
+        "expected 'Cut 2/6 — Encoding…' in bottom bar"
+    );
+
+    // Delete Cut removes it and updates enabled count.
+    assert!(app.state.delete_cut(0));
+    assert_eq!(app.state.enabled_cuts_count(), 1);
+    assert_eq!(
+        app.state.session.as_ref().expect("session").cuts[0].title,
+        "Finale"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

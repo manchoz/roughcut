@@ -282,6 +282,7 @@ impl RoughCutApp {
             ExportUiState::Idle | ExportUiState::Failed(_) => {
                 let can_render = has_session && analysis_ready;
                 let effective_scope = self.state.effective_export_scope();
+                let enabled_cuts_count = self.state.enabled_cuts_count();
                 let loop_tag = self
                     .state
                     .valid_loop_range_secs()
@@ -303,6 +304,12 @@ impl RoughCutApp {
                             None,
                             "Waiting for background Pass 1 analysis to finish".to_owned(),
                         )
+                    } else if effective_scope == ExportScope::Cuts && enabled_cuts_count > 0 {
+                        (
+                            "RENDER",
+                            None,
+                            format!("Render {enabled_cuts_count} enabled Cut(s) (⌘E)"),
+                        )
                     } else if let (ExportScope::Loop, Some(tag)) = (effective_scope, &loop_tag) {
                         (
                             "RENDER",
@@ -317,7 +324,9 @@ impl RoughCutApp {
                         )
                     };
 
-                // Exact `224 px` row: `74 px` scope bank + `4 px` gap + `146 px` RENDER plate.
+                // Exact `224 px` row: scope bank + `4 px` gap + RENDER plate.
+                let bank_w = if enabled_cuts_count > 0 { 96.0 } else { 74.0 };
+                let render_w = ACTION_STACK_W - bank_w - 4.0;
                 ui.allocate_ui_with_layout(
                     egui::vec2(ACTION_STACK_W, 40.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -327,9 +336,11 @@ impl RoughCutApp {
                             ui,
                             effective_scope,
                             loop_tag.as_deref(),
+                            enabled_cuts_count,
+                            bank_w,
                             accent,
                         );
-                        ui.allocate_ui(egui::vec2(146.0, 40.0), |ui| {
+                        ui.allocate_ui(egui::vec2(render_w, 40.0), |ui| {
                             let resp =
                                 draw_metallic_render_button(ui, btn_label, highlight, can_render)
                                     .on_hover_text(btn_tip);
@@ -383,8 +394,12 @@ impl RoughCutApp {
                         accent,
                     );
 
-                    let stage_txt =
-                        truncate_label(&format!("{}: {}", prog.stage.label(), prog.detail), 28);
+                    let raw_label = if prog.detail.starts_with("Cut ") {
+                        prog.detail.clone()
+                    } else {
+                        format!("{}: {}", prog.stage.label(), prog.detail)
+                    };
+                    let stage_txt = truncate_label(&raw_label, 28);
                     painter.text(
                         egui::pos2(rect.left() + 8.0, rect.top() + 13.0),
                         egui::Align2::LEFT_CENTER,
@@ -484,33 +499,38 @@ impl RoughCutApp {
     }
 }
 
-/// Recessed vertical `FULL / LOOP` rocker switch placed alongside `RENDER`.
+/// Recessed `FULL / LOOP` (or `FULL | LOOP` + `CUTS (N)`) selector bank alongside `RENDER`.
 /// Returns `Some(new_scope)` when the user clicks an enabled segment.
 fn draw_export_scope_bank(
     ui: &mut egui::Ui,
     scope: ExportScope,
     loop_tag: Option<&str>,
+    enabled_cuts_count: usize,
+    bank_w: f32,
     accent: egui::Color32,
 ) -> Option<ExportScope> {
     let has_loop = loop_tag.is_some();
+    let has_cuts = enabled_cuts_count > 0;
     let (bank_rect, _) =
-        ui.allocate_exact_size(egui::vec2(74.0, 40.0), egui::Sense::hover());
+        ui.allocate_exact_size(egui::vec2(bank_w, 40.0), egui::Sense::hover());
     if !ui.is_rect_visible(bank_rect) {
         return None;
     }
 
-    let painter = ui.painter();
-    painter.rect(
-        bank_rect,
-        egui::Rounding::same(4.0),
-        BG_RECESS,
-        egui::Stroke::new(1.0_f32, BORDER_DARK),
-    );
-    painter.rect_stroke(
-        bank_rect.shrink(1.0),
-        egui::Rounding::same(3.0),
-        egui::Stroke::new(0.8_f32, with_alpha(BORDER_SUBTLE, 110)),
-    );
+    {
+        let painter = ui.painter();
+        painter.rect(
+            bank_rect,
+            egui::Rounding::same(4.0),
+            BG_RECESS,
+            egui::Stroke::new(1.0_f32, BORDER_DARK),
+        );
+        painter.rect_stroke(
+            bank_rect.shrink(1.0),
+            egui::Rounding::same(3.0),
+            egui::Stroke::new(0.8_f32, with_alpha(BORDER_SUBTLE, 110)),
+        );
+    }
 
     let row_h = bank_rect.height() * 0.5;
     let loop_tip = match loop_tag {
@@ -518,37 +538,24 @@ fn draw_export_scope_bank(
         None => "Set an [A]/[B] loop on the waveform (L) to export a range".to_owned(),
     };
 
-    let segments = [
-        (
-            "FULL",
-            scope == ExportScope::Full,
-            true,
-            ExportScope::Full,
-            "Export the entire Session",
-        ),
-        (
-            "LOOP",
-            scope == ExportScope::Loop && has_loop,
-            has_loop,
-            ExportScope::Loop,
-            loop_tip.as_str(),
-        ),
-    ];
-
     let mut result = None;
-    for (i, &(label, active, enabled, target_scope, tip)) in segments.iter().enumerate() {
-        let seg_rect = egui::Rect::from_min_size(
-            egui::pos2(bank_rect.left(), bank_rect.top() + row_h * i as f32),
-            egui::vec2(bank_rect.width(), row_h),
-        );
+    let draw_segment = |ui: &mut egui::Ui,
+                        id_idx: usize,
+                        seg_rect: egui::Rect,
+                        label: &str,
+                        active: bool,
+                        enabled: bool,
+                        tip: &str|
+     -> bool {
         let sense = if enabled {
             egui::Sense::click()
         } else {
             egui::Sense::hover()
         };
         let resp = ui
-            .interact(seg_rect, ui.id().with(("export_scope_bank", i)), sense)
+            .interact(seg_rect, ui.id().with(("export_scope_bank", id_idx)), sense)
             .on_hover_text(tip);
+        let painter = ui.painter();
         let inner = seg_rect.shrink(1.5);
         if active {
             painter.rect_filled(
@@ -578,23 +585,108 @@ fn draw_export_scope_bank(
             with_alpha(TEXT_ENGRAVED, 115)
         };
         painter.text(
-            egui::pos2(inner.center().x + 2.0, inner.center().y),
+            egui::pos2(inner.center().x + 1.5, inner.center().y),
             egui::Align2::CENTER_CENTER,
             label,
-            egui::FontId::new(9.5, egui::FontFamily::Monospace),
+            egui::FontId::new(9.0, egui::FontFamily::Monospace),
             text_color,
         );
         if resp.has_focus() {
             paint_focus_ring(painter, seg_rect, 2.0);
         }
-        if enabled && resp.clicked() {
-            result = Some(target_scope);
+        enabled && resp.clicked()
+    };
+
+    if has_cuts {
+        let half_w = bank_rect.width() * 0.5;
+        let full_rect = egui::Rect::from_min_size(bank_rect.min, egui::vec2(half_w, row_h));
+        let loop_rect = egui::Rect::from_min_size(
+            egui::pos2(bank_rect.left() + half_w, bank_rect.top()),
+            egui::vec2(half_w, row_h),
+        );
+        let cuts_rect = egui::Rect::from_min_size(
+            egui::pos2(bank_rect.left(), bank_rect.top() + row_h),
+            egui::vec2(bank_rect.width(), row_h),
+        );
+        let cuts_label = format!("Cuts ({enabled_cuts_count})");
+        let cuts_tip = format!("Batch-render {enabled_cuts_count} enabled Cut(s) in a single pass");
+
+        if draw_segment(
+            ui,
+            0,
+            full_rect,
+            "FULL",
+            scope == ExportScope::Full,
+            true,
+            "Export the entire Session",
+        ) {
+            result = Some(ExportScope::Full);
+        }
+        if draw_segment(
+            ui,
+            1,
+            loop_rect,
+            "LOOP",
+            scope == ExportScope::Loop && has_loop,
+            has_loop,
+            loop_tip.as_str(),
+        ) {
+            result = Some(ExportScope::Loop);
+        }
+        if draw_segment(
+            ui,
+            2,
+            cuts_rect,
+            &cuts_label,
+            scope == ExportScope::Cuts,
+            true,
+            cuts_tip.as_str(),
+        ) {
+            result = Some(ExportScope::Cuts);
+        }
+
+        // Vertical divider between FULL and LOOP.
+        let mid_x = bank_rect.left() + half_w;
+        ui.painter().line_segment(
+            [
+                egui::pos2(mid_x, bank_rect.top() + 2.0),
+                egui::pos2(mid_x, bank_rect.top() + row_h - 1.0),
+            ],
+            egui::Stroke::new(1.0_f32, BORDER_DARK),
+        );
+    } else {
+        let full_rect = egui::Rect::from_min_size(bank_rect.min, egui::vec2(bank_rect.width(), row_h));
+        let loop_rect = egui::Rect::from_min_size(
+            egui::pos2(bank_rect.left(), bank_rect.top() + row_h),
+            egui::vec2(bank_rect.width(), row_h),
+        );
+        if draw_segment(
+            ui,
+            0,
+            full_rect,
+            "FULL",
+            scope == ExportScope::Full,
+            true,
+            "Export the entire Session",
+        ) {
+            result = Some(ExportScope::Full);
+        }
+        if draw_segment(
+            ui,
+            1,
+            loop_rect,
+            "LOOP",
+            scope == ExportScope::Loop && has_loop,
+            has_loop,
+            loop_tip.as_str(),
+        ) {
+            result = Some(ExportScope::Loop);
         }
     }
 
-    // Engraved divider between FULL and LOOP segments.
+    // Engraved horizontal divider between top and bottom rows.
     let mid_y = bank_rect.top() + row_h;
-    painter.line_segment(
+    ui.painter().line_segment(
         [
             egui::pos2(bank_rect.left() + 2.0, mid_y),
             egui::pos2(bank_rect.right() - 2.0, mid_y),

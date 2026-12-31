@@ -3,7 +3,8 @@
 use crate::audio::{StreamSeekControl, StreamingAudioSource};
 use crate::state::RecentSessionMeta;
 use roughcut_core::config::{
-    ConfigStore, MetadataOverrides, ResolvedConfig, ResolvedTrackConfig, RuntimeOverrides,
+    ConfigStore, CutDefinition, MetadataOverrides, ResolvedConfig, ResolvedTrackConfig,
+    RuntimeOverrides,
 };
 use roughcut_core::dsp::analysis::SILENCE_THRESHOLD_DBFS;
 use roughcut_core::dsp::{
@@ -14,6 +15,7 @@ use roughcut_core::dsp::{
     WaveformBin, WaveformOverview,
 };
 use roughcut_core::export::{
+    export_cuts_from_reader_with_analysis, export_cuts_streaming_with_analysis,
     export_session_with_analysis, export_stream_with_analysis, ExportOptions, ExportRange,
     ExportReport,
 };
@@ -63,6 +65,7 @@ pub enum WorkerEvent {
         sidecar_path: PathBuf,
         has_sidecar: bool,
         sidecar_metadata: MetadataOverrides,
+        sidecar_cuts: Vec<CutDefinition>,
         resolved_config: Box<ResolvedConfig>,
         provisional_auto_trims: Vec<f32>,
         provisional_tames: Vec<bool>,
@@ -125,6 +128,17 @@ pub enum WorkerEvent {
         bypass: BypassMode,
         result: Result<ExportReport, String>,
     },
+}
+
+/// Parameters for a background single-pass multi-Cut export job.
+pub struct CutsExportRequest {
+    pub session: Option<Arc<MultitrackSession>>,
+    pub source_path: PathBuf,
+    pub ingest_options: IngestOptions,
+    pub analysis: Option<SessionAnalysis>,
+    pub config: ResolvedConfig,
+    pub cuts: Vec<CutDefinition>,
+    pub bypass: BypassMode,
 }
 
 /// Shared DSP parameters passed to background processed-waveform renderers.
@@ -548,6 +562,10 @@ impl WorkerManager {
                 .as_ref()
                 .map(|sc| sc.metadata.clone())
                 .unwrap_or_default();
+            let sidecar_cuts = sidecar
+                .as_ref()
+                .map(|sc| sc.cuts.clone())
+                .unwrap_or_default();
             let ag_target_dbfs = resolved_config.auto_gain_target_dbfs;
             let auto_trim_mode = resolved_config.auto_trim_mode;
             let tame_threshold_db = resolved_config.tame_crest_threshold_db;
@@ -559,6 +577,7 @@ impl WorkerManager {
                 sidecar_path,
                 has_sidecar,
                 sidecar_metadata,
+                sidecar_cuts,
                 resolved_config: Box::new(resolved_config),
                 provisional_auto_trims,
                 provisional_tames,
@@ -1267,6 +1286,112 @@ impl WorkerManager {
                 },
                 (None, None) => Err("Pass 1 analysis must finish before streaming export".to_owned()),
             };
+            let _ = tx.send(WorkerEvent::ExportFinished { generation, bypass, result });
+            ctx.request_repaint();
+        });
+
+        generation
+    }
+
+    /// Spawns a single-pass multi-Cut export pass on a background thread with per-Cut progress.
+    /// Uses `export_cuts_streaming_with_analysis` for RAM sessions and
+    /// `export_cuts_from_reader_with_analysis` for streaming sessions.
+    pub fn spawn_cuts_export(&mut self, req: CutsExportRequest, ctx: egui::Context) -> u64 {
+        let CutsExportRequest {
+            session,
+            source_path,
+            ingest_options,
+            analysis,
+            config,
+            cuts,
+            bypass,
+        } = req;
+        self.export_generation = self.export_generation.wrapping_add(1);
+        let generation = self.export_generation;
+        let tx = self.tx.clone();
+        let progress_tx = self.tx.clone();
+        let progress_ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let progress_cb: ProgressCallback = Arc::new(move |ev| {
+                let _ = progress_tx.send(WorkerEvent::ExportProgress {
+                    generation,
+                    event: ev,
+                });
+                progress_ctx.request_repaint();
+            });
+            let export_opts = ExportOptions {
+                bypass,
+                date_override: None,
+                range: None,
+                progress: Some(progress_cb),
+            };
+            let flavor_engine = config.flavor_engine;
+            let mut make_flavor = move || create_flavor(flavor_engine);
+            let multi_res = match (session, analysis) {
+                (Some(session), analysis_opt) => export_cuts_streaming_with_analysis(
+                    &session,
+                    analysis_opt.as_ref(),
+                    &mut make_flavor,
+                    &config,
+                    &cuts,
+                    &export_opts,
+                )
+                .map_err(|err| err.to_string()),
+                (None, Some(analysis)) => match open_stream(&source_path, &ingest_options) {
+                    Ok(mut reader) => export_cuts_from_reader_with_analysis(
+                        &mut *reader,
+                        &analysis,
+                        &mut make_flavor,
+                        &config,
+                        &cuts,
+                        &export_opts,
+                    )
+                    .map_err(|err| err.to_string()),
+                    Err(err) => Err(err.to_string()),
+                },
+                (None, None) => {
+                    Err("Pass 1 analysis must finish before streaming multi-Cut export".to_owned())
+                }
+            };
+            let result = multi_res.map(|multi| {
+                let artifacts = multi
+                    .cuts
+                    .iter()
+                    .flat_map(|c| c.artifacts.iter().cloned())
+                    .collect();
+                let (sum_metrics, auto_calibrate_gain_db, max_flavor_gr_db, avg_flavor_gr_db) =
+                    multi.cuts.first().map_or(
+                        (
+                            roughcut_core::dsp::StereoSumMetrics {
+                                integrated_lufs: -120.0,
+                                gated_rms_dbfs: -120.0,
+                                peak_dbfs: -120.0,
+                                crest_factor_db: 0.0,
+                            },
+                            0.0,
+                            0.0,
+                            0.0,
+                        ),
+                        |c| {
+                            (
+                                c.sum_metrics,
+                                c.auto_calibrate_gain_db,
+                                c.max_flavor_gr_db,
+                                c.avg_flavor_gr_db,
+                            )
+                        },
+                    );
+                ExportReport {
+                    output_dir: multi.output_dir,
+                    artifacts,
+                    analysis: multi.analysis,
+                    sum_metrics,
+                    auto_calibrate_gain_db,
+                    max_flavor_gr_db,
+                    avg_flavor_gr_db,
+                }
+            });
             let _ = tx.send(WorkerEvent::ExportFinished { generation, bypass, result });
             ctx.request_repaint();
         });

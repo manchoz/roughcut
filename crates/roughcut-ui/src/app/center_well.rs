@@ -587,6 +587,8 @@ impl RoughCutApp {
                 let mut toggle_info = false;
                 let mut toggle_shortcuts = false;
                 let mut toggle_raw_outline = false;
+                let mut toggle_cuts_drawer = false;
+                let cuts_count = sess.cuts.len();
                 let text_accent = flavor_text_accent(self.state.flavor_engine);
                 footer_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -642,6 +644,27 @@ impl RoughCutApp {
                         toggle_raw_outline = true;
                     }
 
+                    let cuts_badge = format!("CUTS ({cuts_count})");
+                    let cuts_resp = draw_pill_badge(
+                        ui,
+                        &cuts_badge,
+                        if self.state.cuts_drawer_open {
+                            text_accent
+                        } else {
+                            TEXT_ENGRAVED
+                        },
+                        if self.state.cuts_drawer_open {
+                            accent
+                        } else {
+                            BORDER_SUBTLE
+                        },
+                    )
+                    .interact(egui::Sense::click())
+                    .on_hover_text("Toggle CUTS drawer");
+                    if cuts_resp.clicked() {
+                        toggle_cuts_drawer = true;
+                    }
+
                     if sess.has_sidecar {
                         draw_pill_badge(ui, "SIDECAR", TEXT_MUTED, BORDER_SUBTLE)
                             .on_hover_text(sess.sidecar_path.display().to_string());
@@ -681,6 +704,9 @@ impl RoughCutApp {
                 }
                 if toggle_raw_outline {
                     self.show_raw_outline = !self.show_raw_outline;
+                }
+                if toggle_cuts_drawer {
+                    self.state.cuts_drawer_open = !self.state.cuts_drawer_open;
                 }
             }
         });
