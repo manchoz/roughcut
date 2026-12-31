@@ -226,7 +226,7 @@ impl RoughCutApp {
                 );
                 let avail_right = right_ui.available_width();
                 let compact_header = avail_right < 840.0;
-                let short_brand = avail_right < 700.0;
+                let short_brand = avail_right < 750.0;
                 let base_spacing = if avail_right >= 980.0 {
                     7.0
                 } else if !compact_header {
@@ -585,9 +585,9 @@ impl RoughCutApp {
                             egui::FontFamily::Proportional,
                         );
                         let (track_w, pad_left, gap_inner, pad_right, min_w) = if compact {
-                            (18.0, 4.0, 3.0, 4.0, 58.0)
+                            (18.0, 5.0, 4.5, 6.0, 58.0)
                         } else {
-                            (22.0, 8.0, 7.0, 9.0, 88.0)
+                            (22.0, 9.0, 7.0, 10.0, 88.0)
                         };
                         let sum: f32 = FlavorEngine::all()
                             .iter()
