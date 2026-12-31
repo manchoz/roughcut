@@ -125,7 +125,7 @@ impl fmt::Display for ExportError {
                 limit_sec,
             } => write!(
                 f,
-                "MP4 clip duration {duration_sec:.1}s exceeds the {limit_sec:.0}s default limit; select a shorter range (--start/--end), export cuts (--cuts/--cut), or set export.video.allow_long_video = true"
+                "MP4 clip duration {duration_sec:.1}s exceeds the {limit_sec:.0}s default limit; select a shorter range (--start/--end), export cuts (--cuts/--cut), or pass --allow-long-video (or set export.video.allow_long_video = true)"
             ),
         }
     }

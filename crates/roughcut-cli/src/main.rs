@@ -4,7 +4,8 @@ use clap::{Parser, ValueEnum};
 use progress::CliProgress;
 use roughcut_core::config::{
     AutoTrimMode, ConfigStore, CutDefinition, ExportFormat, ExportOverrides, MacroOverrides,
-    OutputDirectoryMode, ResolvedTrackConfig, RuntimeOverrides, TrackOverride, WavBitDepth,
+    OutputDirectoryMode, ResolvedTrackConfig, RuntimeOverrides, TrackOverride, VideoAspect,
+    VideoExportOverrides, VideoFps, VideoStyle, WavBitDepth,
 };
 use roughcut_core::dsp::{
     analyze_session_with_mode, detect_cuts, process_session_with_progress, BypassMode,
@@ -152,7 +153,7 @@ struct Cli {
     #[arg(long, value_name = "OUT_WAV", conflicts_with = "out")]
     preview_wav: Option<PathBuf>,
 
-    /// Comma-separated export targets (wav,flac,mp3-hq,mp3-chat,mp3-light,aac)
+    /// Comma-separated export targets (wav,flac,mp3-hq,mp3-chat,mp3-light,aac,mp4)
     #[arg(long, value_delimiter = ',', value_name = "FORMATS")]
     out: Option<Vec<ExportFormat>>,
 
@@ -179,6 +180,22 @@ struct Cli {
     /// Disable procedural 500x500 PNG cover art embedding
     #[arg(long)]
     no_cover: bool,
+
+    /// Output frame aspect ratio for MP4 clip export (9:16, 1:1, or 16:9)
+    #[arg(long, value_name = "RATIO")]
+    video_aspect: Option<VideoAspect>,
+
+    /// Visual signature style for MP4 clip export (auto, ribbon, crt, terrain, goniometer, or mirror)
+    #[arg(long, value_name = "STYLE")]
+    video_style: Option<VideoStyle>,
+
+    /// Constant frame rate for MP4 clip export (24 or 30)
+    #[arg(long, value_name = "FPS")]
+    video_fps: Option<VideoFps>,
+
+    /// Override the default 90 s clip duration guardrail for MP4 export
+    #[arg(long)]
+    allow_long_video: bool,
 
     /// Save CLI overrides into <session>.roughcut.toml next to the input source
     #[arg(long)]
@@ -379,6 +396,12 @@ fn run_session(store: &ConfigStore, input_path: &Path, cli: &Cli) -> Result<(), 
         max_size_mb: cli.max_size,
         wav_bit_depth: cli.wav_bit_depth.map(Into::into),
         embed_cover_art: cli.no_cover.then_some(false),
+        video: VideoExportOverrides {
+            aspect: cli.video_aspect,
+            style: cli.video_style,
+            fps: cli.video_fps,
+            allow_long_video: cli.allow_long_video.then_some(true),
+        },
         ..Default::default()
     };
 
@@ -809,6 +832,18 @@ fn apply_export_overrides_to_sidecar(dst: &mut ExportOverrides, src: &ExportOver
     }
     if src.embed_cover_art.is_some() {
         dst.embed_cover_art = src.embed_cover_art;
+    }
+    if src.video.aspect.is_some() {
+        dst.video.aspect = src.video.aspect;
+    }
+    if src.video.style.is_some() {
+        dst.video.style = src.video.style;
+    }
+    if src.video.fps.is_some() {
+        dst.video.fps = src.video.fps;
+    }
+    if src.video.allow_long_video.is_some() {
+        dst.video.allow_long_video = src.video.allow_long_video;
     }
 }
 
@@ -2394,5 +2429,279 @@ mod tests {
         assert_eq!(names.len(), 2, "expected 2 rendered cuts, got {names:?}");
         assert!(names[0].starts_with("01_Cut 01_["), "got {}", names[0]);
         assert!(names[1].starts_with("02_Cut 02_["), "got {}", names[1]);
+    }
+
+    fn ffmpeg_available() -> bool {
+        let bin = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                if dir.join(bin).is_file() {
+                    return true;
+                }
+            }
+        }
+        #[cfg(unix)]
+        for candidate in [
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "/usr/bin/ffmpeg",
+        ] {
+            if Path::new(candidate).is_file() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn cli_video_flags_parse_reject_invalid_and_override_config() {
+        for (raw, expected) in [
+            ("9:16", VideoAspect::Vertical9x16),
+            ("1:1", VideoAspect::Square1x1),
+            ("16:9", VideoAspect::Landscape16x9),
+        ] {
+            let cli = Cli::try_parse_from(["roughcut", "--video-aspect", raw, "in.wav"])
+                .expect("parse valid --video-aspect");
+            assert_eq!(cli.video_aspect, Some(expected));
+        }
+        for (raw, expected) in [
+            ("auto", VideoStyle::Auto),
+            ("ribbon", VideoStyle::Ribbon),
+            ("crt", VideoStyle::Crt),
+            ("terrain", VideoStyle::Terrain),
+            ("goniometer", VideoStyle::Goniometer),
+            ("mirror", VideoStyle::Mirror),
+        ] {
+            let cli = Cli::try_parse_from(["roughcut", "--video-style", raw, "in.wav"])
+                .expect("parse valid --video-style");
+            assert_eq!(cli.video_style, Some(expected));
+        }
+        for (raw, expected) in [("24", VideoFps::Fps24), ("30", VideoFps::Fps30)] {
+            let cli = Cli::try_parse_from(["roughcut", "--video-fps", raw, "in.wav"])
+                .expect("parse valid --video-fps");
+            assert_eq!(cli.video_fps, Some(expected));
+        }
+
+        assert!(Cli::try_parse_from(["roughcut", "--video-aspect", "4:3", "in.wav"]).is_err());
+        assert!(Cli::try_parse_from(["roughcut", "--video-style", "plasma", "in.wav"]).is_err());
+        assert!(Cli::try_parse_from(["roughcut", "--video-fps", "60", "in.wav"]).is_err());
+        assert!(Cli::try_parse_from(["roughcut", "--video-fps", "abc", "in.wav"]).is_err());
+
+        // Precedence: config.toml -> sidecar -> CLI flags (and --save-session persists them).
+        let dir = TempDirGuard::new("video_flag_precedence");
+        let cfg_dir = dir.path().join("cfg");
+        let in_wav = dir.path().join("clip.wav");
+        let sr = 48_000u32;
+        write_test_stereo_wav(&in_wav, sr, sr as usize);
+
+        fs::create_dir_all(&cfg_dir).expect("create cfg dir");
+        fs::write(
+            cfg_dir.join("config.toml"),
+            r#"
+[export.video]
+aspect = "16:9"
+style = "terrain"
+fps = 24
+allow_long_video = false
+"#,
+        )
+        .expect("write global config.toml");
+        let store = ConfigStore::resolve(Some(&cfg_dir)).expect("resolve store");
+
+        let sidecar_path = ConfigStore::sidecar_path_for_source(&in_wav);
+        let cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--save-session",
+            "--probe",
+            "--video-aspect",
+            "1:1",
+            "--video-style",
+            "crt",
+            "--video-fps",
+            "30",
+            "--allow-long-video",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse video override flags");
+        run_session(&store, &in_wav, &cli).expect("run probe with --save-session");
+
+        let sidecar = ConfigStore::load_sidecar(&sidecar_path)
+            .expect("load saved sidecar")
+            .expect("sidecar should exist");
+        assert_eq!(sidecar.export.video.aspect, Some(VideoAspect::Square1x1));
+        assert_eq!(sidecar.export.video.style, Some(VideoStyle::Crt));
+        assert_eq!(sidecar.export.video.fps, Some(VideoFps::Fps30));
+        assert_eq!(sidecar.export.video.allow_long_video, Some(true));
+
+        let resolved = store
+            .resolve_effective(Some(&sidecar), &RuntimeOverrides::default())
+            .expect("resolve effective with sidecar");
+        assert_eq!(resolved.export.video.aspect, VideoAspect::Square1x1);
+        assert_eq!(resolved.export.video.style, VideoStyle::Crt);
+        assert_eq!(resolved.export.video.fps, VideoFps::Fps30);
+        assert!(resolved.export.video.allow_long_video);
+    }
+
+    #[test]
+    fn cli_mp4_rejects_over_90s_without_allow_long_video() {
+        let dir = TempDirGuard::new("mp4_over_90s");
+        let cfg_dir = dir.path().join("cfg");
+        let out_dir = dir.path().join("out");
+        let in_wav = dir.path().join("long.wav");
+        let sr = 48_000u32;
+        write_test_stereo_wav(&in_wav, sr, (91 * sr) as usize);
+
+        let store = ConfigStore::resolve(Some(&cfg_dir)).expect("resolve store");
+        let cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "mp4",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--no-trim-silence",
+            "--no-cover",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --out mp4 for long file");
+        let err = run_session(&store, &in_wav, &cli).expect_err("91s MP4 must fail without flag");
+        assert!(err.contains("--start/--end"), "got: {err}");
+        assert!(err.contains("--cuts/--cut"), "got: {err}");
+        assert!(err.contains("--allow-long-video"), "got: {err}");
+    }
+
+    #[test]
+    fn cli_mp4_and_wav_mp4_export_range_cuts_and_max_size() {
+        let dir = TempDirGuard::new("mp4_export_cli");
+        let cfg_dir = dir.path().join("cfg");
+        let in_wav = dir.path().join("take.wav");
+        let sr = 48_000u32;
+        write_test_stereo_wav(&in_wav, sr, (3 * sr) as usize);
+
+        let store = ConfigStore::resolve(Some(&cfg_dir)).expect("resolve store");
+        let has_ffmpeg = ffmpeg_available();
+
+        // 1. Single-range --out mp4 with --max-size and explicit video flags.
+        let out_mp4_dir = dir.path().join("out_mp4");
+        let cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "mp4",
+            "--out-dir",
+            out_mp4_dir.to_str().unwrap(),
+            "--video-aspect",
+            "1:1",
+            "--video-style",
+            "ribbon",
+            "--video-fps",
+            "24",
+            "--max-size",
+            "2.0",
+            "--start",
+            "0.5",
+            "--end",
+            "1.5",
+            "--no-cover",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --out mp4 range");
+        let res = run_session(&store, &in_wav, &cli);
+        if !has_ffmpeg {
+            let err = res.expect_err("missing ffmpeg must fail cleanly");
+            assert!(err.contains("ffmpeg"), "got: {err}");
+            assert!(err.contains("install ffmpeg"), "got: {err}");
+            return;
+        }
+        res.expect("run --out mp4 range");
+        let mp4_files: Vec<PathBuf> = fs::read_dir(&out_mp4_dir)
+            .expect("read out_mp4_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(mp4_files.len(), 1);
+        assert_eq!(mp4_files[0].extension().and_then(|e| e.to_str()), Some("mp4"));
+        let mp4_size = fs::metadata(&mp4_files[0]).expect("stat mp4").len();
+        assert!(mp4_size > 0 && mp4_size <= 2_000_000, "size={mp4_size}");
+
+        // 2. Combined --out wav,mp4 with --start/--end.
+        let out_combo_dir = dir.path().join("out_combo");
+        let combo_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--out",
+            "wav,mp4",
+            "--out-dir",
+            out_combo_dir.to_str().unwrap(),
+            "--video-aspect",
+            "16:9",
+            "--video-style",
+            "crt",
+            "--video-fps",
+            "24",
+            "--start",
+            "0.0",
+            "--end",
+            "1.0",
+            "--no-cover",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --out wav,mp4");
+        run_session(&store, &in_wav, &combo_cli).expect("run --out wav,mp4");
+        let mut exts: Vec<String> = fs::read_dir(&out_combo_dir)
+            .expect("read out_combo_dir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.path().extension().map(|s| s.to_string_lossy().into_owned()))
+            .collect();
+        exts.sort();
+        assert_eq!(exts, vec!["mp4", "wav"]);
+
+        // 3. --cuts with --out mp4.
+        let sidecar_path = ConfigStore::sidecar_path_for_source(&in_wav);
+        let sidecar = roughcut_core::config::SessionSidecar {
+            cuts: vec![CutDefinition::new("Snippet", 0.2, 1.2)],
+            ..Default::default()
+        };
+        ConfigStore::save_sidecar(&sidecar_path, &sidecar).expect("save sidecar");
+
+        let out_cuts_dir = dir.path().join("out_cuts");
+        let cuts_cli = Cli::try_parse_from([
+            "roughcut",
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--cuts",
+            "--out",
+            "mp4",
+            "--out-dir",
+            out_cuts_dir.to_str().unwrap(),
+            "--video-fps",
+            "24",
+            "--no-cover",
+            "--no-progress",
+            in_wav.to_str().unwrap(),
+        ])
+        .expect("parse --cuts --out mp4");
+        run_session(&store, &in_wav, &cuts_cli).expect("run --cuts --out mp4");
+        let subdirs: Vec<PathBuf> = fs::read_dir(&out_cuts_dir)
+            .expect("read out_cuts_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(subdirs.len(), 1);
+        let cut_files: Vec<PathBuf> = fs::read_dir(&subdirs[0])
+            .expect("read cuts subdir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(cut_files.len(), 1);
+        assert_eq!(cut_files[0].extension().and_then(|e| e.to_str()), Some("mp4"));
     }
 }
