@@ -1675,13 +1675,15 @@ fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
     assert!(top_cuts_r.right() <= 1020.0, "top-bar CUTS 2 overflowed: {top_cuts_r:?}");
     let render_r = find_rect("RENDER");
     let aac_r = find_rect("AAC");
+    let mp4_r = find_rect("MP4");
     assert!(!full_r.intersects(loop_r), "FULL overlaps LOOP");
     assert!(!full_r.intersects(cuts_r), "FULL overlaps 2 CUTS");
     assert!(!loop_r.intersects(cuts_r), "LOOP overlaps 2 CUTS");
     assert!(!cuts_r.intersects(render_r), "2 CUTS overlaps RENDER");
+    assert!(!aac_r.intersects(mp4_r), "AAC overlaps MP4");
     assert!(
-        render_r.right() <= aac_r.right() + 4.0,
-        "RENDER ({render_r:?}) pushed past AAC ({aac_r:?})"
+        render_r.right() <= mp4_r.right() + 6.0,
+        "RENDER ({render_r:?}) pushed past MP4 ({mp4_r:?})"
     );
 
     // Verify per-Cut progress display format during export.
@@ -2119,6 +2121,160 @@ fn cuts_waveform_overlays_detect_cuts_and_cue_markers_e2e() {
     let clamped = &app.state.session.as_ref().expect("session").cuts[0];
     assert_eq!(clamped.start_sec, 0.0);
     assert!(clamped.end_sec > clamped.start_sec);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mp4_pill_popover_persists_settings_and_shows_diagnostics() {
+    use roughcut_core::config::{ExportFormat, VideoAspect, VideoFps, VideoStyle};
+
+    let dir = temp_config_dir("mp4_popover");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    app.state.ui_mode = roughcut_core::config::UiMode::Master;
+    app.ffmpeg_available = true;
+    attach_dummy_session(&mut app);
+
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+    let size = egui::vec2(1020.0, 640.0);
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        ..Default::default()
+    };
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.text().to_owned())),
+            egui::Shape::Vec(v) => {
+                for child in v {
+                    collect_text(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn click_at(
+        ctx: &egui::Context,
+        app: &mut RoughCutApp,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) -> egui::FullOutput {
+        let down = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run(down, |ctx| app.update_ui(ctx));
+        let up = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run(up, |ctx| app.update_ui(ctx))
+    }
+
+    let texts_of = |out: &egui::FullOutput| {
+        let mut texts = Vec::new();
+        for s in &out.shapes {
+            collect_text(&s.shape, &mut texts);
+        }
+        texts
+    };
+    let find_text = |texts: &[(egui::Rect, String)], needle: &str| {
+        texts
+            .iter()
+            .find(|(_, t)| t == needle)
+            .map(|(r, _)| *r)
+            .unwrap_or_else(|| panic!("missing text '{needle}'"))
+    };
+
+    // Warm up layout so TopBottomPanel heights settle before inspecting text rects.
+    let _ = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    // 1. Toggle MP4 active via its micro-pill.
+    let out1 = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let t1 = texts_of(&out1);
+    let mp4_rect = find_text(&t1, "MP4");
+    let _ = click_at(&ctx, &mut app, size, mp4_rect.center());
+    assert!(app.state.export_config.formats.contains(&ExportFormat::Mp4));
+
+    // 2. Click the active gear trigger to open the inline popover.
+    let out2 = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let t2 = texts_of(&out2);
+    let gear_rect = find_text(&t2, "⚙");
+    let _ = click_at(&ctx, &mut app, size, gear_rect.center());
+    assert!(app.mp4_popover_open);
+
+    // 3. Select 16:9, Goniometer, and 24 fps; verify persistence to GlobalConfig.
+    let out3 = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let t3 = texts_of(&out3);
+    assert!(t3.iter().any(|(_, t)| t == "MP4 clip settings"));
+    let aspect_rect = find_text(&t3, "16:9");
+    let _ = click_at(&ctx, &mut app, size, aspect_rect.center());
+    let out4 = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let style_rect = find_text(&texts_of(&out4), "Goniometer");
+    let _ = click_at(&ctx, &mut app, size, style_rect.center());
+    let out5 = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let fps_rect = find_text(&texts_of(&out5), "24");
+    let _ = click_at(&ctx, &mut app, size, fps_rect.center());
+
+    let reloaded = ConfigStore::from_dir(&dir)
+        .load_global()
+        .expect("reload global config");
+    assert_eq!(reloaded.export.video.aspect, VideoAspect::Landscape16x9);
+    assert_eq!(reloaded.export.video.style, VideoStyle::Goniometer);
+    assert_eq!(reloaded.export.video.fps, VideoFps::Fps24);
+
+    // 4. Missing ffmpeg surfaces actionable diagnostic in popover and start_export.
+    app.ffmpeg_available = false;
+    let out_missing = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    assert!(
+        texts_of(&out_missing)
+            .iter()
+            .any(|(_, t)| t.contains("ffmpeg not found")),
+        "expected missing-ffmpeg diagnostic in MP4 popover"
+    );
+    app.start_export(false, &ctx);
+    assert!(matches!(
+        &app.state.export_state,
+        ExportUiState::Failed(msg) if msg.contains("ffmpeg")
+    ));
+
+    // 5. > 90 s scope shows actionable warning when ffmpeg is available.
+    app.ffmpeg_available = true;
+    app.state.export_state = ExportUiState::Idle;
+    if let Some(sess) = &mut app.state.session {
+        sess.probe.metadata.num_frames = 48_000 * 125;
+        sess.session = None;
+    }
+    let out_long = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+    assert!(
+        texts_of(&out_long)
+            .iter()
+            .any(|(_, t)| t.contains("> 90 s")),
+        "expected > 90 s warning in MP4 popover"
+    );
+    app.start_export(false, &ctx);
+    assert!(matches!(
+        &app.state.export_state,
+        ExportUiState::Failed(msg) if msg.contains("90 s")
+    ));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

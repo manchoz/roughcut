@@ -193,6 +193,8 @@ pub struct RoughCutApp {
     cut_detect_threshold_dbfs: f32,
     cut_detect_min_gap_sec: f64,
     pending_cut_replace: Option<PendingCutReplace>,
+    ffmpeg_available: bool,
+    mp4_popover_open: bool,
 }
 
 impl RoughCutApp {
@@ -258,6 +260,8 @@ impl RoughCutApp {
             cut_detect_threshold_dbfs: roughcut_core::dsp::DEFAULT_GAP_THRESHOLD_DBFS,
             cut_detect_min_gap_sec: roughcut_core::dsp::DEFAULT_MIN_GAP_SEC,
             pending_cut_replace: None,
+            ffmpeg_available: roughcut_core::export::find_ffmpeg_executable().is_some(),
+            mp4_popover_open: false,
         }
     }
 
@@ -688,6 +692,26 @@ impl RoughCutApp {
                 return;
             }
         };
+
+        if resolved.export.formats.contains(&ExportFormat::Mp4) {
+            let ffmpeg_ok = self.ffmpeg_available
+                && roughcut_core::export::find_ffmpeg_executable().is_some();
+            if !ffmpeg_ok {
+                let err = "ffmpeg is required for MP4 export. Install ffmpeg (e.g. brew install ffmpeg or apt install ffmpeg).".to_owned();
+                self.state.export_state = ExportUiState::Failed(err.clone());
+                self.state.status_toast = Some((err, true));
+                return;
+            }
+            if let Some(dur) = self.state.mp4_scope_duration_exceeds_limit() {
+                let limit = roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC;
+                let err = format!(
+                    "MP4 clip is {dur:.1} s (limit {limit:.0} s). Select a <= {limit:.0} s Loop or Cut, or set export.video.allow_long_video = true."
+                );
+                self.state.export_state = ExportUiState::Failed(err.clone());
+                self.state.status_toast = Some((err, true));
+                return;
+            }
+        }
 
         self.state.export_state = ExportUiState::Rendering(ProgressEvent::indeterminate(
             ProgressStage::Precondition,

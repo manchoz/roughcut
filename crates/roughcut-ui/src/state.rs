@@ -671,6 +671,37 @@ impl AppState {
         let _ = self.store.save_global(&self.global_config);
     }
 
+    /// Updates `global_config.export.video` from `export_config.video` and writes `config.toml`.
+    pub fn persist_video_export_config(&mut self) {
+        self.global_config.export.video = self.export_config.video;
+        self.save_global_config();
+    }
+
+    /// Returns `Some(duration_sec)` when `ExportFormat::Mp4` is selected, long video is not
+    /// explicitly allowed, and the active export scope exceeds `MAX_DEFAULT_VIDEO_DURATION_SEC`.
+    #[must_use]
+    pub fn mp4_scope_duration_exceeds_limit(&self) -> Option<f64> {
+        if !self.export_config.formats.contains(&ExportFormat::Mp4)
+            || self.export_config.video.allow_long_video
+        {
+            return None;
+        }
+        let sess = self.session.as_ref()?;
+        let max_dur = match self.effective_export_scope() {
+            ExportScope::Full => sess.duration_sec(),
+            ExportScope::Loop => {
+                let (start_sec, end_sec) = self.valid_loop_range_secs()?;
+                end_sec - start_sec
+            }
+            ExportScope::Cuts => self
+                .enabled_cuts()
+                .iter()
+                .map(|c| c.end_sec - c.start_sec)
+                .fold(0.0_f64, f64::max),
+        };
+        (max_dur > roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC).then_some(max_dur)
+    }
+
     /// Format-aware preview True-Peak ceiling (`-1.5 dBTP` when lossy-only, else `-1.0 dBTP`).
     #[must_use]
     pub fn active_preview_ceiling_dbtp(&self) -> f32 {
@@ -1622,6 +1653,96 @@ mod tests {
             .expect("apply with-silent");
         assert_eq!(effect3, SetupApplyEffect::ReloadSession);
         assert_eq!(state.session.as_ref().expect("session").tracks[0].name, "Kick");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mp4_video_config_persists_and_checks_scope_duration() {
+        use roughcut_core::config::{VideoAspect, VideoFps, VideoStyle};
+
+        let dir = temp_config_dir("mp4_video_cfg");
+        let store = ConfigStore::from_dir(&dir);
+        let mut state = AppState::new(store);
+
+        state.toggle_export_format(ExportFormat::Mp4);
+        assert!(state.export_config.formats.contains(&ExportFormat::Mp4));
+
+        state.export_config.video.aspect = VideoAspect::Landscape16x9;
+        state.export_config.video.style = VideoStyle::Goniometer;
+        state.export_config.video.fps = VideoFps::Fps24;
+        state.persist_video_export_config();
+
+        let reloaded = ConfigStore::from_dir(&dir)
+            .load_global()
+            .expect("reload global config");
+        assert_eq!(reloaded.export.video.aspect, VideoAspect::Landscape16x9);
+        assert_eq!(reloaded.export.video.style, VideoStyle::Goniometer);
+        assert_eq!(reloaded.export.video.fps, VideoFps::Fps24);
+
+        // Attach a 120 s session so Full exceeds the 90 s default limit.
+        let (mut session, analysis) = make_test_session(1);
+        Arc::make_mut(&mut session).metadata.num_frames = 48_000 * 120;
+        let probe = make_test_probe(&session);
+        let resolved = state.build_resolved_config(false).expect("resolved");
+        let raw_wf = WaveformOverview {
+            bins: vec![WaveformBin::default(); 4],
+            left_bins: vec![WaveformBin::default(); 4],
+            right_bins: vec![WaveformBin::default(); 4],
+            total_frames: session.metadata.num_frames,
+            sample_rate: 48_000,
+        };
+        let n_tracks = probe.tracks.len();
+        state.apply_probed_session(
+            probe,
+            0,
+            dir.join("long.roughcut.toml"),
+            false,
+            MetadataOverrides::default(),
+            &vec![0.0; n_tracks],
+            &vec![false; n_tracks],
+            resolved,
+            true,
+            &vec![false; n_tracks],
+        );
+        if let Some(s) = &mut state.session {
+            s.session = None;
+            s.analysis = Some(analysis);
+            s.raw_waveform = raw_wf;
+            s.is_ram_promoted = true;
+        }
+
+        assert!(state
+            .mp4_scope_duration_exceeds_limit()
+            .is_some_and(|d| (d - 120.0).abs() < 0.1));
+
+        // Selecting a <= 90 s Loop clears the warning.
+        if let Some(s) = &mut state.session {
+            s.loop_range = Some((0, 48_000 * 30));
+            s.loop_enabled = true;
+        }
+        assert!(state.set_export_scope(ExportScope::Loop));
+        assert!(state.mp4_scope_duration_exceeds_limit().is_none());
+
+        // Switching to Cuts with a > 90 s cut triggers warning again.
+        if let Some(s) = &mut state.session {
+            s.cuts = vec![CutDefinition {
+                title: "Long Cut".to_owned(),
+                start_sec: 0.0,
+                end_sec: 95.0,
+                enabled: true,
+                fade_in_ms: None,
+                fade_out_ms: None,
+            }];
+        }
+        assert!(state.set_export_scope(ExportScope::Cuts));
+        assert!(state
+            .mp4_scope_duration_exceeds_limit()
+            .is_some_and(|d| (d - 95.0).abs() < 0.1));
+
+        // Enabling allow_long_video suppresses the guardrail.
+        state.export_config.video.allow_long_video = true;
+        assert!(state.mp4_scope_duration_exceeds_limit().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -209,9 +209,18 @@ impl RoughCutApp {
                                         "AAC 256 kbps M4A (-1.5 dBTP if lossy-only)",
                                     ),
                                 ];
-                                const PILL_WIDTHS: [f32; 5] = [41.0, 42.0, 42.0, 42.0, 41.0];
+                                const PILL_WIDTHS: [f32; 5] = [32.0, 34.0, 30.0, 35.0, 30.0];
+                                const MP4_PILL_WIDTH: f32 = 43.0;
                                 let prev_ceiling = self.state.active_preview_ceiling_dbtp();
                                 let mut formats_changed = false;
+                                let mp4_active = self
+                                    .state
+                                    .export_config
+                                    .formats
+                                    .contains(&ExportFormat::Mp4);
+                                let mp4_duration_over =
+                                    self.state.mp4_scope_duration_exceeds_limit();
+                                let mut mp4_rect_opt = None;
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(ACTION_STACK_W, 22.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
@@ -232,8 +241,64 @@ impl RoughCutApp {
                                                 formats_changed = true;
                                             }
                                         }
+
+                                        let mp4_tip = if !self.ffmpeg_available {
+                                            "MP4 clip export requires ffmpeg (install via brew install ffmpeg or apt install ffmpeg). Right-click for clip settings.".to_owned()
+                                        } else if let Some(dur) = mp4_duration_over {
+                                            format!(
+                                                "MP4 clip is {dur:.1} s (limit 90 s). Select a <= 90 s Loop/Cut. Right-click or click gear for settings."
+                                            )
+                                        } else if mp4_active {
+                                            format!(
+                                                "MP4 H.264 + AAC clip ({} · {} · {} fps). Right-click or click gear for settings.",
+                                                self.state.export_config.video.aspect,
+                                                self.state.export_config.video.style,
+                                                self.state.export_config.video.fps,
+                                            )
+                                        } else {
+                                            "Audio-reactive MP4 clip (-1.5 dBTP if lossy-only). Right-click for settings.".to_owned()
+                                        };
+                                        let (rect, toggle_clicked, gear_clicked, right_clicked) =
+                                            draw_mp4_format_pill(
+                                                ui,
+                                                Mp4PillProps {
+                                                    active: mp4_active,
+                                                    accent,
+                                                    width: MP4_PILL_WIDTH,
+                                                    popover_open: self.mp4_popover_open,
+                                                    ffmpeg_available: self.ffmpeg_available,
+                                                    duration_over: mp4_duration_over.is_some(),
+                                                    tooltip: &mp4_tip,
+                                                },
+                                            );
+                                        mp4_rect_opt = Some(rect);
+                                        if toggle_clicked {
+                                            self.state.toggle_export_format(ExportFormat::Mp4);
+                                            formats_changed = true;
+                                            if !self
+                                                .state
+                                                .export_config
+                                                .formats
+                                                .contains(&ExportFormat::Mp4)
+                                            {
+                                                self.mp4_popover_open = false;
+                                            }
+                                        }
+                                        if gear_clicked || right_clicked {
+                                            self.mp4_popover_open = !self.mp4_popover_open;
+                                        }
                                     },
                                 );
+                                if let Some(mp4_rect) = mp4_rect_opt {
+                                    if self.mp4_popover_open {
+                                        self.draw_mp4_settings_popover(
+                                            ctx,
+                                            mp4_rect,
+                                            accent,
+                                            mp4_duration_over,
+                                        );
+                                    }
+                                }
                                 if formats_changed {
                                     let next_ceiling = self.state.active_preview_ceiling_dbtp();
                                     self.audio_engine.shared().set_ceiling_dbtp(next_ceiling);
@@ -687,4 +752,355 @@ fn draw_export_scope_bank(
     );
 
     result
+}
+
+struct Mp4PillProps<'a> {
+    active: bool,
+    accent: egui::Color32,
+    width: f32,
+    popover_open: bool,
+    ffmpeg_available: bool,
+    duration_over: bool,
+    tooltip: &'a str,
+}
+
+fn draw_mp4_format_pill(
+    ui: &mut egui::Ui,
+    props: Mp4PillProps<'_>,
+) -> (egui::Rect, bool, bool, bool) {
+    let Mp4PillProps {
+        active,
+        accent,
+        width,
+        popover_open,
+        ffmpeg_available,
+        duration_over,
+        tooltip,
+    } = props;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::hover());
+    let gear_w = if active { 14.0 } else { 0.0 };
+    let toggle_rect = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - gear_w, rect.bottom()));
+    let gear_rect = egui::Rect::from_min_max(egui::pos2(rect.right() - gear_w, rect.top()), rect.max);
+
+    let toggle_resp = ui
+        .interact(toggle_rect, ui.id().with("mp4_pill_toggle"), egui::Sense::click())
+        .on_hover_text(tooltip);
+    let gear_resp = active.then(|| {
+        ui.interact(gear_rect, ui.id().with("mp4_pill_gear"), egui::Sense::click())
+            .on_hover_text("MP4 clip settings (Aspect, Style, FPS)")
+    });
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let any_hovered = toggle_resp.hovered() || gear_resp.as_ref().is_some_and(egui::Response::hovered);
+        let fill = if active {
+            blend_color(egui::Color32::from_rgb(0x1D, 0x20, 0x25), accent, 0.14)
+        } else if any_hovered {
+            egui::Color32::from_rgb(0x1A, 0x1D, 0x22)
+        } else {
+            egui::Color32::from_rgb(0x13, 0x15, 0x19)
+        };
+        let inner_border = if active || popover_open {
+            blend_color(BORDER_SUBTLE, accent, 0.72)
+        } else if any_hovered {
+            TEXT_MUTED
+        } else {
+            with_alpha(BORDER_SUBTLE, 110)
+        };
+
+        painter.rect(
+            rect,
+            egui::Rounding::same(2.5),
+            fill,
+            egui::Stroke::new(1.0_f32, BORDER_DARK),
+        );
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            egui::Rounding::same(1.8),
+            egui::Stroke::new(0.9_f32, inner_border),
+        );
+
+        let led_color = if !active {
+            egui::Color32::from_rgb(0x28, 0x2B, 0x32)
+        } else if !ffmpeg_available {
+            CLIP_RED
+        } else if duration_over {
+            AMBER_LED
+        } else {
+            accent
+        };
+        let led_rect = egui::Rect::from_center_size(
+            egui::pos2(toggle_rect.center().x, rect.top() + 3.2),
+            egui::vec2(14.0, 2.0),
+        );
+        painter.rect_filled(led_rect, egui::Rounding::same(1.0), led_color);
+
+        painter.text(
+            egui::pos2(toggle_rect.center().x, rect.center().y + 1.5),
+            egui::Align2::CENTER_CENTER,
+            "MP4",
+            egui::FontId::new(9.0, egui::FontFamily::Proportional),
+            if active {
+                TEXT_PRIMARY
+            } else if toggle_resp.hovered() {
+                TEXT_ENGRAVED
+            } else {
+                TEXT_MUTED
+            },
+        );
+
+        if let Some(ref g_resp) = gear_resp {
+            painter.line_segment(
+                [
+                    egui::pos2(gear_rect.left(), rect.top() + 3.0),
+                    egui::pos2(gear_rect.left(), rect.bottom() - 3.0),
+                ],
+                egui::Stroke::new(0.8_f32, with_alpha(BORDER_SUBTLE, 130)),
+            );
+            if popover_open || g_resp.hovered() {
+                painter.rect_filled(
+                    gear_rect.shrink(1.5),
+                    egui::Rounding::same(1.5),
+                    with_alpha(accent, if popover_open { 42 } else { 22 }),
+                );
+            }
+            painter.text(
+                egui::pos2(gear_rect.center().x, rect.center().y + 0.5),
+                egui::Align2::CENTER_CENTER,
+                "⚙",
+                egui::FontId::new(9.5, egui::FontFamily::Proportional),
+                if popover_open || g_resp.hovered() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_MUTED
+                },
+            );
+            if g_resp.has_focus() {
+                paint_focus_ring(painter, gear_rect, 2.0);
+            }
+        }
+
+        if toggle_resp.has_focus() {
+            paint_focus_ring(painter, toggle_rect, 3.0);
+        }
+    }
+
+    let gear_clicked = gear_resp.as_ref().is_some_and(egui::Response::clicked);
+    let right_clicked = toggle_resp.secondary_clicked()
+        || gear_resp.as_ref().is_some_and(egui::Response::secondary_clicked);
+    (rect, toggle_resp.clicked(), gear_clicked, right_clicked)
+}
+
+impl RoughCutApp {
+    fn draw_mp4_settings_popover(
+        &mut self,
+        ctx: &egui::Context,
+        anchor_rect: egui::Rect,
+        accent: egui::Color32,
+        duration_over: Option<f64>,
+    ) {
+        use roughcut_core::config::{VideoAspect, VideoFps, VideoStyle};
+
+        let popover_w = 276.0_f32;
+        let est_h = if !self.ffmpeg_available || duration_over.is_some() {
+            168.0
+        } else {
+            132.0
+        };
+        let pos = egui::pos2(
+            (anchor_rect.right() - popover_w).max(8.0),
+            (anchor_rect.top() - est_h - 6.0).max(8.0),
+        );
+
+        let area_resp = egui::Area::new(egui::Id::new("mp4_settings_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER_DARK))
+                    .rounding(egui::Rounding::same(4.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                    .shadow(egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, 4.0),
+                        blur: 14.0,
+                        spread: 0.0,
+                        color: egui::Color32::from_black_alpha(135),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(popover_w - 20.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 5.0);
+
+                        let mut changed = false;
+
+                        ui.label(
+                            egui::RichText::new("MP4 clip settings")
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+
+                        // Aspect row
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [42.0, 20.0],
+                                egui::Label::new(
+                                    egui::RichText::new("Aspect").size(10.0).color(TEXT_MUTED),
+                                ),
+                            );
+                            for (aspect, label) in [
+                                (VideoAspect::Vertical9x16, "9:16"),
+                                (VideoAspect::Square1x1, "1:1"),
+                                (VideoAspect::Landscape16x9, "16:9"),
+                            ] {
+                                let selected = self.state.export_config.video.aspect == aspect;
+                                if draw_popover_option(ui, label, selected, accent, true).clicked()
+                                    && !selected
+                                {
+                                    self.state.export_config.video.aspect = aspect;
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        // Style rows (compact 3×2 grid)
+                        ui.horizontal_top(|ui| {
+                            ui.add_sized(
+                                [42.0, 20.0],
+                                egui::Label::new(
+                                    egui::RichText::new("Style").size(10.0).color(TEXT_MUTED),
+                                ),
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                ui.horizontal(|ui| {
+                                    for (style, label) in [
+                                        (VideoStyle::Auto, "Auto"),
+                                        (VideoStyle::Ribbon, "Ribbon"),
+                                        (VideoStyle::Crt, "CRT"),
+                                    ] {
+                                        let selected =
+                                            self.state.export_config.video.style == style;
+                                        if draw_popover_option(ui, label, selected, accent, false)
+                                            .clicked()
+                                            && !selected
+                                        {
+                                            self.state.export_config.video.style = style;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    for (style, label) in [
+                                        (VideoStyle::Terrain, "Terrain"),
+                                        (VideoStyle::Goniometer, "Goniometer"),
+                                        (VideoStyle::Mirror, "Mirror"),
+                                    ] {
+                                        let selected =
+                                            self.state.export_config.video.style == style;
+                                        if draw_popover_option(ui, label, selected, accent, false)
+                                            .clicked()
+                                            && !selected
+                                        {
+                                            self.state.export_config.video.style = style;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            });
+                        });
+
+                        // FPS row
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [42.0, 20.0],
+                                egui::Label::new(
+                                    egui::RichText::new("FPS").size(10.0).color(TEXT_MUTED),
+                                ),
+                            );
+                            for (fps, label) in [(VideoFps::Fps30, "30"), (VideoFps::Fps24, "24")] {
+                                let selected = self.state.export_config.video.fps == fps;
+                                if draw_popover_option(ui, label, selected, accent, true).clicked()
+                                    && !selected
+                                {
+                                    self.state.export_config.video.fps = fps;
+                                    changed = true;
+                                }
+                            }
+                        });
+
+                        if changed {
+                            self.state.persist_video_export_config();
+                            self.reset_done_export_state();
+                        }
+
+                        if !self.ffmpeg_available || duration_over.is_some() {
+                            ui.add_space(2.0);
+                            let (sep_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [sep_rect.left_center(), sep_rect.right_center()],
+                                egui::Stroke::new(0.8_f32, with_alpha(BORDER_SUBTLE, 110)),
+                            );
+                            ui.add_space(2.0);
+                            if !self.ffmpeg_available {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "ffmpeg not found. Install ffmpeg to export MP4.",
+                                    )
+                                    .size(9.5)
+                                    .color(CLIP_RED),
+                                );
+                            } else if let Some(dur) = duration_over {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Scope is {dur:.0} s (> 90 s). Select a <= 90 s Loop or Cut."
+                                    ))
+                                    .size(9.5)
+                                    .color(AMBER_LED),
+                                );
+                            }
+                        }
+                    });
+            });
+
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer.interact_pos().is_some_and(|p| {
+                    !area_resp.response.rect.contains(p) && !anchor_rect.contains(p)
+                })
+        });
+        if esc_pressed || clicked_outside {
+            self.mp4_popover_open = false;
+        }
+    }
+}
+
+fn draw_popover_option(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    accent: egui::Color32,
+    mono: bool,
+) -> egui::Response {
+    let text = egui::RichText::new(label)
+        .size(9.5)
+        .color(if selected { TEXT_PRIMARY } else { TEXT_MUTED });
+    let text = if mono { text.monospace() } else { text };
+    let btn = egui::Button::new(text)
+        .min_size(egui::vec2(38.0, 20.0))
+        .fill(if selected {
+            with_alpha(accent, 34)
+        } else {
+            BG_RECESS
+        })
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            if selected { accent } else { BORDER_DARK },
+        ))
+        .rounding(egui::Rounding::same(2.5));
+    ui.add(btn)
 }

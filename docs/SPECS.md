@@ -100,7 +100,7 @@ Before entering the selected Master Flavor, an **Auto-Calibrate** gain stage (`[
 Supports simultaneous multi-target rendering in a single pass (e.g., `--out wav,mp3-hq,aac`), with **format-aware True-Peak ceilings** in all modes. FLAVOR and MATCH default to -14.0 LUFS integrated. RAW skips normalization.
 
 * **-1.0 dBTP** for lossless targets (`wav`, `flac`).
-* **-1.5 dBTP** applied automatically prior to lossy encoding (`mp3`, `aac`) to prevent inter-sample clipping.
+* **-1.5 dBTP** applied automatically prior to lossy encoding (`mp3`, `aac`, `mp4`) to prevent inter-sample clipping.
 
 ### Output Profiles
 
@@ -110,6 +110,7 @@ Supports simultaneous multi-target rendering in a single pass (e.g., `--out wav,
 4. `mp3-chat`: ~192 kbps VBR (`-V 2`) balanced for fast messenger sharing.
 5. `mp3-light`: ~128 kbps VBR (`-V 5`) for long marathon jams under upload caps.
 6. `aac`: `.m4a` LC-AAC 256 kbps VBR (via native `/usr/bin/afconvert` on macOS, Media Foundation on Windows, or `ffmpeg` fallback).
+7. `mp4`: `.mp4` audio-reactive H.264 + LC-AAC video clip (`yuv420p`, BT.709, Main L4.1, `-bf 0`, `+faststart`, 48 kHz AAC-LC) rendered in pure Rust (`tiny-skia` + `ab_glyph`) and muxed via external `ffmpeg` with OS-aware H.264 fallback (`h264_videotoolbox` / `h264_mf` → `libx264` → `libopenh264`). Enforces a default **90 s** clip-duration guardrail (`allow_long_video` / `--allow-long-video` override). See [ADR-0003](adr/0003-mp4-video-export-architecture.md).
 
 ### Smart Export Features
 
@@ -134,6 +135,7 @@ Managed via `directories` in OS-standard config paths (`~/.config/roughcut/` on 
 
 * **Session Sidecar (`<session>.roughcut.toml`):** Optional file saved next to the audio source storing session-specific overrides (track mutes/solos, trim tweaks, chosen flavor).
 * **UI Mode Persistence:** `config.toml` persists `ui.mode` (`UiMode { Player, Master }`, defaulting to `Master` on fresh install; no CLI override flags required).
+* **Video Export Defaults (`[export.video]`):** `config.toml` persists `[export.video]` defaults for `ExportFormat::Mp4`: `aspect` (`"9:16" | "1:1" | "16:9"`, default `"9:16"`), `style` (`"auto" | "ribbon" | "crt" | "terrain" | "goniometer" | "mirror"`, default `"auto"`), `fps` (`30 | 24`, default `30`), and `allow_long_video` (default `false`). Session sidecars may override individual fields via `[export.video]`.
 * **Precedence Order (lowest to highest):** Built-in defaults → `config.toml` → `setup`/`flavor` profiles → session sidecar → CLI flags / live GUI state. Explicit per-track `trim_db` or `tame` overrides loaded from a Setup Profile or session sidecar mark that track `user_touched = true` so asynchronous Pass 1 reconciliation never overwrites them.
 
 ---
@@ -159,7 +161,7 @@ Managed via `directories` in OS-standard config paths (`~/.config/roughcut/` on 
     * *Left Collapsible `STEMS` Drawer:* Per-track mini level meter, `M` (Mute), `S` (Solo), **`TAME`** toggle with amber LED, `PAN` knob, `TRIM` knob + dB readout.
     * *Top Bar:* `[STEMS]`, `[OPEN ▾]`, `[SPECTRUM]` (with 5-bar icon, `MASTER` session loaded), `Rough/Cut` branding, `PLAYER | MASTER` toggle, **Setup Profile** dropdown (`+` save), and 5 hardware-style **Flavor** radio buttons (`SWISS 71`, `TUBE 60`, `BRIT 70`, `US 2520`, `VCA BUS`).
     * *Center:* **Dual-layer Waveform Overview** (raw grey envelope vs processed Flavor-colored envelope) with playhead scrub, loop selection, and 3 clickable energy-peak markers; optional collapsible 31-band ISO 1/3-octave **Master RTA** split pane (`110..=180 px`, collapsed by default, persisted in `GlobalConfig.ui.rta_open`) tapping post-limiter, post-**Mono Check**, pre-`Monitor Gain` stereo power-averaged audio via an `AtomicBool`-gated `rtrb` ring buffer with optional loudness-matched **Match Reference** overlay when `FLAVOR` is active.
-    * *Bottom Bar:* 4 rotary knobs (`DRIVE`, `GLUE`, `TONE`, `WIDTH`), **Gain Reduction (GR) VU Meter** (300 ms VU ballistics), **`MATCH | FLAVOR | RAW`** switch with live limiter telemetry in all positions, quick format toggle chips (`[WAV]`, `[FLAC]`, `[MP3-320]`, `[MP3-CHAT]`, `[AAC]`), and one-click **`[ RENDER ]`** (disabled with `Analyzing…` status until Pass 1 completes).
+    * *Bottom Bar:* 4 rotary knobs (`DRIVE`, `GLUE`, `TONE`, `WIDTH`), **Gain Reduction (GR) VU Meter** (300 ms VU ballistics), **`MATCH | FLAVOR | RAW`** switch with live limiter telemetry in all positions, quick format toggle chips (`[WAV]`, `[FLAC]`, `[320]`, `[CHAT]`, `[AAC]`, `[MP4]`; right-click `[MP4]` or click its gear icon when active to configure and persist `Aspect`, `Style`, and `FPS` to `[export.video]`, with actionable diagnostics when `ffmpeg` is missing or the active scope exceeds `90 s`), `FULL | LOOP | CUTS (N)` scope bank, and one-click **`[ RENDER ]`** (disabled with `Analyzing…` status until Pass 1 completes).
     * During playback, `ModeCrossfader` transitions between PLAYER and MASTER over 15 ms. PLAYER and settled RAW share one dry signal. At a silent start or resume, select the requested path before the first sample. See `FEASIBILITY.md` §4 for overlapping transitions and filter state. Entering MASTER before Pass 1 completes starts with neutral Auto-Calibrate and ramps over approximately 300 ms once analysis finishes.
     * In MATCH and RAW, display zero flavor gain reduction. The limiter follows the switch, so its LED and numeric reading remain live. The waveform RAW outline is a separate display setting.
 * **Mode-Scoped Keyboard Shortcuts (suppressed when text input has focus):**
@@ -171,7 +173,7 @@ Managed via `directories` in OS-standard config paths (`~/.config/roughcut/` on 
 ### `roughcut-cli` (`roughcut`)
 
 * Exposes full core functionality headlessly:
-  `roughcut <input_path> [--setup <name>] [--flavor <swiss-71|tube-60|brit-70|us-2520|vca-bus>] [--auto-trim <linked|independent|off>] [--drive <0..1>] [--glue <0..1>] [--tone <-1..1>] [--width <0..2>] [--bypass[=matched|raw]] [--out <formats>] [--max-size <MB>] [--trim-silence]`
+  `roughcut <input_path> [--setup <name>] [--flavor <swiss-71|tube-60|brit-70|us-2520|vca-bus>] [--auto-trim <linked|independent|off>] [--drive <0..1>] [--glue <0..1>] [--tone <-1..1>] [--width <0..2>] [--bypass[=matched|raw]] [--out <formats>] [--max-size <MB>] [--trim-silence] [--video-aspect <9:16|1:1|16:9>] [--video-style <auto|ribbon|crt|terrain|goniometer|mirror>] [--video-fps <30|24>] [--allow-long-video]`
 * Omission selects FLAVOR. Bare `--bypass` selects MATCH without consuming the positional input. Explicit values require `=`. See [dry reference examples](USAGE.md#match-and-raw-dry-references).
 * Utility flags: `--init-config`, `--inspect` (prints metadata, `acid` BPM, active `.tp7/`/`wv` channels, LUFS, Crest Factor), `--save-session`.
 
