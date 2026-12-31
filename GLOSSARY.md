@@ -51,3 +51,11 @@ _Avoid_: Spectrum view, EQ analyzer, stem spectrum
 **Match Reference**:
 An optional loudness-matched dry spectral overlay (`MATCH REF`) drawn over the **Master RTA** when a **Flavor** is active, isolating tonal balance changes from level differences.
 _Avoid_: Ghost curve, dry curve, raw spectrum
+
+**Cut**:
+A named time range within a **Session** marked for mastering and export as an individual song or take.
+_Avoid_: Region, slice, segment, take
+
+**Cue Marker**:
+A read-only point timestamp embedded in a **Session**'s source metadata, distinct from an exportable **Cut**.
+_Avoid_: Split marker, bookmark, chapter
