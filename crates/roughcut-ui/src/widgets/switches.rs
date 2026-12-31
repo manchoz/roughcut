@@ -17,17 +17,17 @@ pub fn draw_flavor_toggle_pill(
 ) -> egui::Response {
     let upper = label.to_ascii_uppercase();
     let font = egui::FontId::new(
-        if compact { 9.5 } else { 10.5 },
+        if compact { 9.0 } else { 10.5 },
         egui::FontFamily::Proportional,
     );
     let galley = ui.painter().layout_no_wrap(upper, font, TEXT_PRIMARY);
 
-    let track_w = 22.0;
-    let track_h = 12.0;
-    let pad_left = if compact { 5.0 } else { 8.0 };
-    let gap = if compact { 4.0 } else { 7.0 };
-    let pad_right = if compact { 6.0 } else { 9.0 };
-    let min_w = if compact { 68.0 } else { 88.0 };
+    let track_w = if compact { 18.0 } else { 22.0 };
+    let track_h = if compact { 10.0 } else { 12.0 };
+    let pad_left = if compact { 4.0 } else { 8.0 };
+    let gap = if compact { 3.0 } else { 7.0 };
+    let pad_right = if compact { 4.0 } else { 9.0 };
+    let min_w = if compact { 58.0 } else { 88.0 };
     let pill_w = (pad_left + track_w + gap + galley.size().x + pad_right).max(min_w);
     let pill_h = 28.0;
 

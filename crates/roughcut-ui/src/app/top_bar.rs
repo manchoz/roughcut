@@ -216,8 +216,8 @@ impl RoughCutApp {
                     egui::pos2(bar_rect.right(), bar_rect.bottom() - 2.0),
                 );
                 let right_inner = egui::Rect::from_min_max(
-                    right_rect.min + egui::vec2(14.0, 14.0),
-                    right_rect.max - egui::vec2(12.0, 14.0),
+                    right_rect.min + egui::vec2(8.0, 14.0),
+                    right_rect.max - egui::vec2(8.0, 14.0),
                 );
                 let mut right_ui = ui.new_child(
                     egui::UiBuilder::new()
@@ -278,7 +278,7 @@ impl RoughCutApp {
                 subtle_embossed_layout_job(&mut right_ui, brand_job);
 
                 // Distinct separation + vertical anodized divider.
-                let div_pad = if compact_header { 3.0 } else { 8.0 };
+                let div_pad = if compact_header { 1.0 } else { 8.0 };
                 right_ui.add_space(div_pad);
                 let (div_rect, _) =
                     right_ui.allocate_exact_size(egui::vec2(2.0, 26.0), egui::Sense::hover());
@@ -370,9 +370,61 @@ impl RoughCutApp {
                     right_ui.spacing_mut().item_spacing.x = base_spacing;
                 }
 
-                // Far-right compact utility buttons (`AUDIO` then `PRESETS`)
+                // Far-right compact utility buttons (`CUTS` drawer toggle at right edge, then `AUDIO`, `PRESETS`).
                 right_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = if avail_right >= 725.0 { 6.0 } else { 4.0 };
+
+                    if !is_player && self.state.session.is_some() {
+                        let cuts_count =
+                            self.state.session.as_ref().map_or(0, |s| s.cuts.len());
+                        let cuts_open = self.state.cuts_drawer_open;
+                        let cuts_lbl = if cuts_count > 0 {
+                            format!("CUTS {cuts_count}")
+                        } else {
+                            "CUTS".to_owned()
+                        };
+                        let cuts_btn = egui::Button::new(
+                            egui::RichText::new(cuts_lbl)
+                                .size(if compact_header { 10.5 } else { 11.5 })
+                                .strong()
+                                .color(if cuts_open {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_ENGRAVED
+                                }),
+                        )
+                        .min_size(egui::vec2(
+                            if cuts_count > 0 {
+                                if compact_header { 58.0 } else { 68.0 }
+                            } else if compact_header {
+                                46.0
+                            } else {
+                                54.0
+                            },
+                            28.0,
+                        ))
+                        .fill(if cuts_open {
+                            with_alpha(accent, 34)
+                        } else {
+                            BG_RECESS
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if cuts_open {
+                                with_alpha(accent, 140)
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .rounding(egui::Rounding::same(3.0));
+                        if ui
+                            .add(cuts_btn)
+                            .on_hover_text("Toggle CUTS drawer")
+                            .clicked()
+                        {
+                            self.state.cuts_drawer_open = !self.state.cuts_drawer_open;
+                        }
+                    }
 
                     // `AUDIO` menu button with amber resampling / red error LED dot
                     let audio_dot = if telemetry.stream_error {

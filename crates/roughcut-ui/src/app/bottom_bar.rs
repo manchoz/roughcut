@@ -644,7 +644,14 @@ fn draw_export_scope_bank(
             egui::pos2(bank_rect.left(), bank_rect.top() + row_h),
             egui::vec2(bank_rect.width(), row_h),
         );
-        let cuts_label = format!("CUTS ({enabled_cuts_count})");
+        let cuts_label = format!(
+            "{enabled_cuts_count} {}",
+            if enabled_cuts_count == 1 {
+                "CUT"
+            } else {
+                "CUTS"
+            }
+        );
         let cuts_tip = format!("Batch-render {enabled_cuts_count} enabled Cut(s) in a single pass");
         if draw_segment(
             ui,

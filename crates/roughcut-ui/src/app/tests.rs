@@ -1646,7 +1646,7 @@ fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
         "expected + From Loop button"
     );
 
-    // Check FULL, LOOP, CUTS (2), and RENDER labels do not overlap at 1020x640.
+    // Check FULL, LOOP, 2 CUTS, and RENDER labels do not overlap at 1020x640.
     let find_rect = |needle: &str| {
         texts
             .iter()
@@ -1658,15 +1658,21 @@ fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
     let loop_r = find_rect("LOOP");
     let cuts_r = texts
         .iter()
-        .find(|(r, t)| t == "CUTS (2)" && r.top() > 500.0)
+        .find(|(r, t)| t == "2 CUTS" && r.top() > 500.0)
         .map(|(r, _)| *r)
-        .expect("missing bottom-bar CUTS (2) scope label");
+        .expect("missing bottom-bar 2 CUTS scope label");
+    let top_cuts_r = texts
+        .iter()
+        .find(|(r, t)| t == "CUTS 2" && r.top() < 62.0)
+        .map(|(r, _)| *r)
+        .expect("missing top-bar CUTS 2 drawer toggle");
+    assert!(top_cuts_r.right() <= 1020.0, "top-bar CUTS 2 overflowed: {top_cuts_r:?}");
     let render_r = find_rect("RENDER");
     let aac_r = find_rect("AAC");
     assert!(!full_r.intersects(loop_r), "FULL overlaps LOOP");
-    assert!(!full_r.intersects(cuts_r), "FULL overlaps CUTS (2)");
-    assert!(!loop_r.intersects(cuts_r), "LOOP overlaps CUTS (2)");
-    assert!(!cuts_r.intersects(render_r), "CUTS (2) overlaps RENDER");
+    assert!(!full_r.intersects(cuts_r), "FULL overlaps 2 CUTS");
+    assert!(!loop_r.intersects(cuts_r), "LOOP overlaps 2 CUTS");
+    assert!(!cuts_r.intersects(render_r), "2 CUTS overlaps RENDER");
     assert!(
         render_r.right() <= aac_r.right() + 4.0,
         "RENDER ({render_r:?}) pushed past AAC ({aac_r:?})"
