@@ -464,7 +464,11 @@ impl AppState {
         if total == 0 {
             return None;
         }
-        let start_frame = ((cut.start_sec.max(0.0) * sr).round() as usize).min(total.saturating_sub(1));
+        let raw_start = (cut.start_sec.max(0.0) * sr).round() as usize;
+        if raw_start >= total {
+            return None;
+        }
+        let start_frame = raw_start;
         let end_frame = ((cut.end_sec.max(0.0) * sr).round() as usize)
             .max(start_frame + 1)
             .min(total);

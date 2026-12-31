@@ -61,15 +61,7 @@ impl RoughCutApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    let close_btn = egui::Button::new(
-                                        egui::RichText::new("×")
-                                            .size(13.0)
-                                            .color(TEXT_MUTED),
-                                    )
-                                    .min_size(egui::vec2(20.0, 20.0))
-                                    .fill(BG_PANEL)
-                                    .stroke(egui::Stroke::new(1.0_f32, BORDER_DARK))
-                                    .rounding(egui::Rounding::same(3.0));
+                                    let close_btn = small_icon_btn("×", TEXT_MUTED, BORDER_DARK);
                                     if ui
                                         .add(close_btn)
                                         .on_hover_text("Collapse CUTS drawer")
@@ -177,7 +169,11 @@ impl RoughCutApp {
                                         let resp = ui.add_sized(
                                             egui::vec2(title_w, 20.0),
                                             egui::TextEdit::singleline(&mut title)
-                                                .id(ui.id().with(("cut_title_edit", idx)))
+                                                .id(ui.id().with((
+                                                    "cut_title_edit",
+                                                    cut.start_sec.to_bits(),
+                                                    cut.end_sec.to_bits(),
+                                                )))
                                                 .font(egui::FontId::new(
                                                     11.0,
                                                     egui::FontFamily::Proportional,
@@ -209,15 +205,7 @@ impl RoughCutApp {
                                             audition_idx = Some(idx);
                                         }
 
-                                        let del_btn = egui::Button::new(
-                                            egui::RichText::new("×")
-                                                .size(12.0)
-                                                .color(TEXT_MUTED),
-                                        )
-                                        .min_size(egui::vec2(20.0, 20.0))
-                                        .fill(BG_RECESS)
-                                        .stroke(egui::Stroke::new(1.0_f32, BORDER_DARK))
-                                        .rounding(egui::Rounding::same(3.0));
+                                        let del_btn = small_icon_btn("×", TEXT_MUTED, BORDER_DARK);
                                         if ui
                                             .add(del_btn)
                                             .on_hover_text("Delete Cut")
@@ -227,7 +215,7 @@ impl RoughCutApp {
                                         }
                                     });
 
-                                    // Row 2: track index, start–end timestamps, and duration.
+                                    // Row 2: Cut index, start–end timestamps, and duration.
                                     ui.add_space(2.0);
                                     let dur = (cut.end_sec - cut.start_sec).max(0.0);
                                     let meta_line = format!(
@@ -282,7 +270,7 @@ impl RoughCutApp {
         if let Some(idx) = audition_idx {
             if let Some((start_frame, end_frame)) = self.state.audition_cut(idx) {
                 self.set_loop_range(Some((start_frame, end_frame)));
-                self.audio_engine.seek(start_frame);
+                self.seek_clamped(start_frame);
             }
         }
         if let Some(idx) = delete_idx {
@@ -291,6 +279,14 @@ impl RoughCutApp {
             }
         }
     }
+}
+
+fn small_icon_btn(label: &str, color: egui::Color32, border: egui::Color32) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(label).size(12.0).color(color))
+        .min_size(egui::vec2(20.0, 20.0))
+        .fill(BG_RECESS)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .rounding(egui::Rounding::same(3.0))
 }
 
 fn format_cut_timestamp(sec: f64) -> String {

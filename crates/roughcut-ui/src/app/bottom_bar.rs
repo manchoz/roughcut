@@ -337,7 +337,6 @@ impl RoughCutApp {
                             effective_scope,
                             loop_tag.as_deref(),
                             enabled_cuts_count,
-                            bank_w,
                             accent,
                         );
                         ui.allocate_ui(egui::vec2(render_w, 40.0), |ui| {
@@ -499,18 +498,19 @@ impl RoughCutApp {
     }
 }
 
-/// Recessed `FULL / LOOP` (or `FULL | LOOP` + `CUTS (N)`) selector bank alongside `RENDER`.
+/// Recessed `FULL / LOOP` (or `FULL | LOOP` + `Cuts (N)`) selector bank alongside `RENDER`.
 /// Returns `Some(new_scope)` when the user clicks an enabled segment.
 fn draw_export_scope_bank(
     ui: &mut egui::Ui,
     scope: ExportScope,
     loop_tag: Option<&str>,
     enabled_cuts_count: usize,
-    bank_w: f32,
     accent: egui::Color32,
 ) -> Option<ExportScope> {
     let has_loop = loop_tag.is_some();
     let has_cuts = enabled_cuts_count > 0;
+    let bank_w = if has_cuts { 96.0 } else { 74.0 };
+    let font_size = if has_cuts { 9.0 } else { 9.5 };
     let (bank_rect, _) =
         ui.allocate_exact_size(egui::vec2(bank_w, 40.0), egui::Sense::hover());
     if !ui.is_rect_visible(bank_rect) {
@@ -588,7 +588,7 @@ fn draw_export_scope_bank(
             egui::pos2(inner.center().x + 1.5, inner.center().y),
             egui::Align2::CENTER_CENTER,
             label,
-            egui::FontId::new(9.0, egui::FontFamily::Monospace),
+            egui::FontId::new(font_size, egui::FontFamily::Monospace),
             text_color,
         );
         if resp.has_focus() {
@@ -597,42 +597,55 @@ fn draw_export_scope_bank(
         enabled && resp.clicked()
     };
 
-    if has_cuts {
+    let (full_rect, loop_rect) = if has_cuts {
         let half_w = bank_rect.width() * 0.5;
-        let full_rect = egui::Rect::from_min_size(bank_rect.min, egui::vec2(half_w, row_h));
-        let loop_rect = egui::Rect::from_min_size(
-            egui::pos2(bank_rect.left() + half_w, bank_rect.top()),
-            egui::vec2(half_w, row_h),
-        );
+        (
+            egui::Rect::from_min_size(bank_rect.min, egui::vec2(half_w, row_h)),
+            egui::Rect::from_min_size(
+                egui::pos2(bank_rect.left() + half_w, bank_rect.top()),
+                egui::vec2(half_w, row_h),
+            ),
+        )
+    } else {
+        (
+            egui::Rect::from_min_size(bank_rect.min, egui::vec2(bank_rect.width(), row_h)),
+            egui::Rect::from_min_size(
+                egui::pos2(bank_rect.left(), bank_rect.top() + row_h),
+                egui::vec2(bank_rect.width(), row_h),
+            ),
+        )
+    };
+
+    if draw_segment(
+        ui,
+        0,
+        full_rect,
+        "FULL",
+        scope == ExportScope::Full,
+        true,
+        "Export the entire Session",
+    ) {
+        result = Some(ExportScope::Full);
+    }
+    if draw_segment(
+        ui,
+        1,
+        loop_rect,
+        "LOOP",
+        scope == ExportScope::Loop && has_loop,
+        has_loop,
+        loop_tip.as_str(),
+    ) {
+        result = Some(ExportScope::Loop);
+    }
+
+    if has_cuts {
         let cuts_rect = egui::Rect::from_min_size(
             egui::pos2(bank_rect.left(), bank_rect.top() + row_h),
             egui::vec2(bank_rect.width(), row_h),
         );
         let cuts_label = format!("Cuts ({enabled_cuts_count})");
         let cuts_tip = format!("Batch-render {enabled_cuts_count} enabled Cut(s) in a single pass");
-
-        if draw_segment(
-            ui,
-            0,
-            full_rect,
-            "FULL",
-            scope == ExportScope::Full,
-            true,
-            "Export the entire Session",
-        ) {
-            result = Some(ExportScope::Full);
-        }
-        if draw_segment(
-            ui,
-            1,
-            loop_rect,
-            "LOOP",
-            scope == ExportScope::Loop && has_loop,
-            has_loop,
-            loop_tip.as_str(),
-        ) {
-            result = Some(ExportScope::Loop);
-        }
         if draw_segment(
             ui,
             2,
@@ -646,7 +659,7 @@ fn draw_export_scope_bank(
         }
 
         // Vertical divider between FULL and LOOP.
-        let mid_x = bank_rect.left() + half_w;
+        let mid_x = bank_rect.left() + bank_rect.width() * 0.5;
         ui.painter().line_segment(
             [
                 egui::pos2(mid_x, bank_rect.top() + 2.0),
@@ -654,34 +667,6 @@ fn draw_export_scope_bank(
             ],
             egui::Stroke::new(1.0_f32, BORDER_DARK),
         );
-    } else {
-        let full_rect = egui::Rect::from_min_size(bank_rect.min, egui::vec2(bank_rect.width(), row_h));
-        let loop_rect = egui::Rect::from_min_size(
-            egui::pos2(bank_rect.left(), bank_rect.top() + row_h),
-            egui::vec2(bank_rect.width(), row_h),
-        );
-        if draw_segment(
-            ui,
-            0,
-            full_rect,
-            "FULL",
-            scope == ExportScope::Full,
-            true,
-            "Export the entire Session",
-        ) {
-            result = Some(ExportScope::Full);
-        }
-        if draw_segment(
-            ui,
-            1,
-            loop_rect,
-            "LOOP",
-            scope == ExportScope::Loop && has_loop,
-            has_loop,
-            loop_tip.as_str(),
-        ) {
-            result = Some(ExportScope::Loop);
-        }
     }
 
     // Engraved horizontal divider between top and bottom rows.

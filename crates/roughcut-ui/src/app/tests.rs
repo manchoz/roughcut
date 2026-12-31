@@ -1695,5 +1695,10 @@ fn cuts_drawer_crud_sidecar_roundtrip_scope_and_min_viewport_layout() {
         "Finale"
     );
 
+    // Out-of-range Cut audition returns None instead of clamping to EOF.
+    app.state
+        .set_session_cuts(vec![CutDefinition::new("PastEnd", 99.0, 105.0)]);
+    assert!(app.state.audition_cut(0).is_none());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
