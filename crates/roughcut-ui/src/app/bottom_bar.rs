@@ -1032,7 +1032,10 @@ impl RoughCutApp {
                             self.reset_done_export_state();
                         }
 
-                        if !self.ffmpeg_available || duration_over.is_some() {
+                        let show_footer = !self.ffmpeg_available
+                            || duration_over.is_some()
+                            || self.state.export_config.video.allow_long_video;
+                        if show_footer {
                             ui.add_space(2.0);
                             let (sep_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), 1.0),
@@ -1049,12 +1052,62 @@ impl RoughCutApp {
                                         .size(9.5)
                                         .color(CLIP_RED),
                                 );
-                            } else if let Some(dur) = duration_over {
-                                ui.label(
-                                    egui::RichText::new(mp4_duration_limit_msg(dur))
-                                        .size(9.5)
-                                        .color(AMBER_LED),
-                                );
+                            } else {
+                                if let Some(dur) = duration_over {
+                                    ui.label(
+                                        egui::RichText::new(mp4_duration_limit_msg(dur))
+                                            .size(9.5)
+                                            .color(AMBER_LED),
+                                    );
+                                }
+                                ui.horizontal(|ui| {
+                                    if duration_over.is_some() {
+                                        let btn_label = format!(
+                                            "Set {} Loop",
+                                            format_duration_mmss(
+                                                roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC
+                                            )
+                                        );
+                                        let loop_btn = egui::Button::new(
+                                            egui::RichText::new(btn_label)
+                                                .size(9.5)
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .min_size(egui::vec2(76.0, 20.0))
+                                        .fill(with_alpha(accent, 34))
+                                        .stroke(egui::Stroke::new(1.0_f32, accent))
+                                        .rounding(egui::Rounding::same(2.5));
+                                        if ui
+                                            .add(loop_btn)
+                                            .on_hover_text(
+                                                "Place a movable 1:30 loop bracket and switch export scope to LOOP",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.set_mp4_default_loop();
+                                        }
+                                    }
+
+                                    let mut allow_long =
+                                        self.state.export_config.video.allow_long_video;
+                                    if ui
+                                        .checkbox(
+                                            &mut allow_long,
+                                            egui::RichText::new("Allow long MP4")
+                                                .size(9.5)
+                                                .color(TEXT_MUTED),
+                                        )
+                                        .on_hover_text(
+                                            "Permit MP4 renders longer than 1:30 (may take several minutes)",
+                                        )
+                                        .changed()
+                                    {
+                                        self.state.export_config.video.allow_long_video =
+                                            allow_long;
+                                        self.state.persist_video_export_config();
+                                        self.reset_done_export_state();
+                                    }
+                                });
                             }
                         }
                     });

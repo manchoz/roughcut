@@ -2259,18 +2259,40 @@ fn mp4_pill_popover_persists_settings_and_shows_diagnostics() {
         sess.probe.metadata.num_frames = 48_000 * 125;
         sess.session = None;
     }
-    let out_long = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+    let out_long = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let long_texts = texts_of(&out_long);
     assert!(
-        texts_of(&out_long)
+        long_texts
             .iter()
-            .any(|(_, t)| t.contains("limit 90 s")),
-        "expected > 90 s warning in MP4 popover"
+            .any(|(_, t)| t.contains("Clip is 2:05 (max 1:30)")),
+        "expected human mm:ss > 90 s warning in MP4 popover"
     );
     app.start_export(false, &ctx);
     assert!(matches!(
         &app.state.export_state,
-        ExportUiState::Failed(msg) if msg.contains("90 s")
+        ExportUiState::Failed(msg) if msg.contains("max 1:30")
     ));
+
+    // Clicking "Set 1:30 Loop" drops a 90 s loop bracket, switches scope to Loop, and clears the warning.
+    let set_loop_rect = find_text(&long_texts, "Set 1:30 Loop");
+    let _ = click_at(&ctx, &mut app, size, set_loop_rect.center());
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Loop);
+    let (loop_a, loop_b) = app
+        .state
+        .valid_loop_range_secs()
+        .expect("90 s loop should be set");
+    assert!(((loop_b - loop_a) - 90.0).abs() < 0.05);
+    assert!(app.state.mp4_scope_duration_exceeds_limit().is_none());
+
+    // Switching back to Full and enabling "Allow long MP4" persists allow_long_video = true.
+    app.state.set_export_scope(ExportScope::Full);
+    let out_full_again = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+    let allow_rect = find_text(&texts_of(&out_full_again), "Allow long MP4");
+    let _ = click_at(&ctx, &mut app, size, allow_rect.center());
+    let reloaded_allow = ConfigStore::from_dir(&dir)
+        .load_global()
+        .expect("reload global config after allow_long_video");
+    assert!(reloaded_allow.export.video.allow_long_video);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

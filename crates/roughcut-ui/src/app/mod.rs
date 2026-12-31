@@ -635,6 +635,38 @@ impl RoughCutApp {
         }
     }
 
+    fn set_mp4_default_loop(&mut self) {
+        let playhead_frame = self.audio_engine.telemetry().snapshot().playhead_frame;
+        let range = self.state.session.as_ref().and_then(|sess| {
+            let total_frames = sess.total_frames();
+            if total_frames == 0 {
+                return None;
+            }
+            let sr = sess.sample_rate();
+            let target_len = (roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC
+                * f64::from(sr))
+            .round() as usize;
+            let full_len = target_len.max(1).min(total_frames);
+            let half_len = full_len / 2;
+            let anchor = if playhead_frame > 0 {
+                playhead_frame
+            } else {
+                sess.peak1_frame
+            }
+            .min(total_frames.saturating_sub(1));
+            let start = anchor
+                .saturating_sub(half_len)
+                .min(total_frames.saturating_sub(full_len));
+            let end = (start + full_len).min(total_frames);
+            (start < end).then_some((start, end))
+        });
+        if let Some(r) = range {
+            self.set_loop_range(Some(r));
+            self.state.set_export_scope(ExportScope::Loop);
+            self.reset_done_export_state();
+        }
+    }
+
     fn set_loop_range(&mut self, range_opt: Option<(usize, usize)>) {
         if let Some(sess) = &mut self.state.session {
             sess.loop_range = range_opt;
@@ -2075,10 +2107,19 @@ fn draw_stem_ms_button(
 const MP4_MISSING_FFMPEG_MSG: &str =
     "ffmpeg is required for MP4 export. Install ffmpeg (macOS: brew install ffmpeg, Linux: apt install ffmpeg, Windows: winget install Gyan.FFmpeg).";
 
+fn format_duration_mmss(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{mins}:{rem:02}")
+}
+
 fn mp4_duration_limit_msg(dur: f64) -> String {
     let limit = roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC;
     format!(
-        "MP4 clip is {dur:.1} s (limit {limit:.0} s). Select a <= {limit:.0} s Loop or Cut, or set export.video.allow_long_video = true."
+        "Clip is {} (max {}). Select a shorter Loop or Cut.",
+        format_duration_mmss(dur),
+        format_duration_mmss(limit),
     )
 }
 
