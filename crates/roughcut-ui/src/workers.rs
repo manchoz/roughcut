@@ -14,7 +14,8 @@ use roughcut_core::dsp::{
     WaveformBin, WaveformOverview,
 };
 use roughcut_core::export::{
-    export_session_with_analysis, export_stream_with_analysis, ExportOptions, ExportReport,
+    export_session_with_analysis, export_stream_with_analysis, ExportOptions, ExportRange,
+    ExportReport,
 };
 use roughcut_core::flavors::create_flavor;
 use roughcut_core::ingest::{
@@ -1220,6 +1221,7 @@ impl WorkerManager {
         analysis: Option<SessionAnalysis>,
         config: ResolvedConfig,
         bypass: BypassMode,
+        range: Option<ExportRange>,
         ctx: egui::Context,
     ) -> u64 {
         self.export_generation = self.export_generation.wrapping_add(1);
@@ -1239,7 +1241,7 @@ impl WorkerManager {
             let export_opts = ExportOptions {
                 bypass,
                 date_override: None,
-                range: None,
+                range,
                 progress: Some(progress_cb),
             };
             let mut flavor = create_flavor(config.flavor_engine);

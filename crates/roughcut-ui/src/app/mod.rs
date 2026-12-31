@@ -28,7 +28,9 @@ use crate::readout::{
     format_recent_meta_summary, paint_hardware_progress_bar, recent_display_label,
     truncate_label,
 };
-use crate::state::{AppState, ExportUiState, RecentSessionMeta, SetupApplyEffect, TrackUiState};
+use crate::state::{
+    AppState, ExportScope, ExportUiState, RecentSessionMeta, SetupApplyEffect, TrackUiState,
+};
 use crate::theme::{
     blend_color, embossed_label, flavor_accent, flavor_text_accent, paint_dark_anodized_panel,
     paint_embossed_galley, paint_embossed_text, paint_focus_ring, paint_recessed_groove_h,
@@ -586,6 +588,9 @@ impl RoughCutApp {
             sess.loop_range = None;
             self.audio_engine.set_loop(None);
         }
+        if self.state.set_export_scope(ExportScope::Full) {
+            self.reset_done_export_state();
+        }
     }
 
     fn start_export(&mut self, clear_solo: bool, ctx: &egui::Context) {
@@ -632,6 +637,7 @@ impl RoughCutApp {
             ProgressStage::Precondition,
             "Preparing export",
         ));
+        let range = self.state.active_export_range();
         self.workers.spawn_export(
             session_opt,
             source_path,
@@ -639,6 +645,7 @@ impl RoughCutApp {
             analysis_opt,
             resolved,
             self.state.bypass,
+            range,
             ctx.clone(),
         );
     }

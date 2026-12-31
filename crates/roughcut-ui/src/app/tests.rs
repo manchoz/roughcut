@@ -1278,3 +1278,213 @@ fn master_stem_strip_labels_never_overlap_vertically() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn export_scope_switching_fallback_and_min_viewport_layout() {
+    let dir = temp_config_dir("export_scope");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    app.state.ui_mode = roughcut_core::config::UiMode::Master;
+    attach_dummy_session(&mut app);
+
+    // Default scope is Full; setting Loop with no loop_range clamps back to Full.
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Full);
+    assert!(!app.state.set_export_scope(ExportScope::Loop));
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Full);
+    assert!(app.state.active_export_range().is_none());
+
+    // Create a [4s, 12s] loop range -> Loop scope becomes selectable and produces matching range.
+    if let Some(sess) = &mut app.state.session {
+        sess.loop_range = Some((48_000 * 4, 48_000 * 12));
+        sess.loop_enabled = true;
+    }
+    assert!(app.state.set_export_scope(ExportScope::Loop));
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Loop);
+    let range = app
+        .state
+        .active_export_range()
+        .expect("Loop scope should produce ExportRange");
+    assert!((range.start_sec - 4.0).abs() < 1e-6);
+    assert!((range.end_sec.expect("end_sec") - 12.0).abs() < 1e-6);
+
+    // Headless render at minimum viewport (1020x640): FULL, LOOP, and RENDER must not overlap.
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1020.0, 640.0),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let out = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<(egui::Rect, String)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((t.visual_bounding_rect(), t.galley.text().to_owned())),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_text(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut entries = Vec::new();
+    for s in &out.shapes {
+        collect_text(&s.shape, &mut entries);
+    }
+    let find_text = |needle: &str| -> egui::Rect {
+        entries
+            .iter()
+            .find(|(r, t)| t == needle && r.top() > 460.0)
+            .map(|(r, _)| *r)
+            .unwrap_or_else(|| panic!("expected '{needle}' in bottom bar"))
+    };
+    let full_rect = find_text("FULL");
+    let loop_rect = find_text("LOOP");
+    let render_rect = find_text("RENDER");
+    assert!(
+        full_rect.bottom() <= loop_rect.top() + 1.0,
+        "FULL ({full_rect:?}) and LOOP ({loop_rect:?}) must not overlap vertically"
+    );
+    assert!(
+        loop_rect.right() <= render_rect.left(),
+        "LOOP ({loop_rect:?}) must sit to the left of RENDER ({render_rect:?})"
+    );
+    assert!(
+        render_rect.right() <= 1020.0,
+        "RENDER ({render_rect:?}) must stay inside 1020 px minimum viewport"
+    );
+
+    // Clearing the loop falls back to Full and clears active_export_range.
+    app.clear_loop();
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Full);
+    assert!(app.state.active_export_range().is_none());
+
+    // Clicking LOOP in the UI when a loop is active switches scope back to Loop.
+    if let Some(sess) = &mut app.state.session {
+        sess.loop_range = Some((48_000 * 2, 48_000 * 6));
+        sess.loop_enabled = true;
+    }
+    let _ = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let out = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let mut entries = Vec::new();
+    for s in &out.shapes {
+        collect_text(&s.shape, &mut entries);
+    }
+    let loop_pos = entries
+        .iter()
+        .find(|(r, t)| t == "LOOP" && r.top() > 460.0)
+        .map(|(r, _)| r.center())
+        .expect("LOOP button visible");
+    let click_input = egui::RawInput {
+        events: vec![
+            egui::Event::PointerMoved(loop_pos),
+            egui::Event::PointerButton {
+                pos: loop_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: loop_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        ..raw_input
+    };
+    let _ = ctx.run(click_input, |ctx| app.update_ui(ctx));
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Loop);
+    let range = app
+        .state
+        .active_export_range()
+        .expect("clicked LOOP sets active_export_range");
+    assert!((range.start_sec - 2.0).abs() < 1e-6);
+    assert!((range.end_sec.expect("end_sec") - 6.0).abs() < 1e-6);
+
+    // Solo confirmation preserves Loop scope.
+    if let Some(sess) = &mut app.state.session {
+        sess.tracks[0].solo = true;
+    }
+    app.state.export_state = ExportUiState::ConfirmSolo;
+    assert_eq!(app.state.effective_export_scope(), ExportScope::Loop);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn loop_scope_start_export_renders_range_wav_and_done_state() {
+    let dir = temp_config_dir("loop_export_trigger");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+    let store = ConfigStore::from_dir(&dir);
+    store.init().expect("init store");
+    let hub = FileOpenHub::new_with_cli_arg(None);
+
+    let mut app = RoughCutApp::new_for_test(store, hub);
+    app.state.ui_mode = roughcut_core::config::UiMode::Master;
+    app.state.export_config.formats = vec![roughcut_core::config::ExportFormat::Wav];
+    app.state.export_config.output_mode = roughcut_core::config::OutputDirectoryMode::Custom;
+    app.state.export_config.output_dir = Some(out_dir.clone());
+    attach_dummy_session(&mut app);
+
+    if let Some(sess) = &mut app.state.session {
+        sess.loop_range = Some((48_000 * 2, 48_000 * 6));
+        sess.loop_enabled = true;
+    }
+    assert!(app.state.set_export_scope(ExportScope::Loop));
+
+    let ctx = egui::Context::default();
+    crate::theme::apply_industrial_theme(&ctx);
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1020.0, 640.0),
+        )),
+        ..Default::default()
+    };
+
+    app.start_export(false, &ctx);
+    assert!(matches!(app.state.export_state, ExportUiState::Rendering(_)));
+
+    let mut finished_report = None;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let _ = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+        if let ExportUiState::Done(report) = &app.state.export_state {
+            finished_report = Some(report.clone());
+            break;
+        }
+        if let ExportUiState::Failed(err) = &app.state.export_state {
+            panic!("loop export failed unexpectedly: {err}");
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let report = finished_report.expect("loop export should reach ExportUiState::Done");
+    assert_eq!(report.artifacts.len(), 1);
+    let artifact = &report.artifacts[0];
+    let filename = artifact
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("utf8 filename");
+    assert!(
+        filename.contains("_00m02s-00m06s_"),
+        "expected timestamp range suffix in filename, got {filename}"
+    );
+    assert_eq!(artifact.final_frames, 48_000 * 4);
+    assert_eq!(artifact.trimmed_leading_frames, 0);
+
+    // Rendering the Done state shows DONE — REVEAL and COPY without panicking.
+    let _ = ctx.run(raw_input, |ctx| app.update_ui(ctx));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

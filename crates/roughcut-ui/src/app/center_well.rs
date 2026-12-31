@@ -696,6 +696,9 @@ impl RoughCutApp {
                         sess.loop_enabled = range_opt.is_some();
                     }
                     self.audio_engine.set_loop(range_opt);
+                    if range_opt.is_none() && self.state.set_export_scope(ExportScope::Full) {
+                        self.reset_done_export_state();
+                    }
                 }
             }
         }

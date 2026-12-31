@@ -9,7 +9,7 @@ use roughcut_core::config::{
 use roughcut_core::dsp::{
     BypassMode, LiveCalibrationTable, LiveTrackParams, SessionAnalysis, WaveformOverview,
 };
-use roughcut_core::export::ExportReport;
+use roughcut_core::export::{ExportRange, ExportReport};
 use roughcut_core::ingest::{MultitrackSession, SessionProbe, SourceKind};
 use roughcut_core::progress::ProgressEvent;
 use std::collections::{BTreeMap, HashMap};
@@ -38,6 +38,14 @@ pub struct TrackUiState {
     /// `true` once explicitly set by a Setup Profile, session sidecar, or manual user edit;
     /// prevents `.tp7/` provisional values or async Pass 1 reconciliation from overwriting it.
     pub user_touched: bool,
+}
+
+/// Explicit export scope selected alongside the `RENDER` control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportScope {
+    #[default]
+    Full,
+    Loop,
 }
 
 /// Export workflow phase displayed in the bottom-bar render cluster.
@@ -155,6 +163,7 @@ pub struct AppState {
 
     // Active export controls
     pub export_config: ExportConfig,
+    pub export_scope: ExportScope,
 
     // UI chrome state
     pub ui_mode: UiMode,
@@ -199,6 +208,7 @@ impl AppState {
             tame_crest_threshold_db: global_config.defaults.tame_crest_threshold_db,
             include_silent_tracks: global_config.defaults.include_silent_tracks,
             export_config: global_config.export.clone(),
+            export_scope: ExportScope::Full,
             ui_mode: global_config.ui.mode,
             stems_drawer_open: global_config.ui.stems_drawer_open,
             rta_open: global_config.ui.rta_open,
@@ -336,6 +346,60 @@ impl AppState {
         self.loading_path = None;
         self.loading_progress = None;
         self.export_state = ExportUiState::Idle;
+        self.export_scope = ExportScope::Full;
+    }
+
+    /// Returns the active export scope, falling back to `Full` if no loop range is set.
+    #[must_use]
+    pub fn effective_export_scope(&self) -> ExportScope {
+        let has_valid_loop = self
+            .session
+            .as_ref()
+            .and_then(|s| s.loop_range)
+            .is_some_and(|(start, end)| end > start);
+        if self.export_scope == ExportScope::Loop && has_valid_loop {
+            ExportScope::Loop
+        } else {
+            ExportScope::Full
+        }
+    }
+
+    /// Sets the export scope, clamping `Loop` to `Full` when no valid loop range exists.
+    /// Returns `true` if the stored scope changed.
+    pub fn set_export_scope(&mut self, scope: ExportScope) -> bool {
+        let has_valid_loop = self
+            .session
+            .as_ref()
+            .and_then(|s| s.loop_range)
+            .is_some_and(|(start, end)| end > start);
+        let next = match scope {
+            ExportScope::Loop if has_valid_loop => ExportScope::Loop,
+            _ => ExportScope::Full,
+        };
+        if self.export_scope == next {
+            false
+        } else {
+            self.export_scope = next;
+            true
+        }
+    }
+
+    /// Converts the active `[A, B]` loop range to an [`ExportRange`] in seconds when scope is `Loop`.
+    #[must_use]
+    pub fn active_export_range(&self) -> Option<ExportRange> {
+        if self.effective_export_scope() != ExportScope::Loop {
+            return None;
+        }
+        let sess = self.session.as_ref()?;
+        let (start_frame, end_frame) = sess.loop_range?;
+        if end_frame <= start_frame {
+            return None;
+        }
+        let sr = f64::from(sess.sample_rate());
+        Some(ExportRange::new(
+            start_frame as f64 / sr,
+            Some(end_frame as f64 / sr),
+        ))
     }
 
     /// Persists the current `global_config` (including `ui.mode`) cleanly to disk.
