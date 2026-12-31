@@ -474,6 +474,17 @@ impl AppState {
             return Some(index);
         }
         let target_title = cut.title.clone();
+        let prev_selected = self.selected_cut_index.and_then(|sel| {
+            sess.cuts.get(sel).map(|c| {
+                let (cs, ce) = if sel == index {
+                    (s, e)
+                } else {
+                    (c.start_sec, c.end_sec)
+                };
+                (sel, cs, ce, c.title.clone())
+            })
+        });
+        let cut = &mut sess.cuts[index];
         cut.start_sec = s;
         cut.end_sec = e;
         CutDefinition::sort_canonical(&mut sess.cuts);
@@ -486,8 +497,16 @@ impl AppState {
                     && c.title == target_title
             })
             .unwrap_or(index);
-        if self.selected_cut_index == Some(index) {
-            self.selected_cut_index = Some(new_idx);
+        if let Some((sel_idx, sel_s, sel_e, sel_title)) = prev_selected {
+            self.selected_cut_index = if sel_idx == index {
+                Some(new_idx)
+            } else {
+                sess.cuts.iter().position(|c| {
+                    (c.start_sec - sel_s).abs() < 1e-9
+                        && (c.end_sec - sel_e).abs() < 1e-9
+                        && c.title == sel_title
+                })
+            };
         }
         Some(new_idx)
     }

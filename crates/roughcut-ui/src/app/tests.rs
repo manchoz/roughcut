@@ -1939,15 +1939,14 @@ fn cuts_waveform_overlays_detect_cuts_and_cue_markers_e2e() {
         .find(|(_, t)| t == "Detect Cuts")
         .map(|(r, _)| *r)
         .expect("Detect Cuts button");
-    let prompt_out = click_at(&ctx, &mut app, size, detect_rect2.center());
-    let _ = prompt_out;
+    let _ = click_at(&ctx, &mut app, size, detect_rect2.center());
     let prompt_frame = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
     let mut prompt_texts = Vec::new();
     for s in &prompt_frame.shapes {
         collect_text(&s.shape, &mut prompt_texts);
     }
     assert!(
-        prompt_texts.iter().any(|(_, t)| t == "Replace 1 Cuts?"),
+        prompt_texts.iter().any(|(_, t)| t == "Replace 1 Cut?"),
         "expected replace confirmation prompt when Cuts already exist"
     );
     let cancel_rect = prompt_texts
@@ -1991,6 +1990,14 @@ fn cuts_waveform_overlays_detect_cuts_and_cue_markers_e2e() {
         .find(|(_, t)| t == "From Cue Markers")
         .map(|(r, _)| *r)
         .expect("expected From Cue Markers button when Session has Cue Markers");
+    assert!(
+        cue_btn_rect.right() <= size.x && cue_btn_rect.left() >= size.x - 296.0,
+        "From Cue Markers button overflowed 1020x640 CUTS drawer: {cue_btn_rect:?}"
+    );
+    assert!(
+        detect_rect.right() <= size.x && detect_rect.left() >= size.x - 296.0,
+        "Detect Cuts button overflowed 1020x640 CUTS drawer: {detect_rect:?}"
+    );
     let _ = click_at(&ctx, &mut app, size, cue_btn_rect.center());
     let confirm_frame = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
     let mut confirm_texts = Vec::new();
@@ -2035,7 +2042,67 @@ fn cuts_waveform_overlays_detect_cuts_and_cue_markers_e2e() {
     assert_eq!(sess_after_click.loop_range, Some((48_000, 48_000 * 8)));
     assert!(sess_after_click.loop_enabled);
 
-    // 6. Clamping invariant on update_cut_bounds: [0, duration] with end > start.
+    // 6. Real pointer drag on Intro's right handle adjusts its end boundary (clear loop first
+    //    so active [B] handle doesn't intercept the drag).
+    app.clear_loop();
+    let _ = ctx.run(raw_input.clone(), |ctx| app.update_ui(ctx));
+    let chorus_label_rect = overlay_texts
+        .iter()
+        .find(|(r, t)| t == "Chorus" && r.left() < 700.0)
+        .map(|(r, _)| *r)
+        .expect("expected Chorus overlay label on waveform");
+    let handle_x = chorus_label_rect.left() - 8.0;
+    let handle_y = chorus_label_rect.center().y + 30.0;
+    let start_pos = egui::pos2(handle_x, handle_y);
+    let drag_target = egui::pos2(handle_x + 40.0, handle_y);
+    let drag_down = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events: vec![
+            egui::Event::PointerMoved(start_pos),
+            egui::Event::PointerButton {
+                pos: start_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    let _ = ctx.run(drag_down, |ctx| app.update_ui(ctx));
+    let drag_move = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events: vec![egui::Event::PointerMoved(drag_target)],
+        ..Default::default()
+    };
+    let _ = ctx.run(drag_move, |ctx| app.update_ui(ctx));
+    let drag_up = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events: vec![egui::Event::PointerButton {
+            pos: drag_target,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(drag_up, |ctx| app.update_ui(ctx));
+    let after_drag = &app.state.session.as_ref().expect("session").cuts;
+    let intro_after = after_drag
+        .iter()
+        .find(|c| c.title == "Intro")
+        .expect("Intro cut should still exist");
+    assert!(
+        intro_after.end_sec > 8.1,
+        "expected dragging Intro's right handle to increase end_sec past 8.1, got {intro_after:?}"
+    );
+
+    // 7. From Cue Markers with 0 Cuts runs immediately without confirmation.
+    app.state.set_session_cuts(Vec::new());
+    let _ = click_at(&ctx, &mut app, size, cue_btn_rect.center());
+    assert!(app.pending_cut_replace.is_none());
+    assert_eq!(app.state.session.as_ref().expect("session").cuts.len(), 2);
+
+    // 8. Clamping invariant on update_cut_bounds: [0, duration] with end > start.
     assert_eq!(app.state.update_cut_bounds(0, -5.0, 0.0), Some(0));
     let clamped = &app.state.session.as_ref().expect("session").cuts[0];
     assert_eq!(clamped.start_sec, 0.0);

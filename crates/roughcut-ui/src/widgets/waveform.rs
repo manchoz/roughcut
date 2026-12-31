@@ -58,6 +58,20 @@ pub struct WaveformViewProps<'a> {
     pub show_raw_outline: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutEdge {
+    Start,
+    End,
+}
+
+struct CutOverlayCtx<'a> {
+    plot_rect: egui::Rect,
+    total_frames: usize,
+    sample_rate: u32,
+    cuts: &'a [CutDefinition],
+    selected_cut_index: Option<usize>,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 enum DragInteraction {
     #[default]
@@ -182,16 +196,17 @@ pub fn draw_waveform_overview(
             props.peak_timestamps_sec,
         );
 
+        let cut_ctx = CutOverlayCtx {
+            plot_rect,
+            total_frames,
+            sample_rate,
+            cuts: props.cuts,
+            selected_cut_index: props.selected_cut_index,
+        };
+
         // Saved Cut bracket overlays (visually distinct from active [A]/[B] loop).
         if !props.cuts.is_empty() && total_frames > 0 {
-            draw_cut_overlays(
-                painter,
-                plot_rect,
-                total_frames,
-                sample_rate,
-                props.cuts,
-                props.selected_cut_index,
-            );
+            draw_cut_overlays(painter, &cut_ctx);
         }
 
         // Loop shaded region & [A] / [B] boundary handles.
@@ -314,6 +329,14 @@ pub fn draw_waveform_overview(
         }
     }
 
+    let cut_ctx = CutOverlayCtx {
+        plot_rect,
+        total_frames,
+        sample_rate,
+        cuts: props.cuts,
+        selected_cut_index: props.selected_cut_index,
+    };
+
     // Hover tooltips for PK 1..3 and WAV cue markers, plus resize cursor on Cut handles.
     if total_frames > 0 {
         if let Some(hover_pos) = response.hover_pos() {
@@ -335,15 +358,7 @@ pub fn draw_waveform_overview(
                     },
                 );
             } else if plot_rect.contains(hover_pos)
-                && hit_test_cut_handle(
-                    hover_pos,
-                    plot_rect,
-                    total_frames,
-                    sample_rate,
-                    props.cuts,
-                    props.selected_cut_index,
-                )
-                .is_some()
+                && hit_test_cut_handle(hover_pos, &cut_ctx).is_some()
             {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
@@ -387,14 +402,7 @@ pub fn draw_waveform_overview(
                     actions.push(WaveformAction::Seek(seek_frame));
                     return actions;
                 }
-                if let Some(cut_idx) = hit_test_cut_bracket(
-                    pos,
-                    plot_rect,
-                    total_frames,
-                    sample_rate,
-                    props.cuts,
-                    props.selected_cut_index,
-                ) {
+                if let Some(cut_idx) = hit_test_cut_bracket(pos, &cut_ctx) {
                     actions.push(WaveformAction::SelectCut(cut_idx));
                     return actions;
                 }
@@ -402,7 +410,10 @@ pub fn draw_waveform_overview(
         }
 
         if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
+            if let Some(pos) = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos())
+            {
                 let mut next_mode = DragInteraction::Scrub;
                 if let Some((ls, le)) = props.loop_range {
                     if ls < le {
@@ -416,25 +427,17 @@ pub fn draw_waveform_overview(
                     }
                 }
                 if matches!(next_mode, DragInteraction::Scrub) && plot_rect.contains(pos) {
-                    if let Some((cut_idx, is_start)) = hit_test_cut_handle(
-                        pos,
-                        plot_rect,
-                        total_frames,
-                        sample_rate,
-                        props.cuts,
-                        props.selected_cut_index,
-                    ) {
+                    if let Some((cut_idx, edge)) = hit_test_cut_handle(pos, &cut_ctx) {
                         let cut = &props.cuts[cut_idx];
-                        next_mode = if is_start {
-                            DragInteraction::CutMoveStart {
+                        next_mode = match edge {
+                            CutEdge::Start => DragInteraction::CutMoveStart {
                                 index: cut_idx,
                                 fixed_end_sec: cut.end_sec,
-                            }
-                        } else {
-                            DragInteraction::CutMoveEnd {
+                            },
+                            CutEdge::End => DragInteraction::CutMoveEnd {
                                 index: cut_idx,
                                 fixed_start_sec: cut.start_sec,
-                            }
+                            },
                         };
                     }
                 }
@@ -487,10 +490,27 @@ pub fn draw_waveform_overview(
                         fixed_end_sec,
                     } => {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        let resolved_idx = resolve_cut_index_by_fixed_edge(
+                            props.cuts,
+                            index,
+                            fixed_end_sec,
+                            CutEdge::End,
+                        );
+                        if resolved_idx != index {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    drag_state_id,
+                                    DragInteraction::CutMoveStart {
+                                        index: resolved_idx,
+                                        fixed_end_sec,
+                                    },
+                                );
+                            });
+                        }
                         let clamped_end = fixed_end_sec.clamp(min_span_sec, duration_sec);
                         let new_start = cur_sec.clamp(0.0, (clamped_end - min_span_sec).max(0.0));
                         actions.push(WaveformAction::UpdateCutBounds {
-                            index,
+                            index: resolved_idx,
                             start_sec: new_start,
                             end_sec: clamped_end,
                         });
@@ -500,12 +520,29 @@ pub fn draw_waveform_overview(
                         fixed_start_sec,
                     } => {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        let resolved_idx = resolve_cut_index_by_fixed_edge(
+                            props.cuts,
+                            index,
+                            fixed_start_sec,
+                            CutEdge::Start,
+                        );
+                        if resolved_idx != index {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    drag_state_id,
+                                    DragInteraction::CutMoveEnd {
+                                        index: resolved_idx,
+                                        fixed_start_sec,
+                                    },
+                                );
+                            });
+                        }
                         let clamped_start =
                             fixed_start_sec.clamp(0.0, (duration_sec - min_span_sec).max(0.0));
                         let new_end = cur_sec
                             .clamp((clamped_start + min_span_sec).min(duration_sec), duration_sec);
                         actions.push(WaveformAction::UpdateCutBounds {
-                            index,
+                            index: resolved_idx,
                             start_sec: clamped_start,
                             end_sec: new_end,
                         });
@@ -1087,29 +1124,75 @@ fn sec_to_x(sec: f64, total_frames: usize, sample_rate: u32, plot_rect: egui::Re
     plot_rect.left() + t * plot_rect.width()
 }
 
-fn draw_cut_overlays(
-    painter: &egui::Painter,
-    plot_rect: egui::Rect,
-    total_frames: usize,
-    sample_rate: u32,
+fn cut_x_range(cut: &CutDefinition, ctx: &CutOverlayCtx<'_>) -> Option<(f32, f32)> {
+    if !is_cut_valid(cut) {
+        return None;
+    }
+    let x0 = sec_to_x(cut.start_sec, ctx.total_frames, ctx.sample_rate, ctx.plot_rect);
+    let x1 = sec_to_x(cut.end_sec, ctx.total_frames, ctx.sample_rate, ctx.plot_rect);
+    Some((x0, x1))
+}
+
+fn find_cut_selected_first<T>(
+    ctx: &CutOverlayCtx<'_>,
+    mut predicate: impl FnMut(usize, &CutDefinition, f32, f32) -> Option<T>,
+) -> Option<T> {
+    if ctx.cuts.is_empty() {
+        return None;
+    }
+    if let Some(sel) = ctx.selected_cut_index {
+        if let Some(cut) = ctx.cuts.get(sel) {
+            if let Some((x0, x1)) = cut_x_range(cut, ctx) {
+                if let Some(found) = predicate(sel, cut, x0, x1) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    for (idx, cut) in ctx.cuts.iter().enumerate() {
+        if Some(idx) == ctx.selected_cut_index {
+            continue;
+        }
+        if let Some((x0, x1)) = cut_x_range(cut, ctx) {
+            if let Some(found) = predicate(idx, cut, x0, x1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_cut_index_by_fixed_edge(
     cuts: &[CutDefinition],
-    selected_cut_index: Option<usize>,
-) {
+    cached_index: usize,
+    fixed_sec: f64,
+    edge: CutEdge,
+) -> usize {
+    let matches = |c: &CutDefinition| match edge {
+        CutEdge::Start => (c.start_sec - fixed_sec).abs() < 1e-9,
+        CutEdge::End => (c.end_sec - fixed_sec).abs() < 1e-9,
+    };
+    if cuts.get(cached_index).is_some_and(matches) {
+        return cached_index;
+    }
+    cuts.iter().position(matches).unwrap_or(cached_index)
+}
+
+fn draw_cut_overlays(painter: &egui::Painter, ctx: &CutOverlayCtx<'_>) {
+    let plot_rect = ctx.plot_rect;
     let base_clip = painter.clip_rect().intersect(plot_rect);
     let label_font = egui::FontId::new(9.5, egui::FontFamily::Proportional);
 
-    for (idx, cut) in cuts.iter().enumerate() {
-        if !is_cut_valid(cut) {
+    for (idx, cut) in ctx.cuts.iter().enumerate() {
+        let Some((x0, x1)) = cut_x_range(cut, ctx) else {
             continue;
-        }
-        let x0 = sec_to_x(cut.start_sec, total_frames, sample_rate, plot_rect);
-        let x1 = sec_to_x(cut.end_sec, total_frames, sample_rate, plot_rect);
+        };
         let width = x1 - x0;
         if width < 1.5 {
             continue;
         }
 
-        let is_selected = selected_cut_index == Some(idx);
+        let is_selected = ctx.selected_cut_index == Some(idx);
         let base_color = if is_selected {
             TEXT_PRIMARY
         } else {
@@ -1243,81 +1326,30 @@ fn draw_cut_overlays(
     }
 }
 
-fn hit_test_cut_handle(
-    pos: egui::Pos2,
-    plot_rect: egui::Rect,
-    total_frames: usize,
-    sample_rate: u32,
-    cuts: &[CutDefinition],
-    selected_cut_index: Option<usize>,
-) -> Option<(usize, bool)> {
-    if cuts.is_empty() || !plot_rect.contains(pos) {
+fn hit_test_cut_handle(pos: egui::Pos2, ctx: &CutOverlayCtx<'_>) -> Option<(usize, CutEdge)> {
+    if !ctx.plot_rect.contains(pos) {
         return None;
     }
-    let check_cut = |idx: usize| -> Option<(usize, bool)> {
-        let cut = cuts.get(idx)?;
-        if !is_cut_valid(cut) {
-            return None;
-        }
-        let x0 = sec_to_x(cut.start_sec, total_frames, sample_rate, plot_rect);
-        let x1 = sec_to_x(cut.end_sec, total_frames, sample_rate, plot_rect);
+    find_cut_selected_first(ctx, |idx, _cut, x0, x1| {
         let d0 = (pos.x - x0).abs();
         let d1 = (pos.x - x1).abs();
         if d0 <= CUT_HANDLE_HIT_HALF_W && d0 <= d1 {
-            Some((idx, true))
+            Some((idx, CutEdge::Start))
         } else if d1 <= CUT_HANDLE_HIT_HALF_W {
-            Some((idx, false))
+            Some((idx, CutEdge::End))
         } else {
             None
         }
-    };
-    if let Some(sel) = selected_cut_index {
-        if let Some(hit) = check_cut(sel) {
-            return Some(hit);
-        }
-    }
-    for idx in 0..cuts.len() {
-        if Some(idx) == selected_cut_index {
-            continue;
-        }
-        if let Some(hit) = check_cut(idx) {
-            return Some(hit);
-        }
-    }
-    None
+    })
 }
 
-fn hit_test_cut_bracket(
-    pos: egui::Pos2,
-    plot_rect: egui::Rect,
-    total_frames: usize,
-    sample_rate: u32,
-    cuts: &[CutDefinition],
-    selected_cut_index: Option<usize>,
-) -> Option<usize> {
-    if cuts.is_empty()
-        || pos.y < plot_rect.top()
-        || pos.y > plot_rect.top() + CUT_BRACKET_HIT_H
-    {
+fn hit_test_cut_bracket(pos: egui::Pos2, ctx: &CutOverlayCtx<'_>) -> Option<usize> {
+    if pos.y < ctx.plot_rect.top() || pos.y > ctx.plot_rect.top() + CUT_BRACKET_HIT_H {
         return None;
     }
-    let in_cut = |idx: usize| -> bool {
-        let Some(cut) = cuts.get(idx) else {
-            return false;
-        };
-        if !is_cut_valid(cut) {
-            return false;
-        }
-        let x0 = sec_to_x(cut.start_sec, total_frames, sample_rate, plot_rect);
-        let x1 = sec_to_x(cut.end_sec, total_frames, sample_rate, plot_rect);
-        pos.x >= x0 && pos.x <= x1
-    };
-    if let Some(sel) = selected_cut_index {
-        if in_cut(sel) {
-            return Some(sel);
-        }
-    }
-    (0..cuts.len()).find(|&idx| Some(idx) != selected_cut_index && in_cut(idx))
+    find_cut_selected_first(ctx, |idx, _cut, x0, x1| {
+        (pos.x >= x0 && pos.x <= x1).then_some(idx)
+    })
 }
 
 fn draw_cue_markers(

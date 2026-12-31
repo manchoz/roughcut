@@ -14,7 +14,6 @@ impl RoughCutApp {
         let avail_h = ui.available_height();
         let wave_h = (avail_h * 0.28).clamp(88.0, 170.0);
         let transport_h = 46.0;
-        let seek_target: Option<usize> = None;
         let mut toggle_play = false;
         let mut toggle_loop = false;
         let mut wave_actions = Vec::new();
@@ -264,9 +263,6 @@ impl RoughCutApp {
             self.toggle_loop(telemetry.playhead_frame);
         }
         self.apply_waveform_actions(wave_actions);
-        if let Some(f) = seek_target {
-            self.seek_clamped(f);
-        }
 
         // Lower region (primary body): full-width `STEMS` mixer with deterministic column rects.
         ui.add_space(6.0);

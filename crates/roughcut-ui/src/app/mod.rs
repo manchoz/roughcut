@@ -269,6 +269,7 @@ impl RoughCutApp {
     fn open_session_path(&mut self, path: PathBuf, ctx: &egui::Context) {
         // Reset ephemeral monitor-only Mono Check strictly on new Session open (not setup reloads).
         self.state.monitor_mono = false;
+        self.pending_cut_replace = None;
         self.audio_engine.shared().set_monitor_mono(false);
         self.flush_spectrum();
         self.open_session_path_with_setup(path, None, ctx);

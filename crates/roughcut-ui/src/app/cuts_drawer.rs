@@ -23,6 +23,9 @@ impl RoughCutApp {
             });
         let enabled_cuts = self.state.enabled_cuts_count();
         let selected_cut_index = self.state.selected_cut_index;
+        if total_cuts == 0 {
+            self.pending_cut_replace = None;
+        }
 
         let mut close_drawer = false;
         let mut add_from_loop = false;
@@ -264,7 +267,8 @@ impl RoughCutApp {
                                         |ui| {
                                             ui.label(
                                                 egui::RichText::new(format!(
-                                                    "Replace {total_cuts} Cuts?"
+                                                    "Replace {total_cuts} {}?",
+                                                    cut_noun(total_cuts)
                                                 ))
                                                 .size(10.0)
                                                 .color(AMBER_LED),
@@ -649,7 +653,7 @@ impl RoughCutApp {
                         if count == 0 {
                             "No Cuts detected with current Gap settings".to_owned()
                         } else {
-                            format!("Detected {count} Cuts")
+                            format!("Detected {count} {}", cut_noun(count))
                         },
                         false,
                     ));
@@ -657,8 +661,10 @@ impl RoughCutApp {
                 PendingCutReplace::CueMarkers => {
                     let count = self.state.replace_cuts_from_cue_markers();
                     self.reset_done_export_state();
-                    self.state.status_toast =
-                        Some((format!("Imported {count} Cuts from Cue Markers"), false));
+                    self.state.status_toast = Some((
+                        format!("Imported {count} {} from Cue Markers", cut_noun(count)),
+                        false,
+                    ));
                 }
             }
         }
@@ -719,6 +725,14 @@ fn small_icon_btn(label: &str, color: egui::Color32, border: egui::Color32) -> e
         .fill(BG_RECESS)
         .stroke(egui::Stroke::new(1.0_f32, border))
         .rounding(egui::Rounding::same(3.0))
+}
+
+fn cut_noun(count: usize) -> &'static str {
+    if count == 1 {
+        "Cut"
+    } else {
+        "Cuts"
+    }
 }
 
 fn format_cut_timestamp(sec: f64) -> String {
