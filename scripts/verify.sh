@@ -31,37 +31,37 @@ RUSTFLAGS="-D warnings" cargo check -p roughcut-core --no-default-features --qui
 RUSTFLAGS="-D warnings" cargo check -p roughcut-core --features native-lzma --quiet
 
 echo "==> Checking trademark hygiene"
-if rg -i '\b(nagra|neve|ssl|api)\b' crates/; then
+if grep -rniwE '(nagra|neve|ssl|api)' crates/; then
     echo "error: forbidden third-party brand name found in crates/" >&2
     exit 1
 fi
 
 echo "==> Checking UI frame callbacks avoid synchronous modal dialogs"
-if rg -n '\b(runModal|rfd::FileDialog|pick_session_path\s*\(|pick_folder_path\s*\()' crates/roughcut-ui/src/app/ crates/roughcut-ui/src/widgets/; then
+if grep -rnE '(runModal|rfd::FileDialog|pick_session_path[[:space:]]*\(|pick_folder_path[[:space:]]*\()' crates/roughcut-ui/src/app/ crates/roughcut-ui/src/widgets/; then
     echo "error: route file/folder dialogs through FileOpenHub instead of calling modal APIs synchronously inside UI callbacks" >&2
     exit 1
 fi
 
 echo "==> Checking roughcut-core isolation & MPL-2.0 / mp3 feature invariants"
-if cargo tree -p roughcut-core --all-features --depth 1 | rg -q '\b(egui|eframe|wgpu|cpal|rfd)\b'; then
+if cargo tree -p roughcut-core --all-features --depth 1 | grep -qwE '(egui|eframe|wgpu|cpal|rfd)'; then
     echo "error: roughcut-core must not depend on GUI, windowing, or OS audio crates" >&2
     exit 1
 fi
 for manifest in crates/*/Cargo.toml; do
-    if ! rg -q '^license\.workspace = true$' "$manifest"; then
+    if ! grep -qE '^license\.workspace = true[[:space:]]*$' "$manifest"; then
         echo "error: $manifest must inherit license.workspace = true" >&2
         exit 1
     fi
 done
 for dep in mp3lame-encoder id3; do
-    if ! rg -q "^${dep} = .*optional = true" crates/roughcut-core/Cargo.toml; then
+    if ! grep -qE "^${dep} = .*optional = true" crates/roughcut-core/Cargo.toml; then
         echo "error: $dep must remain optional behind the mp3 feature in crates/roughcut-core/Cargo.toml" >&2
         exit 1
     fi
 done
 
 echo "==> Checking glossary banned phrases"
-if rg -in '\b(spectrum view|eq analyzer|stem spectrum|master spectrum|ghost curve|dry curve|raw spectrum|phase invert|phase flip|low cut|bass cut|master mono|mono bus|mono export|sweet point|operating point)\b' crates/; then
+if grep -rniwE '(spectrum view|eq analyzer|stem spectrum|master spectrum|ghost curve|dry curve|raw spectrum|phase invert|phase flip|low cut|bass cut|master mono|mono bus|mono export|sweet point|operating point)' crates/; then
     echo "error: avoided GLOSSARY.md phrase found in crates/; use canonical domain terms" >&2
     exit 1
 fi
@@ -69,8 +69,8 @@ fi
 echo "==> Checking #[allow(dead_code)] / #[allow(clippy::too_many_arguments)] ratchet"
 MAX_ALLOW_DEAD_CODE=1
 MAX_ALLOW_TOO_MANY_ARGS=31
-dead_code_count=$( (rg -n '#\[allow\(dead_code\)\]' crates/ || true) | wc -l | tr -d ' ')
-too_many_args_count=$( (rg -n '#\[allow\(clippy::too_many_arguments\)\]' crates/ || true) | wc -l | tr -d ' ')
+dead_code_count=$( (grep -rnE '#\[allow\(dead_code\)\]' crates/ || true) | wc -l | tr -d ' ')
+too_many_args_count=$( (grep -rnE '#\[allow\(clippy::too_many_arguments\)\]' crates/ || true) | wc -l | tr -d ' ')
 if [[ "$dead_code_count" -gt "$MAX_ALLOW_DEAD_CODE" ]]; then
     echo "error: #[allow(dead_code)] count ($dead_code_count) exceeds ratchet ($MAX_ALLOW_DEAD_CODE); remove dead code instead of suppressing" >&2
     exit 1
