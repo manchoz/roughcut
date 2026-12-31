@@ -80,6 +80,11 @@ enum DragInteraction {
     LoopSelect { anchor_frame: usize },
     LoopMoveStart { fixed_end: usize },
     LoopMoveEnd { fixed_start: usize },
+    LoopSlide {
+        orig_start: usize,
+        span: usize,
+        anchor_frame: usize,
+    },
     CutMoveStart { index: usize, fixed_end_sec: f64 },
     CutMoveEnd { index: usize, fixed_start_sec: f64 },
 }
@@ -228,15 +233,35 @@ pub fn draw_waveform_overview(
                     egui::Stroke::new(1.5_f32, props.accent),
                 );
 
+                let loop_bar_y = marker_bar_rect.center().y;
+                if x1 - x0 > 18.0 {
+                    let bar_rect = egui::Rect::from_min_max(
+                        egui::pos2(x0 + 8.0, loop_bar_y - 3.5),
+                        egui::pos2(x1 - 8.0, loop_bar_y + 3.5),
+                    );
+                    painter.rect_filled(
+                        bar_rect,
+                        egui::Rounding::same(2.0),
+                        with_alpha(props.accent, 68),
+                    );
+                    painter.line_segment(
+                        [
+                            egui::pos2(bar_rect.left(), bar_rect.center().y),
+                            egui::pos2(bar_rect.right(), bar_rect.center().y),
+                        ],
+                        egui::Stroke::new(1.0_f32, with_alpha(props.accent, 180)),
+                    );
+                }
+
                 draw_handle_badge(
                     painter,
-                    egui::pos2(x0, marker_bar_rect.center().y),
+                    egui::pos2(x0, loop_bar_y),
                     "A",
                     props.accent,
                 );
                 draw_handle_badge(
                     painter,
-                    egui::pos2(x1, marker_bar_rect.center().y),
+                    egui::pos2(x1, loop_bar_y),
                     "B",
                     props.accent,
                 );
@@ -357,6 +382,21 @@ pub fn draw_waveform_overview(
                         ui.label(tip);
                     },
                 );
+            } else if let Some((ls, le)) = props.loop_range.filter(|(ls, le)| total_frames > 0 && ls < le) {
+                let x0 = frame_to_x(ls, total_frames, plot_rect);
+                let x1 = frame_to_x(le, total_frames, plot_rect);
+                if marker_bar_rect.contains(hover_pos)
+                    && hover_pos.x > x0 + 9.0
+                    && hover_pos.x < x1 - 9.0
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                } else if (marker_bar_rect.contains(hover_pos)
+                    && ((hover_pos.x - x0).abs() <= 9.0 || (hover_pos.x - x1).abs() <= 9.0))
+                    || (plot_rect.contains(hover_pos)
+                        && hit_test_cut_handle(hover_pos, &cut_ctx).is_some())
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
             } else if plot_rect.contains(hover_pos)
                 && hit_test_cut_handle(hover_pos, &cut_ctx).is_some()
             {
@@ -423,6 +463,16 @@ pub fn draw_waveform_overview(
                             next_mode = DragInteraction::LoopMoveStart { fixed_end: le };
                         } else if (pos.x - x1).abs() <= 9.0 {
                             next_mode = DragInteraction::LoopMoveEnd { fixed_start: ls };
+                        } else if marker_bar_rect.contains(pos)
+                            && pos.x > x0 + 9.0
+                            && pos.x < x1 - 9.0
+                        {
+                            let anchor = x_to_frame(pos.x, total_frames, plot_rect);
+                            next_mode = DragInteraction::LoopSlide {
+                                orig_start: ls,
+                                span: le - ls,
+                                anchor_frame: anchor,
+                            };
                         }
                     }
                 }
@@ -483,6 +533,18 @@ pub fn draw_waveform_overview(
                         let new_end = cur_frame.max((fixed_start + 1).min(total_frames));
                         if fixed_start < new_end {
                             actions.push(WaveformAction::SetLoop(Some((fixed_start, new_end))));
+                        }
+                    }
+                    DragInteraction::LoopSlide {
+                        orig_start,
+                        span,
+                        anchor_frame,
+                    } => {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        let (new_start, new_end) =
+                            slide_loop_bounds(orig_start, span, anchor_frame, cur_frame, total_frames);
+                        if new_start < new_end {
+                            actions.push(WaveformAction::SetLoop(Some((new_start, new_end))));
                         }
                     }
                     DragInteraction::CutMoveStart {
@@ -1543,6 +1605,20 @@ fn format_timecode(seconds: f64) -> String {
     format!("{mins:02}:{secs:02}.{d}")
 }
 
+fn slide_loop_bounds(
+    orig_start: usize,
+    span: usize,
+    anchor_frame: usize,
+    cur_frame: usize,
+    total_frames: usize,
+) -> (usize, usize) {
+    let clamped_span = span.min(total_frames);
+    let max_start = total_frames.saturating_sub(clamped_span);
+    let delta = cur_frame as i128 - anchor_frame as i128;
+    let new_start = (orig_start as i128 + delta).clamp(0, max_start as i128) as usize;
+    (new_start, new_start + clamped_span)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1746,5 +1822,16 @@ mod tests {
         assert!(tip_swiss.r() > 200 && tip_swiss.r() > tip_swiss.g());
         assert!(tip_tube.g() > 190 && tip_tube.g() > tip_tube.r() && tip_tube.g() > tip_tube.b());
         assert!(tip_brit.b() > 200 && tip_brit.b() > tip_brit.r());
+    }
+
+    #[test]
+    fn slide_loop_bounds_preserves_span_and_clamps_edges() {
+        let total = 1000;
+        // Slide forward within bounds.
+        assert_eq!(slide_loop_bounds(200, 150, 250, 450, total), (400, 550));
+        // Slide past end clamps cleanly without shrinking span.
+        assert_eq!(slide_loop_bounds(200, 150, 250, 999, total), (850, 1000));
+        // Slide before start clamps to 0 without shrinking span.
+        assert_eq!(slide_loop_bounds(200, 150, 250, 0, total), (0, 150));
     }
 }
