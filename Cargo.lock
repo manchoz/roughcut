@@ -3175,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "roughcut-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "clap",
  "roughcut-core",
@@ -3183,7 +3183,7 @@ dependencies = [
 
 [[package]]
 name = "roughcut-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ab_glyph",
  "base64",
@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "roughcut-ui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "cpal",
  "eframe",
