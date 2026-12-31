@@ -56,6 +56,8 @@ pub struct WaveformViewProps<'a> {
     pub accent: egui::Color32,
     pub bypassed: bool,
     pub show_raw_outline: bool,
+    /// Optional target loop duration (e.g. `90.0` s for MP4) providing a soft magnetic detent on resize.
+    pub snap_loop_duration_sec: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,49 +539,126 @@ pub fn draw_waveform_overview(
                 let duration_sec = total_frames as f64 / f64::from(sample_rate);
                 let cur_sec = cur_frame as f64 / f64::from(sample_rate);
                 let min_span_sec = (1.0 / f64::from(sample_rate)).min(duration_sec);
+                let snap_tol_frames = if plot_rect.width() > 1.0 {
+                    ((8.0 / plot_rect.width()) as f64 * total_frames as f64).round() as usize
+                } else {
+                    0
+                };
                 match mode {
                     DragInteraction::Scrub => {
                         show_drag_time_tip(ui, response.id, format_ruler_time(cur_sec));
                         actions.push(WaveformAction::Seek(cur_frame));
                     }
                     DragInteraction::LoopSelect { anchor_frame } => {
-                        let a = anchor_frame.min(cur_frame);
-                        let b = anchor_frame.max(cur_frame);
+                        let moving_start = cur_frame < anchor_frame;
+                        let (mut a, mut b, snapped) = if let Some(snap_sec) =
+                            props.snap_loop_duration_sec
+                        {
+                            let (edge, snapped) = snap_loop_edge_to_duration(
+                                cur_frame,
+                                anchor_frame,
+                                moving_start,
+                                total_frames,
+                                sample_rate,
+                                snap_sec,
+                                snap_tol_frames,
+                            );
+                            if moving_start {
+                                (edge, anchor_frame, snapped)
+                            } else {
+                                (anchor_frame, edge, snapped)
+                            }
+                        } else {
+                            (anchor_frame.min(cur_frame), anchor_frame.max(cur_frame), false)
+                        };
+                        if a > b {
+                            std::mem::swap(&mut a, &mut b);
+                        }
                         if b > a {
                             let s_sec = a as f64 / f64::from(sample_rate);
                             let e_sec = b as f64 / f64::from(sample_rate);
+                            let dur_sec = (e_sec - s_sec).max(0.0);
+                            let suffix = if snapped { " •" } else { "" };
                             show_drag_time_tip(
                                 ui,
                                 response.id,
                                 format!(
-                                    "{}–{} ({})",
+                                    "{}–{} ({}){suffix}",
                                     format_ruler_time(s_sec),
                                     format_ruler_time(e_sec),
-                                    format_ruler_time((e_sec - s_sec).max(0.0))
+                                    format_ruler_time(dur_sec)
                                 ),
                             );
                             actions.push(WaveformAction::SetLoop(Some((a, b))));
                         }
                     }
                     DragInteraction::LoopMoveStart { fixed_end } => {
-                        let new_start = cur_frame.min(fixed_end.saturating_sub(1));
+                        let (new_start, snapped) = if let Some(snap_sec) =
+                            props.snap_loop_duration_sec
+                        {
+                            snap_loop_edge_to_duration(
+                                cur_frame,
+                                fixed_end,
+                                true,
+                                total_frames,
+                                sample_rate,
+                                snap_sec,
+                                snap_tol_frames,
+                            )
+                        } else {
+                            (cur_frame.min(fixed_end.saturating_sub(1)), false)
+                        };
                         if new_start < fixed_end {
-                            show_drag_time_tip(
-                                ui,
-                                response.id,
-                                format_ruler_time(new_start as f64 / f64::from(sample_rate)),
-                            );
+                            let dur_sec = (fixed_end - new_start) as f64 / f64::from(sample_rate);
+                            let tip = if snapped {
+                                format!(
+                                    "{} ({}) •",
+                                    format_ruler_time(new_start as f64 / f64::from(sample_rate)),
+                                    format_ruler_time(dur_sec),
+                                )
+                            } else {
+                                format!(
+                                    "{} ({})",
+                                    format_ruler_time(new_start as f64 / f64::from(sample_rate)),
+                                    format_ruler_time(dur_sec),
+                                )
+                            };
+                            show_drag_time_tip(ui, response.id, tip);
                             actions.push(WaveformAction::SetLoop(Some((new_start, fixed_end))));
                         }
                     }
                     DragInteraction::LoopMoveEnd { fixed_start } => {
-                        let new_end = cur_frame.max((fixed_start + 1).min(total_frames));
+                        let (new_end, snapped) = if let Some(snap_sec) =
+                            props.snap_loop_duration_sec
+                        {
+                            snap_loop_edge_to_duration(
+                                cur_frame,
+                                fixed_start,
+                                false,
+                                total_frames,
+                                sample_rate,
+                                snap_sec,
+                                snap_tol_frames,
+                            )
+                        } else {
+                            (cur_frame.max((fixed_start + 1).min(total_frames)), false)
+                        };
                         if fixed_start < new_end {
-                            show_drag_time_tip(
-                                ui,
-                                response.id,
-                                format_ruler_time(new_end as f64 / f64::from(sample_rate)),
-                            );
+                            let dur_sec = (new_end - fixed_start) as f64 / f64::from(sample_rate);
+                            let tip = if snapped {
+                                format!(
+                                    "{} ({}) •",
+                                    format_ruler_time(new_end as f64 / f64::from(sample_rate)),
+                                    format_ruler_time(dur_sec),
+                                )
+                            } else {
+                                format!(
+                                    "{} ({})",
+                                    format_ruler_time(new_end as f64 / f64::from(sample_rate)),
+                                    format_ruler_time(dur_sec),
+                                )
+                            };
+                            show_drag_time_tip(ui, response.id, tip);
                             actions.push(WaveformAction::SetLoop(Some((fixed_start, new_end))));
                         }
                     }
@@ -1743,6 +1822,37 @@ fn draw_time_ruler(
     }
 }
 
+fn snap_loop_edge_to_duration(
+    cur_frame: usize,
+    fixed_frame: usize,
+    moving_start: bool,
+    total_frames: usize,
+    sample_rate: u32,
+    snap_sec: f64,
+    snap_tol_frames: usize,
+) -> (usize, bool) {
+    let target_span = (snap_sec * f64::from(sample_rate.max(1))).round() as usize;
+    if moving_start {
+        let clamped = cur_frame.min(fixed_frame.saturating_sub(1));
+        if target_span > 0 && fixed_frame >= target_span {
+            let snap_start = fixed_frame - target_span;
+            if clamped.abs_diff(snap_start) <= snap_tol_frames {
+                return (snap_start, true);
+            }
+        }
+        (clamped, false)
+    } else {
+        let clamped = cur_frame.max((fixed_frame + 1).min(total_frames));
+        if target_span > 0 && fixed_frame + target_span <= total_frames {
+            let snap_end = fixed_frame + target_span;
+            if clamped.abs_diff(snap_end) <= snap_tol_frames {
+                return (snap_end, true);
+            }
+        }
+        (clamped, false)
+    }
+}
+
 fn slide_loop_bounds(
     orig_start: usize,
     span: usize,
@@ -1853,6 +1963,7 @@ mod tests {
                             accent: flavor_accent(FlavorEngine::Swiss71),
                             bypassed,
                             show_raw_outline,
+                            snap_loop_duration_sec: None,
                         },
                     );
                 });
@@ -1984,5 +2095,27 @@ mod tests {
 
         let step_long = pick_time_ruler_step_sec(930.0, 700.0);
         assert!(step_long >= 120.0 && (930.0 / step_long) <= 8.0);
+    }
+
+    #[test]
+    fn snap_loop_edge_creates_detent_at_target_duration() {
+        let sr = 1000;
+        let total = 200_000;
+        let tol = 3_000;
+        // Moving end near 90 s (fixed start 10 s -> target end 100 s).
+        assert_eq!(
+            snap_loop_edge_to_duration(98_500, 10_000, false, total, sr, 90.0, tol),
+            (100_000, true)
+        );
+        // Outside tolerance breaks free cleanly.
+        assert_eq!(
+            snap_loop_edge_to_duration(105_000, 10_000, false, total, sr, 90.0, tol),
+            (105_000, false)
+        );
+        // Moving start near 90 s (fixed end 120 s -> target start 30 s).
+        assert_eq!(
+            snap_loop_edge_to_duration(31_200, 120_000, true, total, sr, 90.0, tol),
+            (30_000, true)
+        );
     }
 }

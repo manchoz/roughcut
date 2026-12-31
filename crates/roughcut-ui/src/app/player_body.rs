@@ -60,6 +60,7 @@ impl RoughCutApp {
                         accent,
                         bypassed: false,
                         show_raw_outline: false,
+                        snap_loop_duration_sec: None,
                     };
                     wave_actions = draw_waveform_overview(ui, props);
                     // Draw buffer watermark overlay for sequential formats until RAM promotion.

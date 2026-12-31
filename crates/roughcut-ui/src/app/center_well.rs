@@ -375,6 +375,13 @@ impl RoughCutApp {
                         accent,
                         bypassed: self.state.bypass.is_bypassed(),
                         show_raw_outline: self.show_raw_outline,
+                        snap_loop_duration_sec: (self
+                            .state
+                            .export_config
+                            .formats
+                            .contains(&ExportFormat::Mp4)
+                            && !self.state.export_config.video.allow_long_video)
+                            .then_some(roughcut_core::export::MAX_DEFAULT_VIDEO_DURATION_SEC),
                     };
                     wave_actions = draw_waveform_overview(ui, props);
                 }
