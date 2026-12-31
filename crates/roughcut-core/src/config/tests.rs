@@ -133,6 +133,7 @@ fn flavor_engine_and_export_format_contracts() {
         (ExportFormat::Mp3Chat, "mp3-chat", "mp3", true, -1.5, true),
         (ExportFormat::Mp3Light, "mp3-light", "mp3", true, -1.5, true),
         (ExportFormat::Aac, "aac", "m4a", true, -1.5, true),
+        (ExportFormat::Mp4, "mp4", "mp4", true, -1.5, true),
     ];
 
     let export_cfg = ExportConfig::default();
@@ -148,6 +149,68 @@ fn flavor_engine_and_export_format_contracts() {
         assert_eq!(ExportFormat::from_str(id).expect("parse format"), fmt);
     }
     assert!(ExportFormat::from_str("ogg").is_err());
+}
+
+#[test]
+fn video_export_config_defaults_parsing_and_overrides() {
+    let default_cfg = ExportConfig::default().video;
+    assert_eq!(default_cfg.aspect, VideoAspect::Vertical9x16);
+    assert_eq!(default_cfg.style, VideoStyle::Auto);
+    assert_eq!(default_cfg.fps, VideoFps::Fps30);
+    assert!(!default_cfg.allow_long_video);
+
+    assert_eq!(VideoAspect::Vertical9x16.dimensions_1080p(), (1080, 1920));
+    assert_eq!(VideoAspect::Square1x1.dimensions_1080p(), (1080, 1080));
+    assert_eq!(VideoAspect::Landscape16x9.dimensions_1080p(), (1920, 1080));
+    assert_eq!(VideoAspect::Vertical9x16.dimensions_720p(), (720, 1280));
+    assert_eq!(VideoAspect::Square1x1.dimensions_720p(), (720, 720));
+    assert_eq!(VideoAspect::Landscape16x9.dimensions_720p(), (1280, 720));
+
+    let raw_toml = r#"
+[export]
+formats = ["mp4"]
+
+[export.video]
+aspect = "1:1"
+style = "terrain"
+fps = 24
+allow_long_video = true
+"#;
+    let parsed: GlobalConfig = toml::from_str(raw_toml).expect("parse video config TOML");
+    assert_eq!(parsed.export.formats, vec![ExportFormat::Mp4]);
+    assert_eq!(parsed.export.video.aspect, VideoAspect::Square1x1);
+    assert_eq!(parsed.export.video.style, VideoStyle::Terrain);
+    assert_eq!(parsed.export.video.fps, VideoFps::Fps24);
+    assert!(parsed.export.video.allow_long_video);
+
+    let roundtrip = toml::to_string(&parsed).expect("serialize video config TOML");
+    let reparsed: GlobalConfig = toml::from_str(&roundtrip).expect("reparse video config TOML");
+    assert_eq!(reparsed.export.video, parsed.export.video);
+
+    // Invalid values must be rejected.
+    let bad_fps = "[export.video]\nfps = 60\n";
+    assert!(toml::from_str::<GlobalConfig>(bad_fps).is_err());
+    let bad_aspect = "[export.video]\naspect = \"4:3\"\n";
+    assert!(toml::from_str::<GlobalConfig>(bad_aspect).is_err());
+    let bad_style = "[export.video]\nstyle = \"waterfall\"\n";
+    assert!(toml::from_str::<GlobalConfig>(bad_style).is_err());
+
+    // Sidecar / runtime override precedence.
+    let mut cfg = ExportConfig::default();
+    let ov = ExportOverrides {
+        video: VideoExportOverrides {
+            aspect: Some(VideoAspect::Landscape16x9),
+            style: Some(VideoStyle::Goniometer),
+            fps: Some(VideoFps::Fps24),
+            allow_long_video: Some(true),
+        },
+        ..ExportOverrides::default()
+    };
+    cfg.apply_overrides(&ov);
+    assert_eq!(cfg.video.aspect, VideoAspect::Landscape16x9);
+    assert_eq!(cfg.video.style, VideoStyle::Goniometer);
+    assert_eq!(cfg.video.fps, VideoFps::Fps24);
+    assert!(cfg.video.allow_long_video);
 }
 
 #[test]

@@ -350,6 +350,7 @@ pub enum ExportFormat {
     Mp3Chat,
     Mp3Light,
     Aac,
+    Mp4,
 }
 
 impl ExportFormat {
@@ -363,6 +364,7 @@ impl ExportFormat {
             Self::Mp3Chat => "mp3-chat",
             Self::Mp3Light => "mp3-light",
             Self::Aac => "aac",
+            Self::Mp4 => "mp4",
         }
     }
 
@@ -374,15 +376,16 @@ impl ExportFormat {
             Self::Flac => "flac",
             Self::Mp3Hq | Self::Mp3Chat | Self::Mp3Light => "mp3",
             Self::Aac => "m4a",
+            Self::Mp4 => "mp4",
         }
     }
 
-    /// Returns `true` for perceptual lossy targets (`mp3-*`, `aac`).
+    /// Returns `true` for perceptual lossy targets (`mp3-*`, `aac`, `mp4`).
     #[must_use]
     pub const fn is_lossy(self) -> bool {
         matches!(
             self,
-            Self::Mp3Hq | Self::Mp3Chat | Self::Mp3Light | Self::Aac
+            Self::Mp3Hq | Self::Mp3Chat | Self::Mp3Light | Self::Aac | Self::Mp4
         )
     }
 
@@ -420,9 +423,222 @@ impl FromStr for ExportFormat {
             "mp3-chat" => Ok(Self::Mp3Chat),
             "mp3-light" => Ok(Self::Mp3Light),
             "aac" => Ok(Self::Aac),
+            "mp4" => Ok(Self::Mp4),
             _ => Err(ConfigError::Validation(format!(
-                "unknown export format '{s}'; expected one of: wav, flac, mp3-hq, mp3-chat, mp3-light, aac"
+                "unknown export format '{s}'; expected one of: wav, flac, mp3-hq, mp3-chat, mp3-light, aac, mp4"
             ))),
+        }
+    }
+}
+
+/// Output frame aspect ratio preset for MP4 clip export (`[export.video]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub enum VideoAspect {
+    #[default]
+    #[serde(rename = "9:16")]
+    Vertical9x16,
+    #[serde(rename = "1:1")]
+    Square1x1,
+    #[serde(rename = "16:9")]
+    Landscape16x9,
+}
+
+impl VideoAspect {
+    /// Canonical TOML / CLI identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Vertical9x16 => "9:16",
+            Self::Square1x1 => "1:1",
+            Self::Landscape16x9 => "16:9",
+        }
+    }
+
+    /// Full 1080p-class `(width, height)` pixel dimensions.
+    #[must_use]
+    pub const fn dimensions_1080p(self) -> (u32, u32) {
+        match self {
+            Self::Vertical9x16 => (1080, 1920),
+            Self::Square1x1 => (1080, 1080),
+            Self::Landscape16x9 => (1920, 1080),
+        }
+    }
+
+    /// Downscaled 720p-class `(width, height)` pixel dimensions (used when `--max-size` constrains video bitrate).
+    #[must_use]
+    pub const fn dimensions_720p(self) -> (u32, u32) {
+        match self {
+            Self::Vertical9x16 => (720, 1280),
+            Self::Square1x1 => (720, 720),
+            Self::Landscape16x9 => (1280, 720),
+        }
+    }
+}
+
+impl fmt::Display for VideoAspect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+impl FromStr for VideoAspect {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "9:16" => Ok(Self::Vertical9x16),
+            "1:1" => Ok(Self::Square1x1),
+            "16:9" => Ok(Self::Landscape16x9),
+            _ => Err(ConfigError::Validation(format!(
+                "unknown video aspect '{s}'; expected one of: 9:16, 1:1, 16:9"
+            ))),
+        }
+    }
+}
+
+/// Visual signature preset for the MP4 Signal // Telemetry centerpiece (`[export.video]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoStyle {
+    #[default]
+    Auto,
+    Ribbon,
+    Crt,
+    Terrain,
+    Goniometer,
+    Mirror,
+}
+
+impl VideoStyle {
+    /// Canonical kebab-case identifier.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ribbon => "ribbon",
+            Self::Crt => "crt",
+            Self::Terrain => "terrain",
+            Self::Goniometer => "goniometer",
+            Self::Mirror => "mirror",
+        }
+    }
+}
+
+impl fmt::Display for VideoStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+impl FromStr for VideoStyle {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "ribbon" => Ok(Self::Ribbon),
+            "crt" => Ok(Self::Crt),
+            "terrain" => Ok(Self::Terrain),
+            "goniometer" => Ok(Self::Goniometer),
+            "mirror" => Ok(Self::Mirror),
+            _ => Err(ConfigError::Validation(format!(
+                "unknown video style '{s}'; expected one of: auto, ribbon, crt, terrain, goniometer, mirror"
+            ))),
+        }
+    }
+}
+
+/// Supported constant frame rates for MP4 clip export (`[export.video]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub enum VideoFps {
+    #[default]
+    Fps30 = 30,
+    Fps24 = 24,
+}
+
+impl VideoFps {
+    /// Numeric frame rate value (`30` or `24`).
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+impl From<VideoFps> for u32 {
+    fn from(fps: VideoFps) -> Self {
+        fps.as_u32()
+    }
+}
+
+impl TryFrom<u32> for VideoFps {
+    type Error = ConfigError;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            30 => Ok(Self::Fps30),
+            24 => Ok(Self::Fps24),
+            _ => Err(ConfigError::Validation(format!(
+                "unsupported video fps {value}; expected 30 or 24"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for VideoFps {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_u32())
+    }
+}
+
+impl FromStr for VideoFps {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let parsed: u32 = s.trim().parse().map_err(|_| {
+            ConfigError::Validation(format!(
+                "invalid video fps '{s}'; expected 30 or 24"
+            ))
+        })?;
+        Self::try_from(parsed)
+    }
+}
+
+/// Video settings nested under `[export.video]` in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoExportConfig {
+    pub aspect: VideoAspect,
+    pub style: VideoStyle,
+    pub fps: VideoFps,
+    /// Overrides the default 90 s clip-duration guardrail when `true`.
+    pub allow_long_video: bool,
+}
+
+/// Optional `[export.video]` overrides for sidecars and runtime CLI/GUI state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoExportOverrides {
+    pub aspect: Option<VideoAspect>,
+    pub style: Option<VideoStyle>,
+    pub fps: Option<VideoFps>,
+    pub allow_long_video: Option<bool>,
+}
+
+impl VideoExportConfig {
+    /// Applies non-`None` fields from `overrides`.
+    pub fn apply_overrides(&mut self, overrides: &VideoExportOverrides) {
+        if let Some(aspect) = overrides.aspect {
+            self.aspect = aspect;
+        }
+        if let Some(style) = overrides.style {
+            self.style = style;
+        }
+        if let Some(fps) = overrides.fps {
+            self.fps = fps;
+        }
+        if let Some(allow_long) = overrides.allow_long_video {
+            self.allow_long_video = allow_long;
         }
     }
 }
@@ -620,6 +836,7 @@ pub struct ExportConfig {
     pub silence_fade_ms: f32,
     pub max_size_mb: Option<f32>,
     pub embed_cover_art: bool,
+    pub video: VideoExportConfig,
 }
 
 impl Default for ExportConfig {
@@ -639,6 +856,7 @@ impl Default for ExportConfig {
             silence_fade_ms: 100.0,
             max_size_mb: None,
             embed_cover_art: true,
+            video: VideoExportConfig::default(),
         }
     }
 }
@@ -743,6 +961,7 @@ impl ExportConfig {
         if let Some(cover) = overrides.embed_cover_art {
             self.embed_cover_art = cover;
         }
+        self.video.apply_overrides(&overrides.video);
     }
 }
 
@@ -973,6 +1192,7 @@ pub struct ExportOverrides {
     pub trim_silence: Option<bool>,
     pub max_size_mb: Option<f32>,
     pub embed_cover_art: Option<bool>,
+    pub video: VideoExportOverrides,
 }
 
 impl ExportOverrides {

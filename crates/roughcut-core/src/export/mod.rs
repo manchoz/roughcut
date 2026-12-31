@@ -10,9 +10,11 @@ pub mod cuts;
 pub mod flac;
 pub mod metadata;
 pub mod mp3;
+pub mod mp4;
 pub mod quantize;
 pub mod range;
 pub mod silence;
+pub mod video_render;
 pub mod wav;
 
 #[cfg(test)]
@@ -51,6 +53,10 @@ pub use cuts::{
 };
 pub use metadata::{build_export_metadata, build_output_filename, sanitize_filename_component, ExportMetadata};
 pub use mp3::compute_max_size_bitrate_kbps;
+pub use mp4::{
+    compute_video_budget, validate_video_duration, VideoBitrateBudget,
+    MAX_DEFAULT_VIDEO_DURATION_SEC,
+};
 pub use quantize::quantize_stereo_24bit_tpdf;
 pub use range::{
     apply_raised_cosine_edge_fades, apply_raised_cosine_edge_fades_asymmetric, format_range_tag,
@@ -69,6 +75,7 @@ pub enum ExportError {
     FlacEncode(String),
     Mp3Encode(String),
     AacEncode(String),
+    Mp4Encode(String),
     MetadataTag(String),
     FeatureDisabled(&'static str),
     ExternalEncoderMissing {
@@ -79,6 +86,10 @@ pub enum ExportError {
         max_size_mb: f32,
         duration_sec: f64,
         required_min_kbps: u32,
+    },
+    VideoTooLong {
+        duration_sec: f64,
+        limit_sec: f64,
     },
 }
 
@@ -93,6 +104,7 @@ impl fmt::Display for ExportError {
             Self::FlacEncode(msg) => write!(f, "FLAC encoding failed: {msg}"),
             Self::Mp3Encode(msg) => write!(f, "MP3 encoding failed: {msg}"),
             Self::AacEncode(msg) => write!(f, "AAC encoding failed: {msg}"),
+            Self::Mp4Encode(msg) => write!(f, "MP4 encoding failed: {msg}"),
             Self::MetadataTag(msg) => write!(f, "metadata tagging failed: {msg}"),
             Self::FeatureDisabled(feat) => {
                 write!(f, "export format requires Cargo feature '{feat}' which is disabled")
@@ -107,6 +119,13 @@ impl fmt::Display for ExportError {
             } => write!(
                 f,
                 "--max-size {max_size_mb:.2} MB is too small for {duration_sec:.1}s audio (requires at least {required_min_kbps} kbps)"
+            ),
+            Self::VideoTooLong {
+                duration_sec,
+                limit_sec,
+            } => write!(
+                f,
+                "MP4 clip duration {duration_sec:.1}s exceeds the {limit_sec:.0}s default limit; select a shorter range (--start/--end), export cuts (--cuts/--cut), or set export.video.allow_long_video = true"
             ),
         }
     }
@@ -465,6 +484,13 @@ fn finish_export_from_bus(
     let formats = collect_unique_formats(config)?;
     let progress = options.progress.as_ref();
     let is_explicit_range = resolved_range.is_some();
+    if formats.contains(&ExportFormat::Mp4) && !config.export.video.allow_long_video {
+        let trim_mp4 = !is_explicit_range && config.export.should_trim_silence(ExportFormat::Mp4);
+        if !trim_mp4 {
+            let dur_sec = bus.left.len() as f64 / f64::from(sr);
+            validate_video_duration(dur_sec, false)?;
+        }
+    }
     let trim_for = |fmt: ExportFormat| !is_explicit_range && config.export.should_trim_silence(fmt);
 
     // 1. Group targets by `(trim_silence, ceiling_bits)` to avoid redundant LUFS & limiter passes.
@@ -689,6 +715,23 @@ fn finish_export_from_bus(
                         &export_meta,
                         cover_slice,
                         config.export.max_size_mb,
+                    )?;
+                    (bytes, Some(kbps))
+                }
+                ExportFormat::Mp4 => {
+                    let (bytes, kbps) = mp4::write_mp4(
+                        &master.left,
+                        &master.right,
+                        &mp4::Mp4EncodeParams {
+                            path: &out_path,
+                            sample_rate: sr,
+                            video_cfg: config.export.video,
+                            label,
+                            meta: &export_meta,
+                            cover_png: cover_slice,
+                            max_size_mb: config.export.max_size_mb,
+                            true_peak_ceiling_dbtp: config.export.true_peak_ceiling_for(fmt),
+                        },
                     )?;
                     (bytes, Some(kbps))
                 }

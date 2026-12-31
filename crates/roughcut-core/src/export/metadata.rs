@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Describes the signal actually exported, shared by filenames, tags and cover art.
 #[derive(Clone, Copy)]
-pub(super) enum ExportLabel {
+pub(crate) enum ExportLabel {
     Flavor(FlavorEngine, f32),
     Match(f32),
     Raw,

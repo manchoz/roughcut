@@ -1066,6 +1066,12 @@ impl AppState {
                 trim_silence: self.export_config.trim_silence,
                 max_size_mb: self.export_config.max_size_mb,
                 embed_cover_art: Some(self.export_config.embed_cover_art),
+                video: roughcut_core::config::VideoExportOverrides {
+                    aspect: Some(self.export_config.video.aspect),
+                    style: Some(self.export_config.video.style),
+                    fps: Some(self.export_config.video.fps),
+                    allow_long_video: Some(self.export_config.video.allow_long_video),
+                },
             },
             metadata: sess.sidecar_metadata.clone(),
             tracks,

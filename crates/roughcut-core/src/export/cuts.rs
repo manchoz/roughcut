@@ -8,7 +8,7 @@ use crate::dsp::{
     MasteringFlavor, PipelineOptions, SessionAnalysis, StereoSumMetrics, OFFLINE_LOOKAHEAD_MS,
 };
 use crate::export::{
-    aac, collect_unique_formats, cover, flac, metadata, mp3, resolve_output_dir, wav,
+    aac, collect_unique_formats, cover, flac, metadata, mp3, mp4, resolve_output_dir, wav,
     ExportArtifact, ExportError, ExportOptions, ExportSessionContext, LimitedMaster,
     RANGE_EDGE_FADE_MS, RANGE_PREROLL_SEC,
 };
@@ -218,6 +218,12 @@ pub fn export_cuts_streaming_with_analysis(
         .unwrap_or(session.metadata.num_frames);
     let sr = session.metadata.sample_rate;
     let resolved_cuts = resolve_cuts(cuts, sr, total_frames)?;
+    if formats.contains(&ExportFormat::Mp4) && !config.export.video.allow_long_video {
+        for cut in &resolved_cuts {
+            let dur_sec = cut.end_sec - cut.start_sec;
+            mp4::validate_video_duration(dur_sec, false)?;
+        }
+    }
     let ranges: Vec<FrameRange> = resolved_cuts.iter().map(|c| c.frames).collect();
 
     let ctx = ExportSessionContext::from_session(session);
@@ -292,6 +298,12 @@ pub fn export_cuts_from_reader_with_analysis(
     let ctx = ExportSessionContext::from_probe(reader.probe());
     let sr = ctx.metadata.sample_rate;
     let resolved_cuts = resolve_cuts(cuts, sr, ctx.metadata.num_frames)?;
+    if formats.contains(&ExportFormat::Mp4) && !config.export.video.allow_long_video {
+        for cut in &resolved_cuts {
+            let dur_sec = cut.end_sec - cut.start_sec;
+            mp4::validate_video_duration(dur_sec, false)?;
+        }
+    }
     let ranges: Vec<FrameRange> = resolved_cuts.iter().map(|c| c.frames).collect();
 
     let base_out_dir = resolve_output_dir(&ctx.source_path, &config.export)?;
@@ -540,6 +552,23 @@ fn finish_cut_from_bus(
                         &cut_meta,
                         cover_slice,
                         config.export.max_size_mb,
+                    )?;
+                    (bytes, Some(kbps))
+                }
+                ExportFormat::Mp4 => {
+                    let (bytes, kbps) = mp4::write_mp4(
+                        &master.left,
+                        &master.right,
+                        &mp4::Mp4EncodeParams {
+                            path: &out_path,
+                            sample_rate: sr,
+                            video_cfg: config.export.video,
+                            label,
+                            meta: &cut_meta,
+                            cover_png: cover_slice,
+                            max_size_mb: config.export.max_size_mb,
+                            true_peak_ceiling_dbtp: config.export.true_peak_ceiling_for(fmt),
+                        },
                     )?;
                     (bytes, Some(kbps))
                 }

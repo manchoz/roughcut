@@ -11,7 +11,8 @@ pub use types::{
     ExportFormat, ExportOverrides, FlavorEngine, FlavorProfile, GlobalConfig, MacroOverrides,
     MacroSettings, MetadataConfig, MetadataOverrides, OutputDirectoryMode, ProcessingDefaults,
     ResolvedConfig, ResolvedMetadataConfig, ResolvedTrackConfig, RuntimeOverrides, SessionSidecar,
-    SetupProfile, TrackOverride, UiConfig, UiMode, WavBitDepth, CONFIG_SCHEMA_VERSION,
+    SetupProfile, TrackOverride, UiConfig, UiMode, VideoAspect, VideoExportConfig,
+    VideoExportOverrides, VideoFps, VideoStyle, WavBitDepth, CONFIG_SCHEMA_VERSION,
     MAX_RECENT_SESSIONS,
 };
 
