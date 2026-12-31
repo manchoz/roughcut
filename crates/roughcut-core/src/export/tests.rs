@@ -1704,4 +1704,74 @@ fn multi_cut_streaming_matches_ram_bit_for_bit_overlapping_and_tags() {
     let flac_str2 = String::from_utf8_lossy(&flac_bytes2);
     assert!(flac_str2.contains("TITLE=Loud: Jam"), "missing TITLE tag on cut 2");
     assert!(flac_str2.contains("TRACKNUMBER=02/02"), "missing TRACKNUMBER=02/02 tag");
+
+    // Duplicate Cut titles are rejected as ambiguous when selected by title.
+    let dup_cuts = vec![
+        crate::config::CutDefinition::new("Intro", 0.0, 1.0),
+        crate::config::CutDefinition::new("intro", 1.0, 2.0),
+    ];
+    let err = crate::export::select_cuts_by_query(&dup_cuts, &["Intro".to_owned()])
+        .expect_err("duplicate title must fail ambiguously");
+    assert!(err.to_string().contains("multiple Cuts"), "got: {err}");
+}
+
+#[cfg(feature = "mp3")]
+#[test]
+fn multi_cut_mp3_writes_id3_title_album_and_track_tag() {
+    let dir = TempDirGuard::new("multi_cut_mp3_tags");
+    let sr = 48_000u32;
+    let total_frames = 3 * sr as usize;
+    let left: Vec<f32> = (0..total_frames)
+        .map(|i| 0.3 * (2.0 * PI * 330.0 * i as f32 / sr as f32).sin())
+        .collect();
+    let session = MultitrackSession {
+        source_path: dir.path().join("ep.wav"),
+        source_kind: SourceKind::WavFile,
+        name: "ep".to_owned(),
+        metadata: make_range_test_metadata(sr, total_frames),
+        tracks: vec![StemTrack {
+            track_index: 1,
+            source_channels: (1, 2),
+            name: "mix".to_owned(),
+            audio: StemChannels::Stereo([left.clone(), left]),
+            is_silent: false,
+        }],
+    };
+    let cuts = vec![
+        crate::config::CutDefinition::new("Alpha", 0.0, 1.2),
+        crate::config::CutDefinition::new("Beta", 1.2, 2.5),
+    ];
+    let mut cfg = make_range_test_cfg(
+        dir.path(),
+        dir.path().join("mp3_out"),
+        vec![ExportFormat::Mp3Hq],
+        Some(false),
+    );
+    cfg.metadata.album = None;
+    cfg.metadata.title = Some("Garage EP".to_owned());
+
+    let engine = cfg.flavor_engine;
+    let mut make_flavor = move || create_flavor(engine);
+    let report = crate::export::export_cuts_streaming_with_analysis(
+        &session,
+        None,
+        &mut make_flavor,
+        &cfg,
+        &cuts,
+        &ExportOptions {
+            bypass: BypassMode::Off,
+            date_override: Some("2026-12-31".to_owned()),
+            range: None,
+            progress: None,
+        },
+    )
+    .expect("multi-cut mp3 export");
+
+    let tag = id3::Tag::read_from_path(&report.cuts[1].artifacts[0].path).expect("read id3 tag");
+    assert_eq!(id3::TagLike::title(&tag), Some("Beta"));
+    assert_eq!(id3::TagLike::album(&tag), Some("Garage EP"));
+    let trck = id3::TagLike::get(&tag, "TRCK")
+        .and_then(|f| f.content().text())
+        .expect("TRCK frame");
+    assert_eq!(trck, "02/02");
 }

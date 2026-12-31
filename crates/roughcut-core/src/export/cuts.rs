@@ -4,7 +4,7 @@ use crate::config::{CutDefinition, ExportFormat, ResolvedConfig};
 use crate::dsp::analysis::measure_stereo_lufs;
 use crate::dsp::{
     limit_normalized_stereo, normalize_stereo_lufs, render_cuts_from_reader_with_progress,
-    render_cuts_streaming_with_progress, BypassMode, DspError, FrameRange, MasterBusRender,
+    render_cuts_streaming_with_progress, BypassMode, FrameRange, MasterBusRender,
     MasteringFlavor, PipelineOptions, SessionAnalysis, StereoSumMetrics, OFFLINE_LOOKAHEAD_MS,
 };
 use crate::export::{
@@ -91,9 +91,21 @@ pub fn select_cuts_by_query(
             Some(idx_1based - 1)
         } else {
             let lower = query.to_ascii_lowercase();
-            canonical
+            let matches: Vec<usize> = canonical
                 .iter()
-                .position(|c| c.title.trim().to_ascii_lowercase() == lower)
+                .enumerate()
+                .filter(|(_, c)| c.title.trim().to_ascii_lowercase() == lower)
+                .map(|(i, _)| i)
+                .collect();
+            match matches.as_slice() {
+                [] => None,
+                [idx] => Some(*idx),
+                _ => {
+                    return Err(ExportError::InvalidInput(format!(
+                        "--cut '{query}' matches multiple Cuts; specify a 1-based index instead"
+                    )));
+                }
+            }
         };
 
         let Some(idx) = matched_idx else {
@@ -230,7 +242,6 @@ pub fn export_cuts_streaming_with_analysis(
     pipeline_opts.bypass = options.bypass;
 
     let mut reports: Vec<Option<CutExportReport>> = vec![None; resolved_cuts.len()];
-    let mut export_err: Option<ExportError> = None;
 
     let ectx = CutExportCtx {
         session: &ctx,
@@ -249,18 +260,11 @@ pub fn export_cuts_streaming_with_analysis(
         make_flavor,
         &pipeline_opts,
         options.progress.as_ref(),
-        &mut |idx, bus| match finish_cut_from_bus(&ectx, &resolved_cuts[idx], bus) {
-            Ok(rep) => {
-                reports[idx] = Some(rep);
-                Ok(())
-            }
-            Err(err) => {
-                export_err = Some(err);
-                Err(DspError::EmptyInput)
-            }
+        &mut |idx, bus| -> Result<(), ExportError> {
+            reports[idx] = Some(finish_cut_from_bus(&ectx, &resolved_cuts[idx], bus)?);
+            Ok(())
         },
-    )
-    .map_err(|e| export_err.take().unwrap_or(ExportError::Dsp(e)))?;
+    )?;
 
     let finalized_cuts: Vec<CutExportReport> = reports.into_iter().flatten().collect();
     Ok(MultiCutExportReport {
@@ -311,7 +315,6 @@ pub fn export_cuts_from_reader_with_analysis(
     pipeline_opts.bypass = options.bypass;
 
     let mut reports: Vec<Option<CutExportReport>> = vec![None; resolved_cuts.len()];
-    let mut export_err: Option<ExportError> = None;
 
     let ectx = CutExportCtx {
         session: &ctx,
@@ -330,18 +333,11 @@ pub fn export_cuts_from_reader_with_analysis(
         make_flavor,
         &pipeline_opts,
         options.progress.as_ref(),
-        &mut |idx, bus| match finish_cut_from_bus(&ectx, &resolved_cuts[idx], bus) {
-            Ok(rep) => {
-                reports[idx] = Some(rep);
-                Ok(())
-            }
-            Err(err) => {
-                export_err = Some(err);
-                Err(DspError::EmptyInput)
-            }
+        &mut |idx, bus| -> Result<(), ExportError> {
+            reports[idx] = Some(finish_cut_from_bus(&ectx, &resolved_cuts[idx], bus)?);
+            Ok(())
         },
-    )
-    .map_err(|e| export_err.take().unwrap_or(ExportError::Dsp(e)))?;
+    )?;
 
     let finalized_cuts: Vec<CutExportReport> = reports.into_iter().flatten().collect();
     Ok(MultiCutExportReport {

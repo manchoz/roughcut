@@ -226,26 +226,9 @@ pub(super) fn filename_for_label_with_range(
     range_tag: Option<&str>,
 ) -> String {
     let clean_session = sanitize_filename_component(session_name);
-    let tag = match label {
-        ExportLabel::Flavor(engine, _) => engine.filename_tag(),
-        _ => label.display_name(),
-    };
     let range_segment = range_tag.map(|r| format!("_{r}")).unwrap_or_default();
-    let lufs_suffix = label.lufs_label("").map(|s| format!("_{s}")).unwrap_or_default();
-    let mp3_suffix = if disambiguate_mp3 {
-        match format {
-            ExportFormat::Mp3Hq => "_hq",
-            ExportFormat::Mp3Chat => "_chat",
-            ExportFormat::Mp3Light => "_light",
-            _ => "",
-        }
-    } else {
-        ""
-    };
-    format!(
-        "{date}_{clean_session}{range_segment}_[{tag}]{lufs_suffix}{mp3_suffix}.{}",
-        format.extension()
-    )
+    let suffix = format_flavor_suffix(label, format, disambiguate_mp3);
+    format!("{date}_{clean_session}{range_segment}_{suffix}")
 }
 
 /// Formats `<NN>_<SanitizedCutTitle>_[<FLAVOR>]_<LUFS>LUFS[_hq|_chat|_light].<ext>` for multi-Cut export.
@@ -259,6 +242,15 @@ pub(super) fn filename_for_cut(
 ) -> String {
     let nn = format_track_index(track_num, total_tracks);
     let clean_title = sanitize_filename_component(cut_title);
+    let suffix = format_flavor_suffix(label, format, disambiguate_mp3);
+    format!("{nn}_{clean_title}_{suffix}")
+}
+
+fn format_flavor_suffix(
+    label: ExportLabel,
+    format: ExportFormat,
+    disambiguate_mp3: bool,
+) -> String {
     let tag = match label {
         ExportLabel::Flavor(engine, _) => engine.filename_tag(),
         _ => label.display_name(),
@@ -274,10 +266,7 @@ pub(super) fn filename_for_cut(
     } else {
         ""
     };
-    format!(
-        "{nn}_{clean_title}_[{tag}]{lufs_suffix}{mp3_suffix}.{}",
-        format.extension()
-    )
+    format!("[{tag}]{lufs_suffix}{mp3_suffix}.{}", format.extension())
 }
 
 fn normalize_iso_date(raw: &str) -> Option<String> {

@@ -679,8 +679,7 @@ impl AppState {
 
         let macros = self.macros.clamped();
         let existing_cuts = ConfigStore::load_sidecar(&sess.sidecar_path)
-            .ok()
-            .flatten()
+            .map_err(|e| e.to_string())?
             .map(|s| s.cuts)
             .unwrap_or_default();
 

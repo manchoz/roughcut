@@ -1570,21 +1570,21 @@ impl CutAccumulator {
         }
     }
 
-    fn finalize_if_complete(
+    fn finalize_if_complete<E: From<DspError>>(
         &mut self,
         stream_end: usize,
         force_eof: bool,
         ctx: &CutFinalizeCtx<'_>,
         make_flavor: &mut dyn FnMut() -> Box<dyn MasteringFlavor>,
-        on_cut_ready: &mut dyn FnMut(usize, MasterBusRender) -> Result<(), DspError>,
-    ) -> Result<(), DspError> {
+        on_cut_ready: &mut dyn FnMut(usize, MasterBusRender) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.finished || (!force_eof && stream_end < self.end_frame) {
             return Ok(());
         }
         self.finished = true;
         let n_frames = self.bus_l.len();
         if n_frames == 0 {
-            return Err(DspError::EmptyInput);
+            return Err(DspError::EmptyInput.into());
         }
 
         let bus_l = std::mem::take(&mut self.bus_l);
@@ -1632,17 +1632,17 @@ impl CutAccumulator {
 /// the stream passes each Cut's `end_frame`.
 ///
 /// Matches [`render_cuts_from_reader_with_progress`] bit-for-bit.
-pub fn render_cuts_streaming_with_progress(
+pub fn render_cuts_streaming_with_progress<E: From<DspError>>(
     session: &MultitrackSession,
     existing_analysis: Option<&SessionAnalysis>,
     ranges: &[FrameRange],
     make_flavor: &mut dyn FnMut() -> Box<dyn MasteringFlavor>,
     options: &PipelineOptions,
     progress: Option<&ProgressCallback>,
-    on_cut_ready: &mut dyn FnMut(usize, MasterBusRender) -> Result<(), DspError>,
-) -> Result<SessionAnalysis, DspError> {
+    on_cut_ready: &mut dyn FnMut(usize, MasterBusRender) -> Result<(), E>,
+) -> Result<SessionAnalysis, E> {
     if ranges.is_empty() {
-        return Err(DspError::EmptyInput);
+        return Err(DspError::EmptyInput.into());
     }
     let (sr, n_frames) = validate_session_for_prepare(session)?;
     let analysis = if let Some(existing) = existing_analysis {
@@ -1740,7 +1740,7 @@ pub fn render_cuts_streaming_with_progress(
         let start = r.start_frame.min(n_frames);
         let end = r.end_frame.min(n_frames);
         if end <= start {
-            return Err(DspError::EmptyInput);
+            return Err(DspError::EmptyInput.into());
         }
         clamped_ranges.push((
             idx,
@@ -1970,22 +1970,22 @@ pub fn render_cuts_streaming_with_progress(
 /// stopping at `max(cut.end)`.
 ///
 /// Matches [`render_cuts_streaming_with_progress`] bit-for-bit.
-pub fn render_cuts_from_reader_with_progress(
+pub fn render_cuts_from_reader_with_progress<E: From<DspError>>(
     reader: &mut dyn MultitrackChunkReader,
     analysis: &SessionAnalysis,
     ranges: &[FrameRange],
     make_flavor: &mut dyn FnMut() -> Box<dyn MasteringFlavor>,
     options: &PipelineOptions,
     progress: Option<&ProgressCallback>,
-    on_cut_ready: &mut dyn FnMut(usize, MasterBusRender) -> Result<(), DspError>,
-) -> Result<(), DspError> {
+    on_cut_ready: &mut dyn FnMut(usize, MasterBusRender) -> Result<(), E>,
+) -> Result<(), E> {
     if ranges.is_empty() {
-        return Err(DspError::EmptyInput);
+        return Err(DspError::EmptyInput.into());
     }
     let probe = reader.probe().clone();
     let sr = probe.metadata.sample_rate;
     if sr == 0 {
-        return Err(DspError::InvalidSampleRate(0));
+        return Err(DspError::InvalidSampleRate(0).into());
     }
     let known_frames = probe.metadata.num_frames;
 
@@ -2023,7 +2023,7 @@ pub fn render_cuts_from_reader_with_progress(
             r.end_frame
         };
         if end <= start {
-            return Err(DspError::EmptyInput);
+            return Err(DspError::EmptyInput.into());
         }
         clamped_ranges.push((
             idx,
@@ -2062,7 +2062,7 @@ pub fn render_cuts_from_reader_with_progress(
         for acc in &mut accs {
             let n_frames = acc.end_frame.saturating_sub(acc.start_frame);
             if n_frames == 0 {
-                return Err(DspError::EmptyInput);
+                return Err(DspError::EmptyInput.into());
             }
             let bus_l = vec![0.0_f32; n_frames];
             let bus_r = vec![0.0_f32; n_frames];
